@@ -1,0 +1,78 @@
+/// The C functions. Raw: call them through bquic and bquic_wire, which check what goes in.
+namespace bquic_native
+
+/// An address as the C functions have it. `family` is 4 or 6, or 0 for none.
+@derive(Copy, Eq)
+@repr(C)
+pub struct Addr {
+    pub ip: [u8; 16]
+    pub scope_id: u32
+    pub port: u16
+    pub family: u8
+    /// The ECN bits of a packet from there, or for it.
+    pub ecn: u8
+}
+
+pub shareable extern service Native {
+    pub fn mask_new(key: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_mask_new"
+    pub fn mask_free(ctx: std.ffi.MutPtr<u8>) = "bquic_mask_free"
+    pub fn mask(ctx: std.ffi.MutPtr<u8>, src: [u8], mut out: [u8]) -> i32 = "bquic_mask"
+
+    pub fn tls_ctx_raw(is_server: u32, seed: [u8], peer: [u8], alpn: [u8], groups: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_ctx_raw"
+    pub fn tls_ctx_free(ctx: std.ffi.MutPtr<u8>) = "bquic_tls_ctx_free"
+    pub fn tls_ctx_cert(is_server: u32, verify: u32, certs: [u8], key: [u8], alpn: [u8], mut why: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_ctx_cert"
+    pub fn tls_pin(ctx: std.ffi.MutPtr<u8>, sha256: [u8]) -> i32 = "bquic_tls_pin"
+    pub fn tls_show(ctx: std.ffi.MutPtr<u8>, certs: [u8], key: [u8], mut why: [u8]) -> i32 = "bquic_tls_show"
+    pub fn tls_ask(ctx: std.ffi.MutPtr<u8>, roots: [u8], optional: u32) -> i32 = "bquic_tls_ask"
+    pub fn tls_new(ctx: std.ffi.MutPtr<u8>, is_server: u32, name: [u8], is_ip: u32, params: [u8], bind: [u8], early: u32, ticket: [u8]) -> Option<std.ffi.MutPtr<u8>> = "bquic_tls_new"
+    pub fn tls_early_taken(tls: std.ffi.MutPtr<u8>) -> i32 = "bquic_tls_early_taken"
+    pub fn tls_free(tls: std.ffi.MutPtr<u8>) = "bquic_tls_free"
+    pub fn tls_step(tls: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "bquic_tls_step"
+    pub fn tls_waiting(tls: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "bquic_tls_waiting"
+    pub fn tls_take(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_take"
+    pub fn tls_alpn(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_alpn"
+    pub fn tls_group(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_group"
+    pub fn tls_export(tls: std.ffi.MutPtr<u8>, label: [u8], context: [u8], mut out: [u8]) -> i32 = "bquic_tls_export"
+    pub fn tls_peer_key(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "bquic_tls_peer_key"
+    pub fn tls_peer_certs(tls: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "bquic_tls_peer_certs"
+
+    pub fn pipe_new(ctx: std.ffi.MutPtr<u8>, is_server: u32, name: [u8], is_ip: u32) -> Option<std.ffi.MutPtr<u8>> = "bquic_pipe_new"
+    pub fn pipe_free(pipe: std.ffi.MutPtr<u8>) = "bquic_pipe_free"
+    pub fn pipe_open(pipe: std.ffi.MutPtr<u8>, data: [u8], mut used: std.ffi.CSize, mut out: [u8], mut opened: std.ffi.CSize, mut why: [u8]) -> i32 = "bquic_pipe_open"
+    pub fn pipe_seal(pipe: std.ffi.MutPtr<u8>, data: [u8], mut taken: std.ffi.CSize, mut out: [u8], mut sealed: std.ffi.CSize) -> i32 = "bquic_pipe_seal"
+    pub fn pipe_rekey(pipe: std.ffi.MutPtr<u8>) -> i32 = "bquic_pipe_rekey"
+
+    pub fn random(mut out: [u8]) -> i32 = "bquic_random"
+
+    // UDP. 0 when it worked; -1: what was asked for can't be, which says nothing about the socket.
+    pub fn whole_udp_fd(fd: i32) = "bquic_whole_udp_fd"
+    pub fn tune_udp_fd(fd: i32, buf_bytes: u32) -> i32 = "bquic_tune_udp_fd"
+    /// A socket on the port of `fd` for `remote` alone, or -1.
+    pub fn udp_beside(fd: i32, mut remote: Addr) -> i32 = "bquic_udp_beside"
+    pub fn peer_of_fd(fd: i32, mut out: Addr) -> i32 = "bquic_peer_of_fd"
+    /// `local`: from which of our addresses. Family 0: the system chooses.
+    pub fn udp_send_batch(fd: i32, mut remote: Addr, mut local: Addr, @ptr buf: [u8], @ptr lens: [u32], count: std.ffi.CSize, mut sent: std.ffi.CSize) -> i32 = "bquic_udp_send_batch"
+    /// Packet i has `lens[i]` bytes at `starts[i]` in `buf`. 1: all the room was used, so there may be more.
+    pub fn udp_recv_batch(
+        fd: i32,
+        @ptr mut buf: [u8],
+        buf_len: std.ffi.CSize,
+        stride: std.ffi.CSize,
+        @ptr mut lens: [u32],
+        @ptr mut starts: [u64],
+        @ptr mut addrs: [Addr],
+        @ptr mut locals: [Addr],
+        most: std.ffi.CSize,
+        mut got: std.ffi.CSize,
+    ) -> i32 = "bquic_udp_recv_batch"
+    pub fn udp_send_each(fd: i32, mut remote: Addr, @ptr buf: [u8], @ptr lens: [u32], count: std.ffi.CSize, mut sent: std.ffi.CSize) -> i32 = "bquic_udp_send_each"
+    pub fn udp_recv_each(
+        fd: i32,
+        @ptr mut buf: [u8],
+        stride: std.ffi.CSize,
+        @ptr mut lens: [u32],
+        @ptr mut addrs: [Addr],
+        most: std.ffi.CSize,
+        mut got: std.ffi.CSize,
+    ) -> i32 = "bquic_udp_recv_each"
+}

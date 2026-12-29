@@ -1,0 +1,167 @@
+namespace bquic
+
+/// Codes for `Caller.refuse`: CONNECTION_REFUSED and INVALID_TOKEN (RFC 9000, section 20.1), and TLS's no_application_protocol.
+pub const REFUSED: u64 = 0x02
+pub const INVALID_TOKEN: u64 = 0x0b
+pub const NO_PROTOCOL: u64 = 0x178
+
+priv struct Kept { bytes: std.bytes.Bytes, mark: bquic_recovery.Ecn }
+
+/// Somebody who wants a connection, before there is one. It only holds what came: to ignore it, drop it.
+///
+/// Its packets go to `Caller.add` until `hello` is there, which may take two of them, and then on until you decide: `accept`,
+/// `refuse` or `retry`. A first message may also never become whole. Give the caller up then by `came_ns`.
+pub struct Caller {
+    priv packets: Vec<Kept>,
+    priv size: u64,
+    priv local: std.sys.SocketAddr,
+    priv remote: std.sys.SocketAddr,
+    priv came: u64,
+    priv dcid: bquic_wire.ConnectionId,
+    priv scid: bquic_wire.ConnectionId,
+    priv token: std.bytes.Bytes,
+    /// Where its very first packet went, if this one answers our Retry.
+    priv original: Option<bquic_wire.ConnectionId>,
+    priv proven: bool,
+    priv crypto: Receiving,
+    priv heard: std.bytes.Bytes,
+    priv hello: Option<Hello>,
+}
+
+/// Fails when `packet` is no client's first packet for QUIC version 1, or not as it was sent. `ecn` is its mark, as
+/// `Burst.ecn` gives it.
+pub fn Caller.new(packet: [u8], ecn: bquic_recovery.Ecn, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) -> Caller needs { bquic_native.Native } fails { Error } {
+    let h = first_packet(packet)?
+    let token = std.bytes.Bytes.new()
+    token.push_bytes(packet[h.token_at..h.token_at + h.token_len])
+    let c = Caller {
+        packets: [], size: 0, local, remote, came: now_ns, dcid: h.dcid, scid: h.scid, token: move token, original: .None, proven: false
+        crypto: Receiving.new(CRYPTO_ROOM, CRYPTO_ROOM, now_ns), heard: std.bytes.Bytes.new(), hello: .None
+    }
+    if !c.listen(packet) { fail .ProtocolError { detail: "not a client's first packet" } }
+    c.keep(packet, ecn)
+    c
+}
+
+/// Keeps another datagram for the connection that may come: whatever goes to `dcid`, data sent early too. False: it is not kept,
+/// because it is not from this caller, or with it there would be more than `most_bytes`, as `size` counts.
+pub fn Caller.add(mut c: Caller, packet: [u8], ecn: bquic_recovery.Ecn, remote: std.sys.SocketAddr, most_bytes: u64) -> bool needs { bquic_native.Native } {
+    // Each byte lets us send three to the caller's address, so only what comes from there counts.
+    if remote != c.remote || packet.len() + DATAGRAM_COST > std.u64.saturating_sub(most_bytes, c.size) { return false }
+    let .Ok(h) = try bquic_wire.parse_packet_header(packet, CID_LEN) else { return false }
+    if !(h.kind is .Initial | .ZeroRtt) || h.dcid != c.dcid || h.scid != c.scid { return false }
+    if c.hello is .None { let _ = c.listen(packet) }
+    c.keep(packet, ecn)
+    true
+}
+
+priv fn Caller.keep(mut c: Caller, packet: [u8], mark: bquic_recovery.Ecn) {
+    let bytes = std.bytes.Bytes.with_capacity(packet.len())
+    bytes.push_bytes(packet)
+    c.packets.push(Kept { bytes: move bytes, mark })
+    c.size += packet.len() + DATAGRAM_COST
+}
+
+/// Reads on in the first message. Whether anything in the datagram could be opened.
+// note: the connection opens it once more. Some microseconds, and only for a caller's first packets.
+priv fn Caller.listen(mut c: Caller, datagram: [u8]) -> bool needs { bquic_native.Native } {
+    let (keys, head, plain) = (bquic_wire.Keys.initial(c.dcid, true), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (at, opened): (u64, bool) = (0, false)
+    while at < datagram.len() {
+        let .Ok(h) = try bquic_wire.parse_packet_header(datagram[at..datagram.len()], CID_LEN) else { break }
+        let end = at + h.end
+        if h.kind is .Initial && h.dcid == c.dcid && h.scid == c.scid {
+            head.clear()
+            plain.clear()
+            if (try open_early(keys, datagram[at..end], h.pn_at, .None, mut head, mut plain)).is_ok() {
+                opened = true
+                // What is wrong with it the connection finds out again, and says so.
+                c.follow(plain.view_of()) catch { Violation { .. } => c.hello = .Some(Hello { alpn: [], server_name: .None }) }
+            }
+        }
+        at = end
+    }
+    keys.wipe()
+    opened
+}
+
+priv fn Caller.follow(mut c: Caller, plain: [u8]) fails { Violation } {
+    let at: u64 = 0
+    while (bquic_wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
+        if f is .Crypto { offset, at: from, len } { let _ = c.crypto.on_data(offset, plain[from..from + len], false)? }
+    }
+    if c.hello is .Some(_) || c.crypto.read(mut c.heard, CRYPTO_ROOM) == 0 { return }
+    c.hello = read_hello(c.heard.view_of())?
+}
+
+/// Where its packets go, until the connection has ids of its own.
+pub fn Caller.dcid(c: Caller) -> bquic_wire.ConnectionId { c.dcid }
+pub fn Caller.local_addr(c: Caller) -> std.sys.SocketAddr { c.local }
+pub fn Caller.remote_addr(c: Caller) -> std.sys.SocketAddr { c.remote }
+/// When the first packet came.
+pub fn Caller.came_ns(c: Caller) -> u64 { c.came }
+/// What it holds: every packet counts as its length and 64 bytes.
+pub fn Caller.size(c: Caller) -> u64 { c.size }
+/// None: the first message is not all there yet. One that is broken gives an empty `Hello`.
+pub fn Caller.hello(c: Caller) -> Option<Hello> { c.hello.clone() }
+/// Whether it is known to be at `remote_addr`. If not, a stranger may have sent this in its name, and it gets no more than
+/// three times what came from there until it answers.
+pub fn Caller.is_proven(c: Caller) -> bool { c.proven }
+/// A client goes along with one Retry only.
+pub fn Caller.may_retry(c: Caller) -> bool { c.original is .None }
+
+/// Looks at the caller's token. Whoever sends a `retry` or gives tokens has to do this before `accept`: without it a client that
+/// answers a Retry breaks off. `wall_ns`: the time since 1970, as `std.time.wall_ns` gives it.
+pub fn Caller.check(mut c: Caller, rules: TokenRules, wall_ns: u64) -> Proof fails { Error } {
+    check_wall(wall_ns)?
+    let .Some(t) = open_token(rules.secret, c.token.view_of()) else { return .Nothing }
+    // Another server's clock may be a little ahead of ours.
+    let age = std.u64.saturating_sub(wall_ns, t.made)
+    if t.kind == RETRY {
+        if age > std.u64.saturating_mul(rules.retry_ms, MS) || t.whom != c.remote.text() { return .Stale }
+        c.original = .Some(t.cid)
+        c.proven = true
+        return .Retried
+    }
+    let lasts = std.u64.saturating_mul(rules.address_ms, MS)
+    if t.kind != ADDRESS || age > lasts || t.whom != host_of(c.remote) { return .Nothing }
+    .Token { id: t.id, until_ns: std.u64.saturating_add(t.made, lasts) }
+}
+
+/// After `check` gave a `Token` that was never used before: the caller is where it says.
+pub fn Caller.trust(mut c: Caller) { c.proven = true }
+
+/// Begins the connection and gives it all that came. `tls` and `transport` may depend on `hello`. Fails for a `transport` that
+/// cannot be. If the first message is broken, or offers no protocol of ours, the connection that comes is already closing: it
+/// has to tell the client so.
+pub fn Caller.accept(move c: Caller, tls: ServerTlsCtx, transport: TransportConfig, now_ns: u64) -> Connection needs { bquic_native.Native } fails { Error } {
+    let made = serve(tls, c.scid, c.dcid, c.original, c.proven, transport, c.local, c.remote, now_ns)?
+    // First what brings the keys for the rest, of which a connection keeps little without them.
+    for early in [false, true] {
+        for p in c.packets {
+            if (p.bytes.byte(0) >> 4 & 3 == 1) != early { continue }
+            if (try made.read_marked(p.bytes.view_of(), p.mark, c.local, c.remote, now_ns)).is_err() { return made }
+        }
+    }
+    made
+}
+
+/// Appends the packet that turns it away, and gives its length. It costs no memory. Should the client not get it, it asks again.
+pub fn Caller.refuse(c: Caller, mut out: std.bytes.Bytes, code: u64 = REFUSED) -> u64 needs { bquic_native.Native } {
+    let (start, frames, keys) = (out.len(), std.bytes.Bytes.new(), bquic_wire.Keys.initial(c.dcid, false))
+    bquic_wire.put_close(mut frames, code, 0, b"")
+    let _ = bquic_wire.put_long_header(mut out, .Initial, c.scid, random_cid(), b"", 0, 1)
+    keys.seal(0, 0, 1, start, frames.view_of(), b"", b"", mut out)
+    keys.wipe()
+    out.len() - start
+}
+
+/// Appends the Retry packet (RFC 9000, section 8.1.2), and gives its length. It costs no memory: a client that really is at
+/// `remote_addr` calls again, and `check` says so. Fails when it has been asked before. `wall_ns`: as for `check`.
+pub fn Caller.retry(c: Caller, rules: TokenRules, wall_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic_native.Native } fails { Error } {
+    check_wall(wall_ns)?
+    if c.original is .Some(_) { fail .InvalidState { detail: "this one answers a Retry already" } }
+    let (start, token) = (out.len(), seal_token(rules.secret, RETRY, wall_ns, c.dcid, c.remote.text())?)
+    bquic_wire.put_retry(mut out, c.dcid, c.scid, random_cid(), token.view_of())
+    out.len() - start
+}

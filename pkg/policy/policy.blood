@@ -1,0 +1,157 @@
+/// sync_policy — Engine-internal SyncPolicy hooks (caps: []).
+namespace sync_policy
+
+@derive(Eq, Show)
+pub enum PolicyDecision {
+    Allow
+    Deny(str)
+}
+
+/// Engine-level sync & feature policy hooks.
+pub shareable service SyncPolicy {
+    fn before_sync(workspace_id: str, now_ms: u64) -> PolicyDecision
+    fn before_push(workspace_id: str, doc_id: str, now_ms: u64) -> PolicyDecision
+    fn before_pull(workspace_id: str, doc_id: str, now_ms: u64) -> PolicyDecision
+    fn feature(name: str, now_ms: u64) -> bool
+    fn accept_peer(peer_pubkey: str, workspace_id: str, now_ms: u64) -> PolicyDecision
+}
+
+priv fn eval_lease_decision(
+    lease: sync_entitle.Lease,
+    keyring: sync_entitle.IssuerKeyRing,
+    local_device_pubkey: str,
+    workspace_id: str,
+    now_ms: u64,
+    cg_box: std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>>,
+    required_feature: str,
+) -> PolicyDecision {
+    let status_res: Option<sync_entitle.LeaseStatus> = std.sync.Shared.with_mutex(cg_box) { mut cg =>
+        try {
+            .Some(sync_entitle.verify_lease(
+                lease.clone(),
+                keyring.clone(),
+                local_device_pubkey.clone(),
+                workspace_id.clone(),
+                now_ms,
+                mut cg,
+            )?)
+        } catch {
+            _ => .None
+        }
+    }
+    match status_res {
+        .None => .Deny("invalid_or_tampered_lease"),
+        .Some(st) => match st {
+            .ExpiredLocalReadOnly => .Deny("lease_expired_local_read_only"),
+            _ => {
+                if required_feature != "" && !lease.has_feature(required_feature) {
+                    return .Deny("missing_feature:${required_feature}")
+                }
+                .Allow
+            }
+        },
+    }
+}
+
+priv fn make_clock_guard_box(max_skew_ms: u64) -> std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>> {
+    std.sync.Shared.new_mutex(sync_entitle.ClockGuard.new(max_skew_ms))
+}
+
+/// Default Lease-backed `SyncPolicy` layer.
+pub layer SyncPolicy.FromLease(
+    lease: sync_entitle.Lease,
+    keyring: sync_entitle.IssuerKeyRing,
+    local_device_pubkey: str,
+    allowed_peers: Vec<str>,
+    max_skew_ms: u64,
+): SyncPolicy {
+    let cg_box: std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>> = make_clock_guard_box(max_skew_ms)
+
+    fn before_sync(workspace_id: str, now_ms: u64) -> PolicyDecision {
+        eval_lease_decision(lease, keyring, local_device_pubkey, workspace_id, now_ms, cg_box, "cloud_sync")
+    }
+
+    fn before_push(workspace_id: str, _doc_id: str, now_ms: u64) -> PolicyDecision {
+        eval_lease_decision(lease, keyring, local_device_pubkey, workspace_id, now_ms, cg_box, "cloud_sync")
+    }
+
+    fn before_pull(workspace_id: str, _doc_id: str, now_ms: u64) -> PolicyDecision {
+        eval_lease_decision(lease, keyring, local_device_pubkey, workspace_id, now_ms, cg_box, "cloud_sync")
+    }
+
+    fn feature(name: str, now_ms: u64) -> bool {
+        match eval_lease_decision(lease, keyring, local_device_pubkey, lease.workspace_id, now_ms, cg_box, name) {
+            .Allow => true,
+            .Deny(_) => false,
+        }
+    }
+
+    fn accept_peer(peer_pubkey: str, workspace_id: str, now_ms: u64) -> PolicyDecision {
+        match eval_lease_decision(lease, keyring, local_device_pubkey, workspace_id, now_ms, cg_box, "cloud_sync") {
+            .Deny(r) => return .Deny(r),
+            .Allow => (),
+        }
+        if allowed_peers.len() == 0u64 {
+            return .Allow
+        }
+        for p in allowed_peers {
+            if p == peer_pubkey {
+                return .Allow
+            }
+        }
+        .Deny("peer_not_in_workspace_seats")
+    }
+}
+
+/// Permissive test layer.
+pub layer SyncPolicy.AllowAll: SyncPolicy {
+    fn before_sync(_workspace_id: str, _now_ms: u64) -> PolicyDecision { .Allow }
+    fn before_push(_workspace_id: str, _doc_id: str, _now_ms: u64) -> PolicyDecision { .Allow }
+    fn before_pull(_workspace_id: str, _doc_id: str, _now_ms: u64) -> PolicyDecision { .Allow }
+    fn feature(_name: str, _now_ms: u64) -> bool { true }
+    fn accept_peer(_peer_pubkey: str, _workspace_id: str, _now_ms: u64) -> PolicyDecision { .Allow }
+}
+
+/// Restrictive test layer.
+pub layer SyncPolicy.DenyAll(reason: str): SyncPolicy {
+    fn before_sync(_workspace_id: str, _now_ms: u64) -> PolicyDecision { .Deny(reason.clone()) }
+    fn before_push(_workspace_id: str, _doc_id: str, _now_ms: u64) -> PolicyDecision { .Deny(reason.clone()) }
+    fn before_pull(_workspace_id: str, _doc_id: str, _now_ms: u64) -> PolicyDecision { .Deny(reason.clone()) }
+    fn feature(_name: str, _now_ms: u64) -> bool { false }
+    fn accept_peer(_peer_pubkey: str, _workspace_id: str, _now_ms: u64) -> PolicyDecision { .Deny(reason.clone()) }
+}
+
+test "policy_lease_backed_allows_active_and_denies_expired_or_unseated_peer" {
+    let seed: [u8; 32] = [0x33u8; 32]
+    let kr: sync_entitle.IssuerKeyRing = sync_entitle.IssuerKeyRing.new()
+    kr.add("k1", std.crypto.ed25519_public(seed))
+
+    let lease: sync_entitle.Lease = sync_entitle.sign_lease(seed, "k1", sync_entitle.Lease {
+        v: 1u32,
+        lease_id: "ls-p1",
+        account_id: "acct-1",
+        workspace_id: "ws-1",
+        plan: "pro",
+        features: ["cloud_sync", "relay"],
+        max_seats: 2u64,
+        device_key_alg: .Ed25519,
+        device_pubkey: "mac-1",
+        seat_epoch: 1u64,
+        issued_at: 100u64,
+        refresh_after: 200u64,
+        expires_at: 300u64,
+        grace_until: 500u64,
+        issuer_kid: "",
+        signature_hex: "",
+    })
+
+    provide { SyncPolicy.FromLease(lease, kr, "mac-1", ["mac-1", "ipad-2"], 30u64) } {
+        assert(SyncPolicy.before_sync("ws-1", 150u64) == .Allow)
+        assert(SyncPolicy.before_push("ws-1", "doc-1", 400u64) == .Allow) // GracePeriod still allowed
+        assert(SyncPolicy.feature("relay", 400u64))
+        assert(!SyncPolicy.feature("enterprise_sso", 400u64))
+        assert(SyncPolicy.accept_peer("ipad-2", "ws-1", 400u64) == .Allow)
+        assert(SyncPolicy.accept_peer("rogue-3", "ws-1", 400u64) is .Deny(_))
+        assert(SyncPolicy.before_push("ws-1", "doc-1", 600u64) is .Deny(_)) // ExpiredLocalReadOnly
+    }
+}

@@ -1,0 +1,716 @@
+namespace bquic_recovery
+
+/// The packet number spaces of RFC 9002. Paths other than 0 use `App` only.
+@derive(Copy, Eq, Show)
+pub enum Space { Initial, Handshake, App }
+
+fn Space.index(s: Space) -> u64 {
+    match s {
+        .Initial => 0,
+        .Handshake => 1,
+        .App => 2,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Congestion { Bbr, Cubic, Reno }
+
+pub struct Config {
+    /// Whether this end began the connection: a client has to keep the server from waiting for ever.
+    pub client: bool
+    pub congestion: Congestion = .Bbr
+    /// How long packets are at first, and at most once longer ones were seen to arrive.
+    pub packet: u64 = LEAST_PACKET
+    pub packet_most: u64 = 1_452
+    pub search: Search = Search {}
+    /// The round trip until one is measured.
+    pub rtt: u64 = INITIAL_RTT
+    /// When a packet counts as lost: when one so many later was acknowledged, or after so many round trips (RFC 9002, section 6.1).
+    pub loss_packets: u64 = PACKET_THRESHOLD
+    pub loss_time: f64 = TIME_THRESHOLD
+    /// After so many timeouts without an answer in between the window begins anew (section 7.6).
+    pub persistent: u64 = PERSISTENT_PTOS
+    /// Any number that other connections do not share.
+    pub seed: u64
+}
+
+/// Why a packet wants to go.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// Data of which there is more.
+    Bulk
+    /// All that a stream has, in a packet not filled up with others': it may use what bulk has to leave.
+    Urgent
+    /// After `News.probe`: always allowed.
+    Probe
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Now
+    /// The pacer: not before this time.
+    At { time: u64 }
+    /// The window: only an ACK helps, or the timer.
+    Full
+}
+
+/// A packet that has just been sent.
+@derive(Copy)
+pub struct Packet { pub pn: u64, pub bytes: u64, pub eliciting: bool, pub in_flight: bool, pub mtu_probe: bool = false }
+
+/// What an ACK or the timer brought. Packet numbers are those of `space`.
+pub struct News {
+    pub space: Space = .Initial
+    pub acked: Vec<u64> = []
+    /// Send again what these carried. One can turn up in `acked` later.
+    pub lost: Vec<u64> = []
+    /// Send one or two packets here that want an answer.
+    pub probe: Option<Space> = .None
+    /// Nothing got through for several timeouts.
+    pub persistent: bool = false
+}
+
+pub fn News.clear(mut n: News) {
+    n.acked.clear()
+    n.lost.clear()
+    n.probe = .None
+    n.persistent = false
+}
+
+@derive(Show)
+pub struct Stats {
+    pub latest_rtt: u64
+    pub smoothed_rtt: u64
+    pub least_rtt: u64
+    pub rtt_variation: u64
+    pub window: u64
+    pub in_flight: u64
+    /// Bytes a second.
+    pub rate: u64
+    pub delivered_bytes: u64
+    pub lost_packets: u64
+    pub lost_bytes: u64
+    /// Reductions of the window, or in BBR losses answered.
+    pub congestion_events: u64
+    /// How many of them were taken back, since all that was given up came after all.
+    pub spurious_events: u64
+    /// Packets of the length search. Those that were lost are not in `lost_packets`.
+    pub length_probes: u64
+    pub length_probes_lost: u64
+    /// How many times long packets stopped arriving.
+    pub black_holes: u64
+    /// What the line delivers, in bytes a second, as BBR measures it. None with CUBIC and Reno.
+    pub delivery_rate: Option<u64>
+    /// How many times BBR emptied the line to see the shortest round trip.
+    pub probe_rtts: u64
+    pub packet_size: u64
+    /// Probe timeouts in a row, up to now.
+    pub timeouts: u64
+}
+
+/// After this many round-trip timeouts in a row nothing longer than every path carries is sent.
+const PTOS_TO_SHRINK: u64 = 3
+pub const PERSISTENT_PTOS: u64 = 3
+/// The longest wait between two timeouts, and when the connection does not outlive a short silence. noq has the same numbers.
+priv const WAIT_MOST: u64 = 2_000 * MS
+priv const WAIT_MOST_HASTY: u64 = 1_000 * MS
+priv const HASTY: u64 = 25_000 * MS
+/// What the pacer may send at once when it was woken late, to make up for it: so many packets, as many as a first window has
+/// (RFC 9002, section 7.7). On a fast line more, and on a slow one less, by time.
+const CATCH_UP: u64 = 10
+const CATCH_UP_LEAST: u64 = 2_000_000
+const CATCH_UP_MOST: u64 = 10_000_000
+
+@derive(Copy, Eq)
+enum Marking { Testing, Capable, Failed }
+
+/// One path's sending side: what is under way, how long it takes, what is lost, how much may leave and when.
+pub struct Path {
+    priv config: Config
+    priv spaces: Vec<Sent>
+    priv rtt: Rtt
+    priv peer_delay: u64 = 25_000_000
+    /// How long a silence the connection outlives.
+    priv patience: u64 = NEVER
+    priv ptos: u64 = 0
+    priv confirmed: bool = false
+    priv validated: bool
+    priv blocked: bool = false
+    /// From when a client counts that has nothing under way and does not know whether the server may send.
+    priv waiting_from: u64
+    /// Goes up with every move: packets of the old way tell nothing about the new one.
+    priv epoch: u8 = 0
+    /// What was sent before that says nothing about the round trip: its answer came while the program was stopped, nobody knows when.
+    priv awake_from: u64 = 0
+    priv in_flight: u64 = 0
+    // The delivery rate samples of the BBR draft, for the whole path.
+    priv delivered: u64 = 0
+    priv delivered_at: u64 = 0
+    priv first_sent: u64 = 0
+    priv app_limited: u64 = 0
+    priv limited: u64 = 0
+    priv lost: u64 = 0
+    priv lost_packets: u64 = 0
+    // Recovery.
+    priv recovering: bool = false
+    priv recovery_from: u64 = 0
+    priv episode: u64 = 0
+    priv events: u64 = 0
+    priv taken_back: u64 = 0
+    priv length_probes: u64 = 0
+    priv length_probes_lost: u64 = 0
+    priv black_holes: u64 = 0
+    priv bbr: Bbr
+    priv cubic: Cubic
+    priv orders: Orders
+    // The pacer.
+    priv pace_at: u64 = 0
+    priv held: bool = false
+    priv mtu: Mtu
+    priv marking: Marking = .Testing
+}
+
+/// Header, tag and a frame with a few bytes in it.
+priv const LEAST_URGENT: u64 = 128
+
+/// RFC 9002, section 7.2.
+priv fn first_window(packet: u64) -> u64 { std.num.min(10 * packet, std.num.max(14_720, 2 * packet)) }
+
+pub fn Path.new(move config: Config, now: u64) -> Path {
+    let packet = std.num.max(config.packet, config.search.least)
+    let plain = config.congestion is .Reno
+    let window = first_window(packet)
+    Path {
+        config: move config
+        spaces: [Sent.new(), Sent.new(), Sent.new()]
+        validated: !config.client
+        waiting_from: now
+        rtt: Rtt.new(config.rtt)
+        bbr: Bbr.new(window, config.seed, now)
+        cubic: Cubic.new(plain, window)
+        orders: Orders { window, rate: first_rate(window, MS), quantum: window }
+        mtu: Mtu.new(config.search, packet, config.packet_most)
+    }
+}
+
+/// What bulk leaves of the window for a small packet: a sixteenth, two packets at most, nothing of a tiny window. In the handshake
+/// a whole packet, since no other may go then, and after a timeout enough for one even when what was lost has cut the window: only
+/// the handshake's last message brings the ACKs that make room again.
+priv fn Path.reserve(p: Path) -> u64 {
+    let packet = p.mtu.size
+    if p.orders.window <= 4 * packet { return 0 }
+    if !p.confirmed { return packet + if p.ptos > 0 { p.orders.window * 3 / 10 } else { 0 } }
+    std.num.min(p.orders.window / 16, 2 * packet)
+}
+
+priv fn Path.time_for(p: Path, bytes: u64) -> u64 { (bytes.to_f64() * 1.0e9 / p.orders.rate).to_u64() }
+
+/// Whether a packet of `bytes` may leave now. Not asked for one that holds only ACK, PADDING or CONNECTION_CLOSE.
+pub fn Path.may_send(mut p: Path, bytes: u64, how: How, now: u64) -> Verdict {
+    if how is .Probe { return .Now }
+    let (room, ahead) = match how {
+        .Bulk => (p.orders.window - p.reserve(), p.orders.quantum),
+        _ => (p.orders.window, p.orders.quantum + 2 * p.mtu.size),
+    }
+    if p.in_flight + bytes > room {
+        // Until all that is now under way was answered, the window counts as what holds us back.
+        if how is .Bulk { p.limited = p.delivered + p.in_flight }
+        p.held = false
+        return .Full
+    }
+    if p.pace_at >= std.u64.saturating_add(now, p.time_for(ahead)) {
+        p.held = true
+        let early = if how is .Bulk { 0 } else { p.time_for(2 * p.mtu.size) }
+        return .At(std.num.max(std.u64.saturating_sub(p.pace_at, early), now + 1))
+    }
+    .Now
+}
+
+/// How long an urgent packet may be, by the window: a whole packet, or what bulk has left. 0 when nothing useful fits, so that
+/// only an ACK helps. Whether it may leave now is `may_send`'s to say, asked with this length.
+pub fn Path.urgent_room(p: Path) -> u64 {
+    let left = std.num.min(std.u64.saturating_sub(p.orders.window, p.in_flight), p.mtu.size)
+    if left < LEAST_URGENT { 0 } else { left }
+}
+
+pub fn Path.on_sent(mut p: Path, space: Space, packet: Packet, now: u64) {
+    if packet.in_flight {
+        if p.in_flight == 0 {
+            if p.app_limited > 0 && p.config.congestion is .Bbr { p.bbr.on_restart(p.plain(now), mut p.orders) }
+            p.first_sent = now
+            p.delivered_at = now
+        }
+        p.in_flight += packet.bytes
+        let from = if p.held { std.u64.saturating_sub(now, std.num.clamp(p.time_for(CATCH_UP * p.mtu.size), CATCH_UP_LEAST, CATCH_UP_MOST)) } else { now }
+        p.pace_at = std.u64.saturating_add(std.num.max(p.pace_at, from), p.time_for(packet.bytes))
+    }
+    let marked = !(p.marking is .Failed)
+    if packet.mtu_probe {
+        p.mtu.on_sent(packet.bytes, now)
+        p.length_probes += 1
+    }
+    let i = space.index()
+    if marked { p.spaces[i].marked += 1 }
+    p.spaces[i].add(packet.pn, Slot {
+        fate: .Out
+        eliciting: packet.eliciting
+        in_flight: packet.in_flight
+        mtu_probe: packet.mtu_probe
+        app_limited: p.app_limited > 0
+        marked
+        epoch: p.epoch
+        bytes: packet.bytes.to_u32()
+        flight: std.num.min(p.in_flight, std.u32.MAX.to_u64()).to_u32()
+        time: now
+        first_sent: p.first_sent
+        delivered_at: p.delivered_at
+        delivered: p.delivered
+        lost: p.lost
+    })
+}
+
+/// What the congestion control is told when no sample goes with it.
+priv fn Path.plain(p: Path, now: u64) -> Ack {
+    Ack {
+        now, acked: 0, fresh: 0, has: false, rtt: 0, rate: 0.0, over: 0, prior_delivered: 0, flight_then: p.in_flight, lost: 0
+        app_limited: p.app_limited > 0, delivered: p.delivered, in_flight: p.in_flight, limited: p.limited > p.delivered
+        recovering: p.recovering, smoothed: if p.rtt.known() { p.rtt.smoothed } else { 0 }, packet: p.mtu.size
+    }
+}
+
+/// An ACK. `ranges`: newest first, as the frame has them. `delay`: what the frame says, see `ack_delay_ns`.
+pub fn Path.on_ack(mut p: Path, space: Space, ranges: [Range], delay: u64, ecn: Option<Counts>, now: u64, mut news: News) fails { Violation } {
+    news.clear()
+    news.space = space
+    let i = space.index()
+    let before = p.spaces[i].largest_acked
+    let newest = p.spaces[i].take(ranges, mut news.acked)?
+    if news.acked.is_empty() { return }
+    let a = p.plain(now)
+    let (eliciting, marked, spurious, recovered) = (false, 0u64, false, false)
+    let (best, best_time, best_lost, best_first) = (0u64, 0u64, 0u64, 0u64)
+    let best_delivered_at: u64 = 0
+    for pn in news.acked {
+        let s = p.spaces[i].slots[p.spaces[i].at(pn)]
+        if s.eliciting { eliciting = true }
+        if s.marked { marked += 1 }
+        if s.epoch != p.epoch || !s.in_flight { continue }
+        p.mtu.carried(s.bytes.to_u64())
+        if s.late {
+            if p.recovering && p.episode > 0 && s.time <= p.recovery_from && !s.mtu_probe {
+                p.episode -= 1
+                spurious = p.episode == 0
+            }
+            continue
+        }
+        let bytes = s.bytes.to_u64()
+        p.in_flight -= bytes
+        p.delivered += bytes
+        a.acked += bytes
+        if s.time > p.recovery_from || p.recovery_from == 0 {
+            a.fresh += bytes
+            if p.recovering { recovered = true }
+        }
+        if s.mtu_probe { p.mtu.on_probe_acked(bytes) }
+        if s.bytes.to_u64() > p.mtu.how.least { p.mtu.suspect = 0 }
+        if !a.has || s.time > best_time || (s.time == best_time && pn > best) {
+            a.has = true
+            best = pn
+            best_time = s.time
+            best_lost = s.lost
+            best_first = s.first_sent
+            best_delivered_at = s.delivered_at
+            a.prior_delivered = s.delivered
+            a.flight_then = s.flight.to_u64()
+            a.app_limited = s.app_limited
+        }
+    }
+    let newest_slot = p.spaces[i].slots[p.spaces[i].at(ranges[0].last)]
+    if newest && eliciting && newest_slot.epoch == p.epoch && newest_slot.time >= p.awake_from {
+        let held = if space is .App {
+            if p.confirmed { std.num.min(delay, p.peer_delay) } else { delay }
+        } else {
+            0
+        }
+        p.rtt.on_sample(std.u64.saturating_sub(now, newest_slot.time), held, now)
+        p.awake_from = 0
+    }
+    if a.has {
+        a.rtt = if best_time >= p.awake_from { std.u64.saturating_sub(now, best_time) } else { p.rtt.smoothed }
+        // The longer of the two, so that neither a burst nor ACKs that come in one lump look like speed.
+        let span = std.num.max(std.u64.saturating_sub(best_time, best_first), std.u64.saturating_sub(now, best_delivered_at))
+        p.first_sent = best_time
+        p.delivered_at = now
+        a.over = p.delivered - a.prior_delivered
+        if span > 0 && span >= p.rtt.least { a.rate = a.over.to_f64() * 1.0e9 / span.to_f64() }
+        if p.app_limited > 0 && p.delivered > p.app_limited { p.app_limited = 0 }
+    }
+    let ce = p.check_marks(i, before == NEVER || ranges[0].last > before, marked, ecn)
+    p.give_up(i, now, mut news)
+    a.delivered = p.delivered
+    a.in_flight = p.in_flight
+    a.lost = p.lost - best_lost
+    a.smoothed = if p.rtt.known() { p.rtt.smoothed } else { 0 }
+    a.packet = p.mtu.size
+    if ce && a.has {
+        a.recovering = p.recovering
+        match p.config.congestion {
+            .Bbr => p.bbr.on_marked(a, p.orders),
+            _ => {
+                if best_time > p.recovery_from { p.cubic.on_congestion(a.packet, now) }
+            },
+        }
+        if best_time > p.recovery_from { p.start_recovery(now) }
+    } else if spurious && news.lost.is_empty() {
+        p.recovering = false
+        p.taken_back += 1
+        match p.config.congestion {
+            .Bbr => p.bbr.on_spurious(a, mut p.orders),
+            _ => p.cubic.on_spurious(),
+        }
+    } else if recovered && news.lost.is_empty() {
+        p.recovering = false
+        if p.config.congestion is .Bbr { p.bbr.on_recovered(mut p.orders) }
+    }
+    a.recovering = p.recovering
+    if a.has { p.steer(a) }
+    if p.validated || space is .Handshake {
+        p.validated = true
+        p.ptos = 0
+    }
+    p.waiting_from = now
+    p.spaces[i].trim(p.rtt.loss_delay(p.config.loss_time) + p.pto(), now)
+}
+
+priv fn Path.start_recovery(mut p: Path, now: u64) {
+    p.recovering = true
+    p.recovery_from = now
+    p.episode = 0
+    p.events += 1
+}
+
+/// Lets the congestion control draw its conclusions.
+priv fn Path.steer(mut p: Path, a: Ack) {
+    match p.config.congestion {
+        .Bbr => {
+            p.bbr.on_ack(a, mut p.orders)
+            // As the sampler's own mark: until what is under way now has been delivered.
+            if p.bbr.wants_app_limited() { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
+        },
+        _ => {
+            p.cubic.on_ack(a)
+            p.follow_cubic(a.packet)
+        },
+    }
+}
+
+priv fn Path.follow_cubic(mut p: Path, packet: u64) {
+    let window = p.cubic.window()
+    p.orders.window = window
+    if p.rtt.known() {
+        // A little faster than the window would (RFC 9002, section 7.7), twice as fast while that doubles.
+        let gain = if p.cubic.in_slow_start() { 2.0 } else { 1.25 }
+        p.orders.rate = gain * window.to_f64() * 1.0e9 / std.num.max(p.rtt.smoothed, 1_000).to_f64()
+        p.orders.quantum = quantum(p.orders.rate, packet)
+    }
+}
+
+/// Finds what is lost in space `i` and tells everyone.
+priv fn Path.give_up(mut p: Path, i: u64, now: u64, mut news: News) {
+    p.spaces[i].find_lost(p.config.loss_packets, p.rtt.loss_delay(p.config.loss_time), now, mut news.lost)
+    if news.lost.is_empty() { return }
+    let (long, first, answered) = (false, NEVER, p.recovering)
+    let (last_pn, limit) = (0u64, std.u64.saturating_mul(p.config.persistent, p.pto()))
+    for pn in news.lost {
+        let s = p.spaces[i].slots[p.spaces[i].at(pn)]
+        if s.epoch != p.epoch || !s.in_flight { continue }
+        let bytes = s.bytes.to_u64()
+        p.in_flight -= bytes
+        if s.mtu_probe {
+            // Says something about its length and nothing about the path (RFC 9000, section 14.4).
+            p.mtu.on_probe_lost(bytes, now)
+            p.length_probes_lost += 1
+            continue
+        }
+        p.lost += bytes
+        p.lost_packets += 1
+        if bytes > p.mtu.how.least { long = true }
+        if s.time > p.recovery_from || p.recovery_from == 0 {
+            if !(p.config.congestion is .Bbr) { p.cubic.on_congestion(p.mtu.size, now) }
+            p.start_recovery(now)
+        }
+        p.episode += 1
+        if p.config.congestion is .Bbr {
+            let a = Ack { flight_then: s.flight.to_u64(), lost: p.lost - s.lost, app_limited: s.app_limited, recovering: answered, ..p.plain(now) }
+            p.bbr.on_lost(a, bytes, p.orders)
+        }
+        // Persistent congestion: everything between two that wanted an answer, for that long (RFC 9002, section 7.6).
+        if s.eliciting && p.rtt.known() && s.time > p.rtt.first_at {
+            if first == NEVER || pn != last_pn + 1 { first = s.time }
+            if s.time - first > limit { news.persistent = true }
+        }
+        last_pn = pn
+    }
+    if news.persistent {
+        match p.config.congestion {
+            .Bbr => p.bbr.on_persistent(p.plain(now), mut p.orders),
+            _ => p.cubic.on_persistent(p.mtu.size),
+        }
+        p.recovery_from = 0
+        p.recovering = false
+    }
+    if !(p.config.congestion is .Bbr) { p.follow_cubic(p.mtu.size) }
+    if long && p.mtu.size > p.mtu.how.least {
+        p.mtu.suspect += 1
+        if p.mtu.suspect >= MTU_SUSPECTS { p.on_black_hole(now) }
+    }
+}
+
+priv fn Path.on_black_hole(mut p: Path, now: u64) {
+    p.mtu.on_black_hole(now)
+    p.black_holes += 1
+}
+
+/// Whether the peer's counts can be true (RFC 9000, section 13.4.2.1), and whether they tell of congestion.
+priv fn Path.check_marks(mut p: Path, i: u64, newer: bool, marked: u64, ecn: Option<Counts>) -> bool {
+    if p.marking is .Failed || !newer { return false }
+    let told = p.spaces[i].told
+    let .Some(c) = ecn else {
+        if marked > 0 { p.marking = .Failed }
+        return false
+    }
+    let honest = c.ect0 >= told.ect0 && c.ce >= told.ce && c.ect1 == 0 && c.ect0 <= p.spaces[i].marked && c.ce <= p.spaces[i].marked
+        && (c.ect0 - told.ect0) + (c.ce - told.ce) >= marked
+    if !honest {
+        p.marking = .Failed
+        return false
+    }
+    p.spaces[i].told = c
+    if marked > 0 { p.marking = .Capable }
+    c.ce > told.ce
+}
+
+/// When `on_timer` wants to be called; never, if there is nothing to wait for.
+pub fn Path.timer(p: Path) -> u64 {
+    let lost = p.next_loss()
+    if lost.at != NEVER { return lost.at }
+    p.next_probe().at
+}
+
+@derive(Copy)
+struct Due { at: u64, space: Space }
+
+priv fn Path.next_loss(p: Path) -> Due {
+    let due = Due { at: NEVER, space: .Initial }
+    for s in [Space.Initial, Space.Handshake, Space.App] {
+        let at = p.spaces[s.index()].loss_at
+        if at < due.at { due = Due { at, space: s } }
+    }
+    due
+}
+
+/// How long after the last question the next one goes out, when nobody answers. Not in RFC 9002, which has it double without end
+/// (section 6.2.1): after a minute's gap in the line the connection would stand still for another. On a slow line it is one and a
+/// half round trips, so that the line does not fill with questions, and never less than the first wait.
+priv fn Path.wait(p: Path, first: u64) -> u64 {
+    let most = if p.rtt.smoothed > WAIT_MOST / 3 * 2 { p.rtt.smoothed + p.rtt.smoothed / 2 } else if p.patience <= HASTY { WAIT_MOST_HASTY } else { WAIT_MOST }
+    std.num.min(std.u64.saturating_mul(first, 1u64 << std.num.min(p.ptos, 16)), std.num.max(first, most))
+}
+
+/// RFC 9002, appendix A.8.
+priv fn Path.next_probe(p: Path) -> Due {
+    let due = Due { at: NEVER, space: .Initial }
+    if p.blocked { return due }
+    let out = false
+    for s in [Space.Initial, Space.Handshake, Space.App] {
+        let i = s.index()
+        if p.spaces[i].eliciting_out == 0 { continue }
+        // 0-RTT that waits for the handshake is no reason not to push that on.
+        if s is .App && !p.confirmed { continue }
+        out = true
+        let at = std.u64.saturating_add(p.spaces[i].eliciting_at, p.wait(if s is .App { p.pto() } else { p.rtt.pto() }))
+        if at < due.at { due = Due { at, space: s } }
+    }
+    // Nobody acknowledges 0-RTT before the handshake is complete, and it may fill the window, so that the handshake's last
+    // message cannot leave but as a probe.
+    let early = !p.confirmed && p.spaces[2].eliciting_out > 0
+    if !out && (!p.validated || early) {
+        // Or the server may be waiting for us to prove our address, and we for its answer.
+        let space: Space = if p.spaces[1].next > 0 { .Handshake } else { .Initial }
+        due = Due { at: std.u64.saturating_add(p.waiting_from, p.wait(p.rtt.pto())), space }
+    }
+    due
+}
+
+priv fn Path.long_out(p: Path) -> bool {
+    for i in 0..3u64 { if p.spaces[i].any_longer(p.mtu.how.least, p.epoch) { return true } }
+    false
+}
+
+pub fn Path.on_timer(mut p: Path, now: u64, mut news: News) {
+    news.clear()
+    let lost = p.next_loss()
+    if lost.at != NEVER {
+        if lost.at > now { return }
+        news.space = lost.space
+        p.give_up(lost.space.index(), now, mut news)
+        return
+    }
+    let due = p.next_probe()
+    if due.at > now { return }
+    news.space = due.space
+    news.probe = .Some(due.space)
+    if p.config.client && !p.confirmed {
+        // 0-RTT that came before the server knew us was thrown away, and nobody will say so. RFC 9002 lets a timeout give up what
+        // is under way (section 6.2.4), and such a loss be no sign of congestion (section 7.4). Else it fills the window, and the
+        // handshake's last message waits for one more timeout.
+        p.in_flight -= p.spaces[2].give_back(std.u64.saturating_sub(now, p.rtt.pto()), p.epoch, mut news.lost)
+        if !news.lost.is_empty() { news.space = .App }
+    }
+    p.ptos += 1
+    p.waiting_from = now
+    if p.ptos >= PTOS_TO_SHRINK {
+        // Only an unanswered long packet says something about long ones. It may have left after the third timeout.
+        if p.mtu.size > p.mtu.how.least && p.long_out() { p.on_black_hole(now) }
+        // Nothing marked has arrived yet: maybe because it was marked.
+        if p.marking is .Testing { p.marking = .Failed }
+    }
+}
+
+/// There was room to send and no data. For data that the peer's flow control holds back there is `held_back`.
+pub fn Path.idle(mut p: Path, now: u64) {
+    let _ = now
+    p.held = false
+    if p.in_flight < p.orders.window { p.app_limited = std.num.max(p.delivered + p.in_flight, 1) }
+}
+
+/// There was room to send, and data that only the peer's flow control holds back. Its limit may be more than the line holds, or
+/// less, when the app there reads slowly. A queue tells: without one the line is not full, and what we send is not its rate.
+pub fn Path.held_back(mut p: Path, now: u64) {
+    p.held = false
+    if !p.rtt.known() || p.rtt.smoothed <= p.rtt.least + p.rtt.least / 16 { p.idle(now) }
+}
+
+/// The keys of a space are gone, and with them the packets.
+pub fn Path.discard(mut p: Path, space: Space, now: u64) {
+    let i = space.index()
+    for pn in p.spaces[i].base..p.spaces[i].next {
+        let s = p.spaces[i].slots[p.spaces[i].at(pn)]
+        if s.fate is .Out && s.in_flight && s.epoch == p.epoch { p.in_flight -= s.bytes.to_u64() }
+    }
+    let next = p.spaces[i].next
+    p.spaces[i] = Sent.new()
+    p.spaces[i].base = next
+    p.spaces[i].next = next
+    p.spaces[i].oldest = next
+    p.ptos = 0
+    p.waiting_from = now
+}
+
+/// The handshake is confirmed.
+pub fn Path.confirmed(mut p: Path) {
+    p.confirmed = true
+    p.validated = true
+}
+
+/// The peer has shown that it takes our address for ours.
+pub fn Path.peer_validated(mut p: Path) { p.validated = true }
+
+/// After how long a silence the connection, or this path, is given up. A short one makes us ask more often.
+pub fn Path.idle_timeout(mut p: Path, time: u64) { p.patience = time }
+
+/// The peer's max_ack_delay, in ns.
+pub fn Path.peer_ack_delay(mut p: Path, max: u64) { p.peer_delay = std.num.min(max, 16_384 * MS) }
+
+/// Whether the server has sent all it may to an address that is not proven: then no timer runs.
+pub fn Path.amplification_blocked(mut p: Path, blocked: bool, now: u64) {
+    let _ = now
+    p.blocked = blocked
+}
+
+/// The program was stopped until now, and the clock that `now` is from as well.
+pub fn Path.stood_still(mut p: Path, now: u64) { p.awake_from = now }
+
+/// Whether something sent since then was acknowledged.
+pub fn Path.has_answer(p: Path) -> bool { p.awake_from == 0 }
+
+/// The line may work again: the next timeout comes as if none had gone by before. Window and round trip stay.
+pub fn Path.wake(mut p: Path, now: u64) {
+    p.ptos = 0
+    p.waiting_from = now
+}
+
+/// The path leads another way now. Packet numbers go on; everything measured starts anew.
+pub fn Path.moved(mut p: Path, now: u64) {
+    let packet = std.num.min(std.num.max(p.config.packet, p.mtu.how.least), p.mtu.most)
+    let window = first_window(packet)
+    p.epoch = p.epoch.wrapping_add(1)
+    p.in_flight = 0
+    p.rtt = Rtt.new(p.config.rtt)
+    p.ptos = 0
+    p.waiting_from = now
+    p.app_limited = 0
+    p.limited = 0
+    p.recovering = false
+    p.recovery_from = 0
+    p.episode = 0
+    p.bbr = Bbr.new(window, p.config.seed ^ now, now)
+    p.cubic = Cubic.new(p.config.congestion is .Reno, window)
+    p.orders = Orders { window, rate: first_rate(window, MS), quantum: window }
+    p.pace_at = 0
+    p.held = false
+    p.mtu = Mtu.new(p.mtu.how, packet, p.mtu.most)
+    // Counts go on over all ways, so what the old one did to the marks would be held against the new one.
+    p.marking = .Failed
+}
+
+/// Whether a packet given up now was so for the time it took, and not only for later ones that arrived.
+pub fn Path.was_late(p: Path, space: Space, pn: u64) -> bool {
+    let i = space.index()
+    p.spaces[i].largest_acked == NEVER || p.spaces[i].largest_acked < std.u64.saturating_add(pn, p.config.loss_packets)
+}
+
+/// Three probe timeouts in a row went by, and since then nothing that we sent here was acknowledged.
+pub fn Path.is_silent(p: Path) -> bool { p.ptos >= PTOS_TO_SHRINK }
+
+/// The probe timeout, without backoff: three times it is what closing, idling and paths wait.
+pub fn Path.pto(p: Path) -> u64 { p.rtt.pto() + p.peer_delay }
+
+/// How long a packet may be.
+pub fn Path.packet_size(p: Path) -> u64 { p.mtu.size }
+
+/// The length of a probe that is due, if one is. Send it padded to that, with `mtu_probe`, when `may_send` allows it.
+pub fn Path.packet_probe(p: Path, now: u64) -> Option<u64> {
+    if !p.confirmed || p.ptos > 0 { return .None }
+    p.mtu.next(now)
+}
+
+/// The peer's max_udp_payload_size.
+pub fn Path.peer_max_payload(mut p: Path, bytes: u64) { p.mtu.hold(std.num.max(bytes, LEAST_PACKET)) }
+
+/// What to mark packets with.
+pub fn Path.ecn(p: Path) -> Ecn { if p.marking is .Failed { .NotEct } else { .Ect0 } }
+
+pub fn Path.stats(p: Path) -> Stats {
+    Stats {
+        latest_rtt: p.rtt.latest
+        smoothed_rtt: p.rtt.smoothed
+        least_rtt: if p.rtt.known() { p.rtt.least } else { 0 }
+        rtt_variation: p.rtt.variation
+        window: p.orders.window
+        in_flight: p.in_flight
+        rate: p.orders.rate.to_u64()
+        delivered_bytes: p.delivered
+        lost_packets: p.lost_packets
+        lost_bytes: p.lost
+        congestion_events: p.events
+        spurious_events: p.taken_back
+        length_probes: p.length_probes
+        length_probes_lost: p.length_probes_lost
+        black_holes: p.black_holes
+        delivery_rate: if p.config.congestion is .Bbr { p.bbr.delivers() } else { .None }
+        probe_rtts: p.bbr.probe_rtts
+        packet_size: p.mtu.size
+        timeouts: p.ptos
+    }
+}

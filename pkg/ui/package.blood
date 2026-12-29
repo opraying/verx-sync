@@ -1,0 +1,10 @@
+/// sync_ui — Thin Elm-style UI adapter (zero closures, zero signals, caps: []).
+/// Matches Elm-style host `ui/core` (`Component.view`, `wants`, `database.Live.waits()`).
+Package {
+    name: "sync_ui"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sync_state" }
+    ]
+}

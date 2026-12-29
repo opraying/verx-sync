@@ -1,0 +1,127 @@
+namespace sync_license
+
+@derive(Eq, Show, std.Json)
+pub enum LicenseError {
+    InvalidSignature
+    Expired
+    WorkspaceMismatch
+    SeatLimitExceeded { max_devices: u64, attempted_device: str }
+    MalformedKey
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LicenseCert {
+    pub workspace_id: str
+    pub max_devices: u64
+    pub expires_at_ms: u64
+    pub issuer_pubkey_hex: str
+    pub signature_hex: str
+}
+
+pub fn cert_signing_payload(workspace_id: str, max_devices: u64, expires_at_ms: u64) -> str {
+    "verx-cert-v1|${workspace_id}|${max_devices}|${expires_at_ms}"
+}
+
+pub fn issue_cert(
+    issuer_seed: [u8; 32],
+    workspace_id: str,
+    max_devices: u64,
+    expires_at_ms: u64,
+) -> LicenseCert {
+    let pubkey: [u8; 32] = std.crypto.ed25519_public(issuer_seed)
+    let payload: Vec<u8> = std.bytes.of_str(cert_signing_payload(workspace_id, max_devices, expires_at_ms))
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(issuer_seed, payload.view_of())
+    LicenseCert {
+        workspace_id: workspace_id.clone(),
+        max_devices: max_devices,
+        expires_at_ms: expires_at_ms,
+        issuer_pubkey_hex: std.enc.hex_32(pubkey),
+        signature_hex: std.enc.hex_str(sig[..]),
+    }
+}
+
+pub fn verify_cert(
+    cert: LicenseCert,
+    trusted_issuer_pubkey: [u8; 32],
+    expected_workspace_id: str,
+    now_ms: u64,
+) fails { LicenseError } {
+    if cert.workspace_id != expected_workspace_id {
+        fail LicenseError.WorkspaceMismatch
+    }
+    if now_ms > cert.expires_at_ms {
+        fail LicenseError.Expired
+    }
+    let expected_hex: str = std.enc.hex_32(trusted_issuer_pubkey)
+    if cert.issuer_pubkey_hex != expected_hex {
+        fail LicenseError.InvalidSignature
+    }
+    let sig_vec: Vec<u8> = std.enc.hex_decode_vec(cert.signature_hex) catch {
+        _ => fail LicenseError.MalformedKey
+    }
+    if sig_vec.len() != 64u64 {
+        fail LicenseError.InvalidSignature
+    }
+    let payload: Vec<u8> = std.bytes.of_str(cert_signing_payload(cert.workspace_id, cert.max_devices, cert.expires_at_ms))
+    let check: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+        trusted_issuer_pubkey,
+        payload.view_of(),
+        sig_vec.view_of(),
+    )
+    match check {
+        .Valid => ()
+        .Invalid => fail LicenseError.InvalidSignature
+    }
+}
+
+pub struct DeviceIdentity {
+    pub agent_id: u32
+    pub name: str
+    pub seed: [u8; 32]
+    pub pubkey_hex: str
+}
+
+pub fn DeviceIdentity.from_seed(agent_id: u32, name: str, seed: [u8; 32]) -> DeviceIdentity {
+    let pk: [u8; 32] = std.crypto.ed25519_public(seed)
+    DeviceIdentity {
+        agent_id: agent_id,
+        name: name.clone(),
+        seed: seed,
+        pubkey_hex: std.enc.hex_32(pk),
+    }
+}
+
+@derive(Eq, Show)
+pub struct SeatGuard {
+    pub cert: LicenseCert
+    pub trusted_issuer_pubkey: [u8; 32]
+    pub seats: Vec<str>
+}
+
+pub fn SeatGuard.new(cert: LicenseCert, trusted_issuer_pubkey: [u8; 32]) -> SeatGuard {
+    SeatGuard {
+        cert: cert.clone(),
+        trusted_issuer_pubkey: trusted_issuer_pubkey,
+        seats: Vec.new<str>(),
+    }
+}
+
+pub fn SeatGuard.admit(mut g: SeatGuard, device_pubkey_hex: str, now_ms: u64) fails { LicenseError } {
+    verify_cert(g.cert, g.trusted_issuer_pubkey, g.cert.workspace_id, now_ms)?
+    for s in g.seats {
+        if s == device_pubkey_hex {
+            return ()
+        }
+    }
+    if g.seats.len() >= g.cert.max_devices {
+        fail LicenseError.SeatLimitExceeded {
+            max_devices: g.cert.max_devices,
+            attempted_device: device_pubkey_hex.clone(),
+        }
+    }
+    g.seats.push(device_pubkey_hex.clone())
+}
+
+pub fn SeatGuard.seat_count(g: SeatGuard) -> u64 {
+    g.seats.len()
+}

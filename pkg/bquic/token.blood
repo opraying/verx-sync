@@ -1,0 +1,105 @@
+/// Tokens: what shows that a client is where it says. A Retry gives one for right now, `address_token` one for another day.
+namespace bquic
+
+/// What a server makes its tokens with, and how long they count.
+@derive(Copy)
+pub struct TokenRules {
+    /// Whoever knows it can make tokens. It has to stay the same over restarts, and for all servers that stand in for each
+    /// other.
+    pub secret: [u8; 32],
+    /// For those of a Retry.
+    pub retry_ms: u64 = 15_000,
+    /// For those of `address_token`.
+    pub address_ms: u64 = 1_209_600_000,
+}
+
+/// What a caller's token says about it.
+@derive(Copy, Eq, Show)
+pub enum Proof {
+    /// There is none, or none that counts. It is a caller like any other.
+    Nothing,
+    /// It answers our Retry, so it is where it says.
+    Retried,
+    /// It was given to this address after an earlier handshake, and counts until `until_ns`. Whether it was used before only a
+    /// record of all that were can tell, such as `UsedTokens`: `Caller.trust` if not.
+    Token { id: [u8; 16], until_ns: u64 },
+    /// It is from a Retry, but too old or for somebody else: `Caller.refuse` with `INVALID_TOKEN`.
+    Stale,
+}
+
+const RETRY: u8 = 1
+const ADDRESS: u8 = 2
+
+struct Token { id: [u8; 16], kind: u8, made: u64, cid: bquic_wire.ConnectionId, whom: str }
+
+/// 2020. A clock that counts from the start of the machine does not get there.
+priv const AFTER_ALL_BOOTS: u64 = 1_577_836_800_000_000_000
+
+/// Fails when `wall_ns` can only be from the other clock: with it a token would count for ever, or never.
+fn check_wall(wall_ns: u64) fails { Error } {
+    if wall_ns < AFTER_ALL_BOOTS { fail .InvalidArgument { detail: "wall_ns is the time since 1970, not that of now_ns" } }
+}
+
+/// An address without the port, which changes from one connection to the next.
+fn host_of(a: std.sys.SocketAddr) -> str { a.with_port(0).text() }
+
+/// 16 random bytes, and then the rest, sealed with a key that no other token has.
+fn seal_token(secret: [u8; 32], kind: u8, made: u64, cid: bquic_wire.ConnectionId, whom: str) -> std.bytes.Bytes needs { bquic_native.Native } fails { Error } {
+    let (id, plain, token) = (random16(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    plain.push_byte(kind)
+    plain.push_u64_be(made)
+    plain.push_byte(cid.len().to_u8())
+    cid.write_to(mut plain)
+    plain.push_str(whom)
+    token.push_bytes(id)
+    std.crypto.aes_gcm_seal(std.crypto.hmac_sha256(secret, id), [0u8; 12], b"", plain.view_of(), mut token) catch { _ => fail .InternalError { detail: "no token" } }
+    token
+}
+
+/// None: we did not make it.
+fn open_token(secret: [u8; 32], token: [u8]) -> Option<Token> {
+    if token.len() < 16 + 10 + bquic_wire.TAG_LEN { return .None }
+    let (id, plain): ([u8; 16], std.bytes.Bytes) = ([0; 16], std.bytes.Bytes.new())
+    let _ = std.slice.copy_bytes(mut id, token[0..16])
+    if (try std.crypto.aes_gcm_open(std.crypto.hmac_sha256(secret, id), [0u8; 12], b"", token[16..token.len()], mut plain)).is_err() { return .None }
+    let end = 10 + plain.byte(9).to_u64()
+    if end > plain.len() { return .None }
+    let .Ok(cid) = try bquic_wire.ConnectionId.from_bytes(plain.view_of()[10..end]) else { return .None }
+    .Some(Token { id, kind: plain.byte(0), made: std.bytes.load_u64_be(plain.view_of(), 1), cid, whom: text_of(plain.view_of()[end..plain.len()]) })
+}
+
+/// A token for a client whose handshake is complete, for `Connection.give_token`. With it `remote` counts as proven at its next
+/// connection, from any port. `wall_ns`: the time since 1970, as `std.time.wall_ns` gives it.
+pub fn address_token(rules: TokenRules, remote: std.sys.SocketAddr, wall_ns: u64) -> std.bytes.Bytes needs { bquic_native.Native } fails { Error } {
+    check_wall(wall_ns)?
+    seal_token(rules.secret, ADDRESS, wall_ns, bquic_wire.ConnectionId.empty(), host_of(remote))?
+}
+
+/// Which tokens of `address_token` were used, so that each counts once (RFC 9000, section 8.1.4).
+// note: only in memory. After a restart with the same secret each counts once more.
+pub struct UsedTokens {
+    priv most: u64,
+    /// Until when each would count, by half of its id.
+    priv until: Map<u64, u64>,
+    priv swept: u64,
+}
+
+/// Remembers `most` at once, at 16 bytes and what a `Map` needs.
+pub fn UsedTokens.new(most: u64) -> UsedTokens { UsedTokens { most, until: Map.new(), swept: 0 } }
+
+/// Whether this is the first time. When there is no room to remember it: false, and the caller has to prove itself as others do.
+pub fn UsedTokens.take(mut u: UsedTokens, id: [u8; 16], until_ns: u64, wall_ns: u64) -> bool fails { Error } {
+    check_wall(wall_ns)?
+    // They are our own random numbers, so nobody can choose where in the map they are.
+    let key = std.bytes.load_u64_le(id, 0)
+    if until_ns < wall_ns || u.until.contains(key) { return false }
+    if u.until.len() >= u.most && wall_ns >= std.u64.saturating_add(u.swept, 60_000 * MS) {
+        u.swept = wall_ns
+        let still: Map<u64, u64> = Map.new()
+        u.until.for_each { k, at => if at >= wall_ns { still.insert(k, at) } }
+        u.until = move still
+    }
+    if u.until.len() >= u.most { return false }
+    u.until.insert(key, until_ns)
+    true
+}

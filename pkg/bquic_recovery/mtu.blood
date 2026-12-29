@@ -1,0 +1,96 @@
+namespace bquic_recovery
+
+/// Every path has to carry this much (RFC 9000, section 14).
+pub const LEAST_PACKET: u64 = 1_200
+/// What Ethernet carries, less IP and UDP headers. Tried first, since most paths carry it and few carry more.
+const ETHERNET: u64 = 1_452
+const MTU_TRIES: u64 = 3
+const MTU_SUSPECTS: u64 = 3
+
+/// How the longest packet is searched for.
+@derive(Copy, Eq, Show)
+pub struct Search {
+    /// So much every path here is known to carry: it is never doubted. From `LEAST_PACKET`.
+    pub least: u64 = LEAST_PACKET
+    /// The search ends when it is this close. From 2.
+    pub step: u64 = 20
+    /// How long after a search the next begins, and how long after long packets stopped arriving.
+    pub again: u64 = 600_000_000_000
+    pub after_black_hole: u64 = 600_000_000_000
+}
+
+/// The search for the longest packet a path carries (RFC 8899), by the caller's probes.
+struct Mtu {
+    how: Search
+    size: u64
+    /// The longest worth trying. Lowered while longer ones fail.
+    high: u64
+    most: u64
+    /// Of the probe under way, or 0.
+    trying: u64 = 0
+    tries: u64 = 0
+    again_at: u64 = NEVER
+    /// How many times in a row only long packets were lost.
+    suspect: u64 = 0
+}
+
+fn Mtu.new(how: Search, size: u64, most: u64) -> Mtu { Mtu { how, size, high: std.num.max(size, most), most: std.num.max(size, most) } }
+
+fn Mtu.next(m: Mtu, now: u64) -> Option<u64> {
+    if m.trying > 0 { return .None }
+    let high = if now >= m.again_at { m.most } else { m.high }
+    if high <= m.size { return .None }
+    if m.size < ETHERNET && ETHERNET < high { return .Some(ETHERNET) }
+    if high == m.most { return .Some(high) }
+    if high - m.size < m.how.step { return .None }
+    .Some(m.size + (high - m.size) / 2)
+}
+
+fn Mtu.on_sent(mut m: Mtu, bytes: u64, now: u64) {
+    if now >= m.again_at {
+        m.high = m.most
+        m.again_at = NEVER
+    }
+    m.trying = bytes
+}
+
+fn Mtu.on_probe_acked(mut m: Mtu, bytes: u64) {
+    m.trying = 0
+    m.tries = 0
+    m.carried(bytes)
+}
+
+/// A packet of `bytes` has arrived. If that is longer than what is sent now, it went out before `on_black_hole`, which was wrong:
+/// only the ACK was late.
+fn Mtu.carried(mut m: Mtu, bytes: u64) {
+    m.size = std.num.max(m.size, std.num.min(bytes, m.most))
+    m.high = std.num.max(m.high, m.size)
+}
+
+fn Mtu.on_probe_lost(mut m: Mtu, bytes: u64, now: u64) {
+    m.trying = 0
+    m.tries += 1
+    if m.tries < MTU_TRIES { return }
+    m.tries = 0
+    // Between Ethernet and the most there is hardly a path, so that is not searched.
+    m.high = std.num.max(m.size, std.num.min(bytes - 1, ETHERNET))
+    m.again_at = std.u64.saturating_add(now, m.how.again)
+}
+
+/// The peer takes no more than `most`.
+fn Mtu.hold(mut m: Mtu, most: u64) {
+    m.most = std.num.min(m.most, most)
+    m.high = std.num.min(m.high, most)
+    m.size = std.num.min(m.size, most)
+    m.how.least = std.num.min(m.how.least, most)
+}
+
+/// Back to what every path carries: long packets have stopped arriving.
+fn Mtu.on_black_hole(mut m: Mtu, now: u64) {
+    m.size = std.num.min(m.size, m.how.least)
+    m.high = m.size
+    m.trying = 0
+    m.tries = 0
+    m.suspect = 0
+    m.again_at = std.u64.saturating_add(now, m.how.after_black_hole)
+}

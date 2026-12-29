@@ -1,0 +1,12 @@
+/// fibrine_doc — collaborative document: a map from key to LWW scalar, mergeable nested map, or
+/// collaborative text. Nested containers merge recursively; a scalar write is last-writer-wins by
+/// its stamp.
+Package {
+    name: "fibrine_doc"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fibrine_core" }
+        Dep { name: "fibrine_text" }
+    ]
+}

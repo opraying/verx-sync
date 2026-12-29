@@ -1,0 +1,7 @@
+namespace bquic
+
+/// The one version spoken: RFC 9000.
+pub const VERSION_1: u32 = 0x0000_0001u32
+
+/// A server throws away a client's first packet when it is shorter (RFC 9000, section 14.1).
+pub const MIN_INITIAL_UDP_PAYLOAD: u64 = bquic_wire.MIN_INITIAL_DATAGRAM

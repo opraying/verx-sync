@@ -1,0 +1,22 @@
+diff --git a/pkg/bquic_native/package.blood b/pkg/bquic_native/package.blood
+index 4ea03c8..e08b8ef 100644
+--- a/pkg/bquic_native/package.blood
++++ b/pkg/bquic_native/package.blood
+@@ -44,14 +44,12 @@ Package {
+             c_sources: ["mask.c", "tls.c", "udp.c"]
+             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+         }
+-        macos: Link { libs: ["ssl", "crypto"], include_dirs: ["macos/include"], lib_dirs: ["macos/lib"] }
++        macos: Link { libs: ["ssl", "crypto"], c_flags: ["-I/opt/homebrew/include"], ld_flags: ["-L/opt/homebrew/lib"] }
+         // tls.c asks for the two of its processor. "optional=" allows a library and links it only if a C file asks for it.
+         // note: Blood's guide does not have it. It was read in Blood 0.0.23, compiler/drive_core/toolchain/elf_deplibs.blood,
+         // and a later one may change it. The CI's step "A program that depends on bquic" would show that.
+         linux: Link {
+-            libs: ["optional=ssl-x86_64", "optional=crypto-x86_64", "optional=ssl-arm64", "optional=crypto-arm64"]
+-            include_dirs: ["linux/include"]
+-            lib_dirs: ["linux/lib"]
++            libs: ["ssl", "crypto"]
+         }
+     }
+ }
+\ No newline at end of file

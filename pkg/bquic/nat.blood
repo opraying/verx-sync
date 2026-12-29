@@ -1,0 +1,219 @@
+/// Finding a direct path between two ends behind routers, with the frames that iroh 1.7.0 has for it, and what address the
+/// peer sees us at (draft-seemann-quic-address-discovery).
+///
+/// The server names its addresses as it learns them (ADD_ADDRESS). The client begins a round (`reach_out`): it names its own
+/// (REACH_OUT), and then both send questions to all addresses of the other, so that each router sees a packet go out before
+/// one comes in. Where the client gets an answer it opens a path, as a backup until the application says otherwise.
+namespace bquic
+
+/// How often one address is asked in a round, and the time from the first to the second question. Both are iroh's.
+priv const QUESTIONS: u64 = 9
+priv const FIRST_PAUSE: u64 = bquic_recovery.INITIAL_RTT / 10
+priv const LONGEST_PAUSE: u64 = 2_000_000_000
+/// Questions we remember, in case the peer makes us send ever more.
+priv const ASKED_MOST: u64 = 1_024
+
+/// An address where the peer may be.
+@derive(Copy)
+struct Candidate {
+    /// The number that the peer gave it.
+    seq: u64,
+    addr: std.sys.SocketAddr,
+    left: u64,
+}
+
+@derive(Copy)
+struct Own { seq: u64, addr: std.sys.SocketAddr }
+
+@derive(Copy)
+struct Asked { data: u64, addr: std.sys.SocketAddr }
+
+@derive(Copy)
+struct Found { local: std.sys.SocketAddr, remote: std.sys.SocketAddr }
+
+struct Nat {
+    /// Both sides want it.
+    on: bool,
+    /// How many addresses the peer keeps of us.
+    most: u64,
+    own: Vec<Own>,
+    next_seq: u64,
+    round: u64,
+    attempt: u64,
+    /// When the next questions are due.
+    at: u64,
+    candidates: Vec<Candidate>,
+    todo: Vec<std.sys.SocketAddr>,
+    asked: Vec<Asked>,
+    /// Answers for which no path is open yet.
+    found: Vec<Found>,
+}
+
+fn Nat.new() -> Nat { Nat { on: false, most: 0, own: [], next_seq: 0, round: 0, attempt: 0, at: NEVER, candidates: [], todo: [], asked: [], found: [] } }
+
+/// Puts a question to every address that has not answered on the list, and sets the time for the next.
+fn Nat.tick(mut n: Nat, now: u64) {
+    let more = false
+    for i in 0..n.candidates.len() {
+        if n.candidates[i].left == 0 { continue }
+        n.candidates[i].left -= 1
+        if n.candidates[i].left > 0 { more = true }
+        let addr = n.candidates[i].addr
+        if !n.todo.contains(addr) { n.todo.push(addr) }
+    }
+    // They double from the second on.
+    let pause = std.num.min(FIRST_PAUSE << std.u64.saturating_sub(std.num.min(n.attempt, 8), 1), LONGEST_PAUSE)
+    n.attempt += 1
+    n.at = if more { now + pause } else { NEVER }
+}
+
+priv fn Nat.begin(mut n: Nat, round: u64) {
+    n.round = round
+    n.attempt = 0
+    n.todo.clear()
+    n.asked.clear()
+}
+
+/// Whether this answers a question of ours, from where it was asked.
+fn Nat.on_answer(mut n: Nat, data: u64, here: std.sys.SocketAddr, there: std.sys.SocketAddr, client: bool) -> bool {
+    let ours = false
+    for a in n.asked { if a.data == data && a.addr == there { ours = true } }
+    if !ours { return false }
+    for i in 0..n.candidates.len() { if n.candidates[i].addr == there { n.candidates[i].left = 0 } }
+    if client { n.found.push(Found { local: here, remote: there }) }
+    true
+}
+
+/// A question for `addr`. Gives what the answer has to say.
+fn Nat.ask(mut n: Nat, addr: std.sys.SocketAddr) -> u64 needs { bquic_native.Native } {
+    let data = std.bytes.load_u64_le(random16(), 0)
+    if n.asked.len() < ASKED_MOST { n.asked.push(Asked { data, addr }) }
+    data
+}
+
+// Frames that came.
+
+priv fn not_agreed() -> Violation { Violation { code: 0x0a, why: "a frame of an extension that was not agreed on" } }
+
+fn Connection.on_add_address(mut c: Connection, seq: u64, addr: std.sys.SocketAddr) fails { Violation } {
+    if !c.nat.on || c.role is .Server { fail not_agreed() }
+    for i in 0..c.nat.candidates.len() {
+        if c.nat.candidates[i].seq != seq { continue }
+        if c.nat.candidates[i].addr != addr {
+            c.nat.candidates[i] = Candidate { seq, addr, left: 0 }
+            c.streams.events.push_back(.AddressAdded { addr })
+        }
+        return
+    }
+    if c.nat.candidates.len() >= c.config.max_peer_addresses { return }
+    // It is asked in the next round, which is for the application to begin.
+    c.nat.candidates.push(Candidate { seq, addr, left: 0 })
+    c.streams.events.push_back(.AddressAdded { addr })
+}
+
+fn Connection.on_remove_address(mut c: Connection, seq: u64) fails { Violation } {
+    if !c.nat.on || c.role is .Server { fail not_agreed() }
+    for i in 0..c.nat.candidates.len() {
+        if c.nat.candidates[i].seq != seq { continue }
+        let addr = c.nat.candidates[i].addr
+        c.nat.candidates[i] = c.nat.candidates[c.nat.candidates.len() - 1]
+        c.nat.candidates.truncate(c.nat.candidates.len() - 1)
+        c.streams.events.push_back(.AddressRemoved { addr })
+        return
+    }
+}
+
+fn Connection.on_reach_out(mut c: Connection, round: u64, addr: std.sys.SocketAddr, now: u64) fails { Violation } {
+    if !c.nat.on || c.role is .Client { fail not_agreed() }
+    if round < c.nat.round { return }
+    if round > c.nat.round {
+        c.nat.begin(round)
+        c.nat.candidates.clear()
+    }
+    for x in c.nat.candidates { if x.addr == addr { return } }
+    if c.nat.candidates.len() >= c.config.max_peer_addresses { fail Violation { code: 0x0a, why: "more addresses than we keep" } }
+    c.nat.candidates.push(Candidate { seq: 0, addr, left: QUESTIONS - 1 })
+    c.nat.todo.push(addr)
+    if c.nat.at == NEVER { c.nat.at = now + FIRST_PAUSE }
+}
+
+/// Where the peer sees us on way `w`.
+fn Connection.on_observed(mut c: Connection, w: u64, seq: u64, addr: std.sys.SocketAddr) fails { Violation } {
+    if !c.config.take_observed { fail not_agreed() }
+    let news = if c.ways[w].seen_seq is .Some(s) { seq > s } else { true }
+    if !news { return }
+    c.ways[w].seen_seq = .Some(seq)
+    if c.ways[w].seen_as == .Some(addr) { return }
+    c.ways[w].seen_as = .Some(addr)
+    c.streams.events.push_back(.ObservedAddress { path: c.ways[w].id, addr })
+}
+
+/// Where the peer sees us, by its last word on the path in use. Only with `take_observed`, and it is only what the peer says.
+pub fn Connection.seen_at(c: Connection) -> Option<std.sys.SocketAddr> { c.ways[c.chief()].seen_as }
+
+/// Whether we tell the peer where we see it.
+fn Connection.tells(c: Connection) -> bool { c.config.send_observed && c.peer.address_role is .Some(.Receives | .Both) }
+
+/// Opens paths where there was an answer. What finds no number or id yet waits.
+fn Connection.open_found(mut c: Connection, now: u64) needs { bquic_native.Native } {
+    for f in std.mem.replace(mut c.nat.found, []) {
+        let known = false
+        for w in c.ways { if w.stage == .Open && w.remote == f.remote && w.local == f.local { known = true } }
+        if known { continue }
+        if (try c.open_path(f.local, f.remote, true, now)) is .Err(.WouldBlock) { c.nat.found.push(f) }
+    }
+}
+
+// For the application.
+
+/// Names an address where we may be reached. A server tells the client at once, a client with its next `reach_out`.
+pub fn Connection.add_address(mut c: Connection, addr: std.sys.SocketAddr) fails { Error } {
+    c.usable()?
+    if !c.nat.on { fail .InvalidState { detail: "the peer does not look for direct paths" } }
+    for o in c.nat.own { if o.addr == addr { return } }
+    if c.nat.own.len() >= c.nat.most { fail .InvalidArgument { detail: "more addresses than the peer keeps" } }
+    let seq = c.nat.next_seq
+    c.nat.next_seq += 1
+    c.nat.own.push(Own { seq, addr })
+    if c.role is .Server { c.owe(.Address { seq }) }
+}
+
+/// Takes an address back.
+pub fn Connection.remove_address(mut c: Connection, addr: std.sys.SocketAddr) {
+    for i in 0..c.nat.own.len() {
+        if c.nat.own[i].addr != addr { continue }
+        let seq = c.nat.own[i].seq
+        c.nat.own[i] = c.nat.own[c.nat.own.len() - 1]
+        c.nat.own.truncate(c.nat.own.len() - 1)
+        if c.role is .Server { c.owe(.NoAddress { seq }) }
+        return
+    }
+}
+
+/// Client only: where the server says that it may be reached.
+pub fn Connection.peer_addresses(c: Connection) -> Vec<std.sys.SocketAddr> {
+    let all: Vec<std.sys.SocketAddr> = []
+    if c.role is .Client { for x in c.nat.candidates { all.push(x.addr) } }
+    all
+}
+
+/// Client only: begins a round of questions between all addresses of both. Every path that is found becomes known by
+/// `Event.PathOpened`, and is a backup until `set_path_backup` says otherwise. A round before is over with this.
+pub fn Connection.reach_out(mut c: Connection, now_ns: u64) fails { Error } {
+    c.usable()?
+    if !c.nat.on || c.role is .Server { fail .InvalidState { detail: "only the client looks for paths, once both want it" } }
+    if c.nat.own.is_empty() { fail .InvalidState { detail: "no address of ours is known" } }
+    let _ = c.tell_time(now_ns)
+    c.nat.begin(c.nat.round + 1)
+    for x in mut c.nat.candidates { x.left = QUESTIONS }
+    c.nat.tick(c.clock)
+    // A path that is there already is asked too, whether it still leads somewhere.
+    for w in 0..c.ways.len() {
+        if c.ways[w].stage != .Open || c.ways[w].ask_at != NEVER { continue }
+        let named = false
+        for x in c.nat.candidates { if x.addr == c.ways[w].remote { named = true } }
+        if named { c.ask(w, c.clock) }
+    }
+    let round = c.nat.round
+    for o in c.nat.own { c.owe(.ReachOut { round, seq: o.seq }) }
+}

@@ -1,0 +1,189 @@
+namespace bquic_recovery
+
+/// Packet numbers from `first` to `last`, both included.
+@derive(Copy, Eq, Show)
+pub struct Range { pub first: u64, pub last: u64 }
+
+/// The ECN bits of an IP packet.
+@derive(Copy, Eq, Show)
+pub enum Ecn { NotEct, Ect0, Ect1, Ce }
+
+/// How many packets came with which ECN bits, as an ACK frame says it.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub ect0: u64 = 0, pub ect1: u64 = 0, pub ce: u64 = 0 }
+
+const NEVER: u64 = std.u64.MAX
+const MS: u64 = 1_000_000
+
+/// As many ranges as are kept, and so the most that an ACK names.
+pub const MOST_RANGES: u64 = 64
+/// This many packets that want an answer get one at once. RFC 9000, section 13.2.2, proposes two and allows more: with two,
+/// answers cost both ends as much as the data.
+const ACK_EVERY: u64 = 10
+/// An answer waits for no more than this part of a round trip.
+const ACK_PART: u64 = 8
+
+/// Which packets came in one packet number space, and when an ACK for them is owed.
+pub struct Received {
+    /// Newest first; none touches another.
+    priv ranges: Vec<Range>
+    /// Everything below counts as seen.
+    priv floor: u64
+    priv most_delay: u64
+    priv max_delay: u64
+    priv waiting: u64
+    priv owed_at: u64
+    priv largest_at: u64
+    priv marks: Counts
+    priv wish: Option<Wish>
+    /// The newest number that an ACK of ours named.
+    priv told: Option<u64>
+    /// Whether the last packet had the mark of a full queue.
+    priv was_marked: bool
+}
+
+/// What the peer wants of our ACKs (draft-ietf-quic-ack-frequency): one after more than `most` packets, and one when a gap is
+/// `reorder` wide, 0 for never.
+@derive(Copy)
+struct Wish { most: u64, reorder: u64 }
+
+/// `max_ack_delay`: how long an ACK may wait, 0 for Initial and Handshake.
+pub fn Received.new(max_ack_delay: u64) -> Received {
+    Received { ranges: [], floor: 0, most_delay: max_ack_delay, max_delay: max_ack_delay, waiting: 0, owed_at: NEVER, largest_at: 0, marks: Counts {}, wish: .None, told: .None, was_marked: false }
+}
+
+/// The path's round trip, whenever it was measured: an ACK then waits for an eighth of it at most, so that a sender whose
+/// window is small does not run dry. A peer that has said what it wants knows that itself.
+pub fn Received.round_trip(mut r: Received, smoothed: u64) { if r.wish is .None { r.max_delay = std.num.min(r.most_delay, smoothed / ACK_PART) } }
+
+/// The peer wants an ACK after more than `most` packets, after `delay`, and when a gap is `reorder` wide.
+pub fn Received.heed(mut r: Received, most: u64, delay: u64, reorder: u64, now: u64) {
+    r.wish = .Some(Wish { most, reorder })
+    r.most_delay = delay
+    r.max_delay = delay
+    if r.owed_at != NEVER { r.owed_at = std.num.min(r.owed_at, std.u64.saturating_add(now, delay)) }
+}
+
+/// The peer wants an ACK now.
+pub fn Received.hurry(mut r: Received, now: u64) { r.owed_at = now }
+
+/// Whether `pn`, the newest if `newest`, makes a gap that the peer wants to hear of, or closes one that it has given up.
+priv fn Received.tells_of_gap(r: Received, pn: u64, newest: bool, reorder: u64) -> bool {
+    if reorder == 0 { return false }
+    // What is missing below this the peer has given up.
+    let open: u64 = if r.told is .Some(t) && t >= reorder { std.u64.saturating_add(t - reorder, 1) } else { 0 }
+    if !newest && pn < open { return true }
+    // The smallest missing one that it does not know to be lost. Newest first, so the last that fits is the smallest.
+    let first: Option<u64> = .None
+    for i in 1..r.ranges.len() {
+        let least = std.num.max(r.ranges[i].last + 1, open)
+        if least >= r.ranges[i - 1].first { break }
+        first = .Some(least)
+    }
+    first is .Some(f) && r.ranges[0].last - f >= reorder
+}
+
+/// Notes a packet that was decrypted. False: it was here before, or is too old to tell; it must not be used.
+pub fn Received.on_packet(mut r: Received, pn: u64, eliciting: bool, ecn: Ecn, now: u64) -> bool {
+    let before = r.largest()
+    if !r.insert(pn) { return false }
+    match ecn {
+        .Ect0 => r.marks.ect0 += 1,
+        .Ect1 => r.marks.ect1 += 1,
+        .Ce => r.marks.ce += 1,
+        .NotEct => {},
+    }
+    let in_order = if before is .Some(b) { pn > b && pn - b == 1 } else { true }
+    if before is .Some(b) && pn < b {} else { r.largest_at = now }
+    if eliciting {
+        r.waiting += 1
+        // A gap, a late one or a mark is news for the sender's loss detection (RFC 9000, section 13.2.1).
+        let soon = match r.wish {
+            .None => r.waiting >= ACK_EVERY || !in_order || ecn is .Ce,
+            .Some(w) => r.waiting > w.most || (ecn is .Ce && !r.was_marked) || r.tells_of_gap(pn, r.largest() == .Some(pn), w.reorder),
+        }
+        r.owed_at = if soon {
+            now
+        } else {
+            std.num.min(r.owed_at, std.u64.saturating_add(now, r.max_delay))
+        }
+    }
+    r.was_marked = ecn is .Ce
+    true
+}
+
+priv fn Received.insert(mut r: Received, pn: u64) -> bool {
+    if pn < r.floor { return false }
+    let i: u64 = 0
+    while i < r.ranges.len() {
+        let at = r.ranges[i]
+        if pn > at.last {
+            if pn - at.last == 1 {
+                r.ranges[i].last = pn
+                return true
+            }
+            break
+        }
+        if pn >= at.first { return false }
+        if at.first - pn == 1 {
+            r.ranges[i].first = pn
+            if i + 1 < r.ranges.len() && pn - r.ranges[i + 1].last == 1 {
+                r.ranges[i].first = r.ranges[i + 1].first
+                let _ = r.ranges.remove(i + 1) ?? at
+            }
+            return true
+        }
+        i += 1
+    }
+    r.ranges.insert(i, Range { first: pn, last: pn }) ?? ()
+    if r.ranges.len() > MOST_RANGES {
+        // The oldest is given up. What it stood for counts as seen, or a replay could pass.
+        r.floor = std.u64.saturating_add(r.ranges[MOST_RANGES].last, 1)
+        r.ranges.truncate(MOST_RANGES)
+    }
+    true
+}
+
+/// When an ACK is owed; never, if none is.
+pub fn Received.ack_at(r: Received) -> u64 { r.owed_at }
+
+/// Newest first.
+pub fn Received.ranges(r: Received) -> [Range] { r.ranges.view_of() }
+
+pub fn Received.largest(r: Received) -> Option<u64> { if r.ranges.is_empty() { .None } else { .Some(r.ranges[0].last) } }
+
+/// How long the newest packet has waited for its ACK.
+pub fn Received.delay(r: Received, now: u64) -> u64 { std.u64.saturating_sub(now, r.largest_at) }
+
+/// None while no packet carried ECN bits.
+pub fn Received.counts(r: Received) -> Option<Counts> { if r.marks == (Counts {}) { .None } else { .Some(r.marks) } }
+
+pub fn Received.on_ack_sent(mut r: Received, now: u64) {
+    let _ = now
+    r.waiting = 0
+    r.owed_at = NEVER
+    r.told = r.largest()
+}
+
+/// The peer has an ACK of ours that named everything up to `up_to`: later ones need not say it again.
+pub fn Received.forget(mut r: Received, up_to: u64) {
+    // The newest range stays, since an ACK has to name something.
+    while r.ranges.len() > 1 && r.ranges[r.ranges.len() - 1].last <= up_to {
+        r.floor = std.num.max(r.floor, std.u64.saturating_add(r.ranges[r.ranges.len() - 1].last, 1))
+        r.ranges.truncate(r.ranges.len() - 1)
+    }
+    if !r.ranges.is_empty() {
+        let last = r.ranges.len() - 1
+        let from = std.num.min(std.u64.saturating_add(up_to, 1), r.ranges[last].last)
+        if from > r.ranges[last].first {
+            r.ranges[last].first = from
+            r.floor = std.num.max(r.floor, from)
+        }
+    }
+}
+
+/// The delay an ACK frame states, in ns. `raw` comes from the peer and can be anything.
+pub fn ack_delay_ns(raw: u64, exponent: u64) -> u64 {
+    if exponent > 20 { return NEVER }
+    std.u64.saturating_mul(raw, (1u64 << exponent) * 1_000)
+}

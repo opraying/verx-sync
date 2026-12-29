@@ -1,0 +1,249 @@
+/// sync_state — True MovableList CRDT (caps: []).
+///
+/// Uses LWW move timestamps (lamport_time, agent_id) paired with lexicographic
+/// fractional-index positions so concurrent moves of the SAME item by two peers
+/// NEVER duplicate the item and always converge deterministically.
+namespace sync_state
+
+priv const FRAC_LO: u8 = 97u8   // 'a'
+priv const FRAC_HI: u8 = 122u8  // 'z'
+priv const FRAC_MID: u8 = 110u8 // 'n'
+
+/// Generate a fractional-index ASCII string strictly between `lo` and `hi`.
+/// Empty `lo` means negative infinity; empty `hi` means positive infinity.
+pub fn mid_pos(lo: str, hi: str) -> str {
+    let lo_b: Vec<u8> = std.bytes.of_str(lo)
+    let hi_b: Vec<u8> = std.bytes.of_str(hi)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if lo_b.len() == 0u64 && hi_b.len() == 0u64 {
+        out.push_byte(FRAC_MID)
+        return std.bytes.to_str(out.view_of()) catch { _ => "n" }
+    }
+
+    let i: u64 = 0u64
+    while true {
+        let a: u8 = if i < lo_b.len() { lo_b[i] } else { FRAC_LO - 1u8 }
+        let b: u8 = if hi_b.len() == 0u64 {
+            FRAC_HI + 1u8
+        } else if i < hi_b.len() {
+            hi_b[i]
+        } else {
+            FRAC_HI + 1u8
+        }
+
+        if b > a + 1u8 {
+            let mid: u8 = a + ((b - a) / 2u8)
+            out.push_byte(mid)
+            return std.bytes.to_str(out.view_of()) catch { _ => "n" }
+        }
+
+        // Gap is 0 or 1: emit `a` (or FRAC_LO if past lo) and go one level deeper
+        if i < lo_b.len() {
+            out.push_byte(lo_b[i])
+        } else {
+            out.push_byte(FRAC_LO)
+            // If hi[i] == FRAC_LO, continue; if hi[i] > FRAC_LO we already took the branch above
+        }
+        i += 1u64
+        if i > 64u64 {
+            out.push_byte(FRAC_MID)
+            return std.bytes.to_str(out.view_of()) catch { _ => "n" }
+        }
+    }
+    "n"
+}
+
+priv fn stamp_gt(t1: u64, a1: u32, t2: u64, a2: u32) -> bool {
+    if t1 != t2 { t1 > t2 } else { a1 > a2 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MovableListEntry {
+    pub item_id: str
+    pub pos: str
+    pub move_time: u64
+    pub move_agent: u32
+    pub deleted: bool
+    pub del_time: u64
+    pub del_agent: u32
+}
+
+/// Move-identity CRDT list: each `item_id` appears at most once; concurrent moves
+/// resolve by LWW `(move_time, move_agent)` without duplicating items.
+@derive(Eq, Show)
+pub struct MovableList {
+    pub entries: Map<str, MovableListEntry>
+}
+
+pub fn MovableList.new() -> MovableList {
+    MovableList { entries: Map.new<str, MovableListEntry>() }
+}
+
+pub fn MovableList.apply_upsert(
+    mut ml: MovableList,
+    item_id: str,
+    pos: str,
+    time: u64,
+    agent: u32,
+) {
+    match ml.entries.lookup(item_id.clone()) {
+        .Some(cur) => {
+            let next_pos: str = if stamp_gt(time, agent, cur.move_time, cur.move_agent) {
+                pos.clone()
+            } else {
+                cur.pos.clone()
+            }
+            let (mt, ma): (u64, u32) = if stamp_gt(time, agent, cur.move_time, cur.move_agent) {
+                (time, agent)
+            } else {
+                (cur.move_time, cur.move_agent)
+            }
+            let (del, dt, da): (bool, u64, u32) = if stamp_gt(time, agent, cur.del_time, cur.del_agent) {
+                (false, time, agent)
+            } else {
+                (cur.deleted, cur.del_time, cur.del_agent)
+            }
+            ml.entries.insert(item_id.clone(), MovableListEntry {
+                item_id: item_id.clone(),
+                pos: next_pos,
+                move_time: mt,
+                move_agent: ma,
+                deleted: del,
+                del_time: dt,
+                del_agent: da,
+            })
+        }
+        .None => {
+            ml.entries.insert(item_id.clone(), MovableListEntry {
+                item_id: item_id.clone(),
+                pos: pos.clone(),
+                move_time: time,
+                move_agent: agent,
+                deleted: false,
+                del_time: time,
+                del_agent: agent,
+            })
+        }
+    }
+}
+
+pub fn MovableList.apply_move(
+    mut ml: MovableList,
+    item_id: str,
+    pos: str,
+    time: u64,
+    agent: u32,
+) {
+    match ml.entries.lookup(item_id.clone()) {
+        .Some(cur) => {
+            if stamp_gt(time, agent, cur.move_time, cur.move_agent) {
+                ml.entries.insert(item_id.clone(), MovableListEntry {
+                    item_id: item_id.clone(),
+                    pos: pos.clone(),
+                    move_time: time,
+                    move_agent: agent,
+                    deleted: cur.deleted,
+                    del_time: cur.del_time,
+                    del_agent: cur.del_agent,
+                })
+            }
+        }
+        .None => {
+            ml.entries.insert(item_id.clone(), MovableListEntry {
+                item_id: item_id.clone(),
+                pos: pos.clone(),
+                move_time: time,
+                move_agent: agent,
+                deleted: false,
+                del_time: 0u64,
+                del_agent: 0u32,
+            })
+        }
+    }
+}
+
+pub fn MovableList.apply_delete(
+    mut ml: MovableList,
+    item_id: str,
+    time: u64,
+    agent: u32,
+) {
+    match ml.entries.lookup(item_id.clone()) {
+        .Some(cur) => {
+            if stamp_gt(time, agent, cur.del_time, cur.del_agent) {
+                ml.entries.insert(item_id.clone(), MovableListEntry {
+                    item_id: item_id.clone(),
+                    pos: cur.pos,
+                    move_time: cur.move_time,
+                    move_agent: cur.move_agent,
+                    deleted: true,
+                    del_time: time,
+                    del_agent: agent,
+                })
+            }
+        }
+        .None => {
+            ml.entries.insert(item_id.clone(), MovableListEntry {
+                item_id: item_id.clone(),
+                pos: "n",
+                move_time: 0u64,
+                move_agent: 0u32,
+                deleted: true,
+                del_time: time,
+                del_agent: agent,
+            })
+        }
+    }
+}
+
+pub fn MovableList.visible_entries(ml: MovableList) -> Vec<MovableListEntry> {
+    let out: Vec<MovableListEntry> = Vec.new<MovableListEntry>()
+    for k in ml.entries.keys_view() {
+        match ml.entries.lookup(k) {
+            .Some(e) => {
+                if !e.deleted {
+                    out.push(e)
+                }
+            }
+            .None => (),
+        }
+    }
+    out.sort_by { a, b =>
+        if a.pos != b.pos {
+            a.pos.cmp(b.pos)
+        } else {
+            a.item_id.cmp(b.item_id)
+        }
+    }
+    out
+}
+
+pub fn MovableList.items(ml: MovableList) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in ml.visible_entries() {
+        out.push(e.item_id.clone())
+    }
+    out
+}
+
+/// Compute a fractional-index position string for inserting/moving an item to `index`,
+/// excluding `exclude_id` (if non-empty) from the neighbor calculation.
+pub fn MovableList.pos_for_index(ml: MovableList, index: u64, exclude_id: str) -> str {
+    let vis: Vec<MovableListEntry> = Vec.new<MovableListEntry>()
+    for e in ml.visible_entries() {
+        if exclude_id == "" || e.item_id != exclude_id {
+            vis.push(e.clone())
+        }
+    }
+    if vis.len() == 0u64 {
+        return mid_pos("", "")
+    }
+    if index == 0u64 {
+        return mid_pos("", vis[0].pos)
+    }
+    if index >= vis.len() {
+        return mid_pos(vis[vis.len() - 1u64].pos, "")
+    }
+    mid_pos(vis[index - 1u64].pos, vis[index].pos)
+}

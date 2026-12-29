@@ -1,0 +1,55 @@
+/// All of bquic's C: OpenSSL for the TLS handshake and one AES block, and calls to the system for UDP in bursts.
+Package {
+    name: "bquic_native"
+    version: "0.2.1"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "bquic_mask_new",
+            "bquic_mask_free",
+            "bquic_mask",
+            "bquic_tls_ctx_raw",
+            "bquic_tls_ctx_cert",
+            "bquic_tls_pin",
+            "bquic_tls_show",
+            "bquic_tls_ask",
+            "bquic_tls_peer_certs",
+            "bquic_tls_ctx_free",
+            "bquic_tls_new",
+            "bquic_tls_early_taken",
+            "bquic_tls_free",
+            "bquic_tls_step",
+            "bquic_tls_waiting",
+            "bquic_tls_take",
+            "bquic_tls_alpn",
+            "bquic_tls_export",
+            "bquic_tls_group",
+            "bquic_tls_peer_key",
+            "bquic_pipe_new",
+            "bquic_pipe_free",
+            "bquic_pipe_open",
+            "bquic_pipe_seal",
+            "bquic_pipe_rekey",
+            "bquic_random",
+            "bquic_whole_udp_fd",
+            "bquic_tune_udp_fd",
+            "bquic_udp_beside",
+            "bquic_peer_of_fd",
+            "bquic_udp_send_batch",
+            "bquic_udp_recv_batch",
+            "bquic_udp_send_each",
+            "bquic_udp_recv_each",
+        ]
+        common: Link {
+            c_sources: ["mask.c", "tls.c", "udp.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link { libs: ["ssl", "crypto"], c_flags: ["-I/opt/homebrew/include"], ld_flags: ["-L/opt/homebrew/lib"] }
+        // tls.c asks for the two of its processor. "optional=" allows a library and links it only if a C file asks for it.
+        // note: Blood's guide does not have it. It was read in Blood 0.0.23, compiler/drive_core/toolchain/elf_deplibs.blood,
+        // and a later one may change it. The CI's step "A program that depends on bquic" would show that.
+        linux: Link {
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

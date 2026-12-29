@@ -1,0 +1,199 @@
+/// sync_gateway — Edge RelayAuthMiddleware & blind-cloud RelayStore (caps: []).
+namespace sync_gateway
+
+@derive(Eq, Show)
+pub enum GatewayError {
+    InvalidLease(sync_entitle.EntitleError)
+    LeaseExpired
+    StaleSeatEpoch { lease_epoch: u64, current_epoch: u64 }
+    DeviceRevoked(str)
+    DeviceNotSeated(str)
+    WorkspaceMismatch
+}
+
+@derive(Eq, Show)
+pub struct AuthContext {
+    pub account_id: str
+    pub workspace_id: str
+    pub device_pubkey: str
+    pub seat_epoch: u64
+    pub plan: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RelayEnvelope {
+    pub workspace_id: str
+    pub doc_id: str
+    pub key_epoch: u64
+    pub sender_pubkey: str
+    pub payload_bin: Vec<u8>
+}
+
+/// Edge authentication gate (mirrors host `server/sessions.come_in`).
+/// Validates Ed25519 signature, offline expiry/grace, seat_epoch freshness, non-revocation,
+/// and active seat membership in the persisted `SeatRegistry`.
+pub fn come_in(
+    lease: sync_entitle.Lease,
+    keyring: sync_entitle.IssuerKeyRing,
+    registry: sync_issuer.SeatRegistry,
+    expected_workspace_id: str,
+    now_ms: u64,
+) -> AuthContext fails { GatewayError } {
+    let cg: sync_entitle.ClockGuard = sync_entitle.ClockGuard.new(60_000u64)
+    let status: sync_entitle.LeaseStatus = sync_entitle.verify_lease(
+        lease.clone(),
+        keyring,
+        lease.device_pubkey.clone(),
+        expected_workspace_id.clone(),
+        now_ms,
+        mut cg,
+    ) catch {
+        e => fail GatewayError.InvalidLease(e)
+    }
+    if status == .ExpiredLocalReadOnly {
+        fail GatewayError.LeaseExpired
+    }
+    if registry.workspace_id != expected_workspace_id {
+        fail GatewayError.WorkspaceMismatch
+    }
+    if registry.is_revoked(lease.device_pubkey.clone()) {
+        fail GatewayError.DeviceRevoked(lease.device_pubkey.clone())
+    }
+    if lease.seat_epoch < registry.seat_epoch {
+        fail GatewayError.StaleSeatEpoch {
+            lease_epoch: lease.seat_epoch,
+            current_epoch: registry.seat_epoch,
+        }
+    }
+    if !registry.is_seated(lease.device_pubkey.clone()) {
+        fail GatewayError.DeviceNotSeated(lease.device_pubkey.clone())
+    }
+    AuthContext {
+        account_id: lease.account_id.clone(),
+        workspace_id: lease.workspace_id.clone(),
+        device_pubkey: lease.device_pubkey.clone(),
+        seat_epoch: lease.seat_epoch,
+        plan: lease.plan.clone(),
+    }
+}
+
+/// Blind-cloud / relay push & pull service.
+pub shareable service RelayStore {
+    fn push(env: RelayEnvelope) fails { GatewayError }
+    fn pull(workspace_id: str) -> Vec<RelayEnvelope> fails { GatewayError }
+}
+
+priv fn make_relay_box() -> std.sync.Shared<std.sync.Mutex<Vec<RelayEnvelope>>> {
+    std.sync.Shared.new_mutex(Vec.new<RelayEnvelope>())
+}
+
+/// Blind in-memory relay/cloud store (holds only encrypted envelopes).
+pub layer RelayStore.Memory: RelayStore {
+    let envs: std.sync.Shared<std.sync.Mutex<Vec<RelayEnvelope>>> = make_relay_box()
+
+    fn push(env: RelayEnvelope) fails { GatewayError } {
+        std.sync.Shared.with_mutex(envs) { mut xs =>
+            xs.push(env.clone())
+        }
+    }
+
+    fn pull(workspace_id: str) -> Vec<RelayEnvelope> fails { GatewayError } {
+        std.sync.Shared.with_mutex(envs) { mut xs =>
+            let out: Vec<RelayEnvelope> = Vec.new<RelayEnvelope>()
+            for e in xs {
+                if e.workspace_id == workspace_id {
+                    out.push(e.clone())
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Wrapping edge middleware layer (chained via `provide { RelayStore.Memory, RelayAuthMiddleware(...) }`).
+/// Enforces Lease signature, expiry, seat_epoch, revocation, and seat membership before forwarding to RelayStore.
+pub layer RelayAuthMiddleware(
+    lease: sync_entitle.Lease,
+    keyring: sync_entitle.IssuerKeyRing,
+    registry: sync_issuer.SeatRegistry,
+    now_ms: u64,
+): RelayStore needs { RelayStore } {
+    fn push(env: RelayEnvelope) fails { GatewayError } {
+        let _ctx: AuthContext = come_in(lease, keyring, registry, env.workspace_id.clone(), now_ms)?
+        RelayStore.push(env)?
+    }
+
+    fn pull(workspace_id: str) -> Vec<RelayEnvelope> fails { GatewayError } {
+        let _ctx: AuthContext = come_in(lease, keyring, registry, workspace_id.clone(), now_ms)?
+        RelayStore.pull(workspace_id)?
+    }
+}
+
+test "gateway_relay_auth_middleware_enforces_seats_epoch_and_revocation" {
+    let seed: [u8; 32] = [0x88u8; 32]
+    let kr: sync_entitle.IssuerKeyRing = sync_entitle.IssuerKeyRing.new()
+    kr.add("kid-gw", std.crypto.ed25519_public(seed))
+
+    let iss: sync_issuer.EntitlementIssuer = sync_issuer.EntitlementIssuer.new(seed, "kid-gw")
+    iss.register_account(sync_issuer.SeatRegistry.new("acct-1", "ws-1", "pro", ["cloud_sync", "relay"], 2u64))
+    iss.register_license_code("CODE-1", "acct-1")
+
+    let t0: u64 = 1_766_900_000_000u64
+    let l1: sync_entitle.Lease = iss.redeem_license_code("CODE-1", "pk-mac", "Mac", .Ed25519, t0)?
+    let l2: sync_entitle.Lease = iss.redeem_license_code("CODE-1", "pk-ipad", "iPad", .P256, t0 + 100u64)?
+    let reg_ep1: sync_issuer.SeatRegistry = iss.get_registry("acct-1") ?? sync_issuer.SeatRegistry.new("x", "x", "x", [], 1u64)
+
+    // Valid seated device pushes & pulls through RelayAuthMiddleware
+    provide { RelayStore.Memory, RelayAuthMiddleware(l1.clone(), kr.clone(), reg_ep1.clone(), t0 + 500u64) } {
+        RelayStore.push(RelayEnvelope {
+            workspace_id: "ws-1",
+            doc_id: "doc-1",
+            key_epoch: 1u64,
+            sender_pubkey: "pk-mac",
+            payload_bin: [1u8, 2u8, 3u8],
+        })?
+        let pulled: Vec<RelayEnvelope> = RelayStore.pull("ws-1")?
+        assert(pulled.len() == 1u64)
+    }
+
+    // Now swap pk-ipad -> pk-iphone (bumps seat_epoch to 2 and revokes pk-ipad!)
+    let l3: sync_entitle.Lease = iss.swap_device_seat("acct-1", "pk-ipad", "pk-iphone", "iPhone", .P256, t0 + 1000u64)?
+    let reg_ep2: sync_issuer.SeatRegistry = iss.get_registry("acct-1") ?? reg_ep1
+
+    // Revoked device (pk-ipad with old lease l2) is REJECTED by RelayAuthMiddleware
+    let revoked_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l2, kr.clone(), reg_ep2.clone(), t0 + 2000u64) } {
+        try {
+            let _ = RelayStore.pull("ws-1")?
+            false
+        } catch {
+            GatewayError.DeviceRevoked(_) => true
+            _ => false
+        }
+    }
+    assert(revoked_blocked)
+
+    // Stale-epoch device (pk-mac still holding epoch 1 lease l1) is REJECTED with StaleSeatEpoch until it refreshes!
+    let stale_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l1, kr.clone(), reg_ep2.clone(), t0 + 2000u64) } {
+        try {
+            let _ = RelayStore.pull("ws-1")?
+            false
+        } catch {
+            GatewayError.StaleSeatEpoch { lease_epoch, current_epoch } => lease_epoch == 1u64 && current_epoch == 2u64
+            _ => false
+        }
+    }
+    assert(stale_blocked)
+
+    // Fresh epoch-2 device (pk-iphone holding l3) is ALLOWED!
+    provide { RelayStore.Memory, RelayAuthMiddleware(l3, kr, reg_ep2, t0 + 2000u64) } {
+        RelayStore.push(RelayEnvelope {
+            workspace_id: "ws-1",
+            doc_id: "doc-1",
+            key_epoch: 2u64,
+            sender_pubkey: "pk-iphone",
+            payload_bin: [9u8, 8u8],
+        })?
+        let got: Vec<RelayEnvelope> = RelayStore.pull("ws-1")?
+        assert(got.len() == 1u64)
+    }
+}

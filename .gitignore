@@ -1,0 +1,10 @@
+.blood/
+target/
+*.stripped
+*.o
+*.a
+*.dylib
+*.so
+.DS_Store
+__pycache__/
+*.pyc

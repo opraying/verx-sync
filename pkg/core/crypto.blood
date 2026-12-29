@@ -1,0 +1,113 @@
+namespace sync_core
+
+@derive(Eq, Show, std.Json)
+pub enum CryptoError {
+    SealFailed
+    OpenFailed
+    BadHex
+    BadNonce
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BlindEnvelope {
+    pub workspace_id: str
+    pub author_agent: u32
+    pub from_seq: u64
+    pub to_seq: u64
+    pub op_count: u64
+    pub nonce_hex: str
+    pub ciphertext_hex: str
+}
+
+pub fn batch_nonce(author_agent: u32, from_seq: u64, to_seq: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[0] = (author_agent & 0xffu32).to_u8()
+    n[1] = ((author_agent >> 8u32) & 0xffu32).to_u8()
+    n[2] = ((author_agent >> 16u32) & 0xffu32).to_u8()
+    n[3] = ((author_agent >> 24u32) & 0xffu32).to_u8()
+    n[4] = (from_seq & 0xffu64).to_u8()
+    n[5] = ((from_seq >> 8u64) & 0xffu64).to_u8()
+    n[6] = ((from_seq >> 16u64) & 0xffu64).to_u8()
+    n[7] = ((from_seq >> 24u64) & 0xffu64).to_u8()
+    n[8] = (to_seq & 0xffu64).to_u8()
+    n[9] = ((to_seq >> 8u64) & 0xffu64).to_u8()
+    n[10] = ((to_seq >> 16u64) & 0xffu64).to_u8()
+    n[11] = ((to_seq >> 24u64) & 0xffu64).to_u8()
+    n
+}
+
+pub fn seal_ops(
+    workspace_key: [u8; 32],
+    workspace_id: str,
+    author_agent: u32,
+    ops: Vec<SyncOp>,
+) -> BlindEnvelope fails { CryptoError } {
+    let from_seq: u64 = 0u64
+    let to_seq: u64 = 0u64
+    for op in ops {
+        if from_seq == 0u64 || op.seq < from_seq {
+            from_seq = op.seq
+        }
+        if op.seq > to_seq {
+            to_seq = op.seq
+        }
+    }
+    let nonce: [u8; 12] = batch_nonce(author_agent, from_seq, to_seq)
+    let plain_bytes: Vec<u8> = std.bytes.of_str(std.json.encode(OpBatch { ops: ops.clone() }))
+    let aad_bytes: Vec<u8> = std.bytes.of_str(workspace_id)
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(
+        workspace_key,
+        nonce,
+        aad_bytes.view_of(),
+        plain_bytes.view_of(),
+        mut sealed,
+    ) catch {
+        _ => fail CryptoError.SealFailed
+    }
+    BlindEnvelope {
+        workspace_id: workspace_id.clone(),
+        author_agent: author_agent,
+        from_seq: from_seq,
+        to_seq: to_seq,
+        op_count: ops.len(),
+        nonce_hex: std.enc.hex_str(nonce[..]),
+        ciphertext_hex: std.enc.hex_str(sealed.view_of()),
+    }
+}
+
+pub fn open_ops(
+    workspace_key: [u8; 32],
+    env: BlindEnvelope,
+) -> Vec<SyncOp> fails { CryptoError } {
+    let nonce_vec: Vec<u8> = std.enc.hex_decode_vec(env.nonce_hex) catch {
+        _ => fail CryptoError.BadHex
+    }
+    if nonce_vec.len() != 12u64 {
+        fail CryptoError.BadNonce
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce[i] = nonce_vec[i]
+        i += 1u64
+    }
+    let ct_vec: Vec<u8> = std.enc.hex_decode_vec(env.ciphertext_hex) catch {
+        _ => fail CryptoError.BadHex
+    }
+    let aad_bytes: Vec<u8> = std.bytes.of_str(env.workspace_id)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(
+        workspace_key,
+        nonce,
+        aad_bytes.view_of(),
+        ct_vec.view_of(),
+        mut plain,
+    ) catch {
+        _ => fail CryptoError.OpenFailed
+    }
+    let batch: OpBatch = std.json.decode_bytes<OpBatch>(plain.view_of()) catch {
+        _ => fail CryptoError.OpenFailed
+    }
+    batch.ops
+}

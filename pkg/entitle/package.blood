@@ -1,0 +1,7 @@
+/// sync_entitle — Compact Ed25519 Entitlement Lease, multi-key IssuerKeyRing,
+/// offline state machine, and monotonic clock-rollback detection (caps: []).
+Package {
+    name: "sync_entitle"
+    version: "0.1.0"
+    caps: []
+}

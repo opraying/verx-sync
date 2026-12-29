@@ -1,0 +1,70 @@
+/// The bytes of QUIC and nothing else: numbers, ids, headers, frames, transport parameters and the protection of
+/// packets. No connection's state, no sockets, no clock, no randomness.
+namespace bquic_wire
+
+/// The largest number a QUIC variable-length integer holds (RFC 9000, section 16).
+pub const MAX_VARINT: u64 = 4_611_686_018_427_387_903u64
+
+/// Why bytes could not be read.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// They end too early.
+    Truncated,
+    /// They say something the specification forbids.
+    Malformed,
+    /// They may be right in a version of QUIC that this is not.
+    Unsupported,
+    /// The packet was not sealed with these keys, or was changed on its way.
+    Crypto,
+}
+
+/// How many bytes `x` takes: 1, 2, 4 or 8.
+@inline
+pub fn varint_len(x: u64) -> u64 {
+    if x < 0x40 { 1 } else if x < 0x4000 { 2 } else if x < 0x4000_0000 { 4 } else { 8 }
+}
+
+/// Appends `x` in as few bytes as it fits in.
+@inline
+pub fn put_varint(mut out: std.bytes.Bytes, x: u64) requires x <= MAX_VARINT {
+    if x < 0x40 {
+        out.push_byte(x.to_u8())
+    } else if x < 0x4000 {
+        out.push_u16_be(x.to_u16() | 0x4000)
+    } else if x < 0x4000_0000 {
+        out.push_u32_be(x.to_u32() | 0x8000_0000)
+    } else {
+        out.push_u64_be(x | 0xc000_0000_0000_0000)
+    }
+}
+
+/// Reads the number at `at` and moves `at` behind it. When it fails `at` stays.
+@inline
+pub fn take_varint(src: [u8], mut at: u64) -> u64 fails { Error } {
+    if at >= src.len() { fail .Truncated }
+    let first = src[at]
+    if first < 0x40 {
+        at += 1
+        return first.to_u64()
+    }
+    let len: u64 = 1u64 << (first >> 6)
+    if len > src.len() - at { fail .Truncated }
+    let x: u64 = if len == 2 {
+        std.bytes.load_u16_be(src, at).to_u64() & 0x3fff
+    } else if len == 4 {
+        std.bytes.load_u32_be(src, at).to_u64() & 0x3fff_ffff
+    } else {
+        std.bytes.load_u64_be(src, at) & MAX_VARINT
+    }
+    at += len
+    x
+}
+
+/// Moves `at` over `count` bytes and says where they begin.
+@inline
+priv fn skip(src: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    if at > src.len() || count > src.len() - at { fail .Truncated }
+    let from = at
+    at += count
+    from
+}

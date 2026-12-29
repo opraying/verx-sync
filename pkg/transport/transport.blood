@@ -1,0 +1,229 @@
+/// sync_transport — Host-delegated `Link` service and `Link.Memory` layer (caps: []).
+namespace sync_transport
+
+@derive(Eq, Show)
+pub enum Target {
+    Direct(str)
+    Relay(str)
+    WebSocket(str)
+}
+
+@derive(Eq, Show)
+pub enum TransportError {
+    NotConnected
+    Closed
+    NoPendingAccept
+    EmptyQueue
+    PeerUnreachable(str)
+    Protocol(str)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnId {
+    pub id: u64
+}
+
+/// Host-delegated bidirectional framed link.
+/// End-to-end encryption stays in the pure core; host transport only protects the wire.
+pub shareable service Link {
+    fn dial(target: Target) -> ConnId fails { TransportError }
+    fn accept() -> ConnId fails { TransportError }
+    fn send(conn: ConnId, payload: Vec<u8>) fails { TransportError }
+    fn recv(conn: ConnId) -> Vec<u8> fails { TransportError }
+    fn peer_key(conn: ConnId) -> str fails { TransportError }
+    fn close(conn: ConnId)
+}
+
+pub struct MemConnPair {
+    pub client_id: u64
+    pub server_id: u64
+    pub target_label: str
+    pub client_peer_key: str
+    pub server_peer_key: str
+    pub c_to_s: Vec<Vec<u8>>
+    pub s_to_c: Vec<Vec<u8>>
+    pub closed: bool
+}
+
+pub struct MemBus {
+    pub next_id: u64
+    pub pairs: Vec<MemConnPair>
+    pub pending_accepts: Vec<u64>
+    pub local_key: str
+    pub remote_key: str
+}
+
+pub fn MemBus.new(local_key: str, remote_key: str) -> MemBus {
+    MemBus {
+        next_id: 1u64,
+        pairs: Vec.new<MemConnPair>(),
+        pending_accepts: Vec.new<u64>(),
+        local_key: local_key.clone(),
+        remote_key: remote_key.clone(),
+    }
+}
+
+priv fn target_label(t: Target) -> str {
+    match t {
+        .Direct(addr) => "direct:${addr}",
+        .Relay(url) => "relay:${url}",
+        .WebSocket(url) => "ws:${url}",
+    }
+}
+
+priv fn make_mem_bus_box(local_key: str, remote_key: str) -> std.sync.Shared<std.sync.Mutex<MemBus>> {
+    std.sync.Shared.new_mutex(MemBus.new(local_key, remote_key))
+}
+
+/// Deterministic in-process `Link` layer for unit tests and local showcases.
+pub layer Link.Memory(local_key: str, remote_key: str): Link {
+    let bus: std.sync.Shared<std.sync.Mutex<MemBus>> = make_mem_bus_box(local_key, remote_key)
+
+    fn dial(target: Target) -> ConnId fails { TransportError } {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            let cid: u64 = b.next_id
+            let sid: u64 = b.next_id + 1u64
+            b.next_id += 2u64
+            let ckey: str = b.local_key.clone()
+            let skey: str = b.remote_key.clone()
+            b.pairs.push(MemConnPair {
+                client_id: cid,
+                server_id: sid,
+                target_label: target_label(target),
+                client_peer_key: skey,
+                server_peer_key: ckey,
+                c_to_s: Vec.new<Vec<u8>>(),
+                s_to_c: Vec.new<Vec<u8>>(),
+                closed: false,
+            })
+            b.pending_accepts.push(sid)
+            ConnId { id: cid }
+        }
+    }
+
+    fn accept() -> ConnId fails { TransportError } {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            if b.pending_accepts.len() == 0u64 {
+                fail TransportError.NoPendingAccept
+            }
+            let sid: u64 = b.pending_accepts[0]
+            let rest: Vec<u64> = Vec.new<u64>()
+            let i: u64 = 1u64
+            while i < b.pending_accepts.len() {
+                rest.push(b.pending_accepts[i])
+                i += 1u64
+            }
+            b.pending_accepts = rest
+            ConnId { id: sid }
+        }
+    }
+
+    fn send(conn: ConnId, payload: Vec<u8>) fails { TransportError } {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            let i: u64 = 0u64
+            while i < b.pairs.len() {
+                if b.pairs[i].client_id == conn.id {
+                    if b.pairs[i].closed { fail TransportError.Closed }
+                    b.pairs[i].c_to_s.push(payload.clone())
+                    return ()
+                }
+                if b.pairs[i].server_id == conn.id {
+                    if b.pairs[i].closed { fail TransportError.Closed }
+                    b.pairs[i].s_to_c.push(payload.clone())
+                    return ()
+                }
+                i += 1u64
+            }
+            fail TransportError.NotConnected
+        }
+    }
+
+    fn recv(conn: ConnId) -> Vec<u8> fails { TransportError } {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            let i: u64 = 0u64
+            while i < b.pairs.len() {
+                if b.pairs[i].client_id == conn.id {
+                    if b.pairs[i].s_to_c.len() == 0u64 {
+                        if b.pairs[i].closed { fail TransportError.Closed }
+                        fail TransportError.EmptyQueue
+                    }
+                    let msg: Vec<u8> = b.pairs[i].s_to_c[0].clone()
+                    let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+                    let j: u64 = 1u64
+                    while j < b.pairs[i].s_to_c.len() {
+                        rest.push(b.pairs[i].s_to_c[j].clone())
+                        j += 1u64
+                    }
+                    b.pairs[i].s_to_c = rest
+                    return msg
+                }
+                if b.pairs[i].server_id == conn.id {
+                    if b.pairs[i].c_to_s.len() == 0u64 {
+                        if b.pairs[i].closed { fail TransportError.Closed }
+                        fail TransportError.EmptyQueue
+                    }
+                    let msg: Vec<u8> = b.pairs[i].c_to_s[0].clone()
+                    let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+                    let j: u64 = 1u64
+                    while j < b.pairs[i].c_to_s.len() {
+                        rest.push(b.pairs[i].c_to_s[j].clone())
+                        j += 1u64
+                    }
+                    b.pairs[i].c_to_s = rest
+                    return msg
+                }
+                i += 1u64
+            }
+            fail TransportError.NotConnected
+        }
+    }
+
+    fn peer_key(conn: ConnId) -> str fails { TransportError } {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            for p in b.pairs {
+                if p.client_id == conn.id { return p.client_peer_key.clone() }
+                if p.server_id == conn.id { return p.server_peer_key.clone() }
+            }
+            fail TransportError.NotConnected
+        }
+    }
+
+    fn close(conn: ConnId) {
+        std.sync.Shared.with_mutex(bus) { mut b =>
+            let i: u64 = 0u64
+            while i < b.pairs.len() {
+                if b.pairs[i].client_id == conn.id || b.pairs[i].server_id == conn.id {
+                    b.pairs[i].closed = true
+                    return ()
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+test "transport_memory_link_bidirectional_and_peer_keys" {
+    provide { Link.Memory("pk-mac-01", "pk-ipad-02") } {
+        let c: ConnId = Link.dial(.Relay("wss://relay.verx.dev/ws"))?
+        let s: ConnId = Link.accept()?
+        assert(Link.peer_key(c)? == "pk-ipad-02")
+        assert(Link.peer_key(s)? == "pk-mac-01")
+
+        Link.send(c, std.bytes.of_str("hello-from-mac"))?
+        let got_s: Vec<u8> = Link.recv(s)?
+        assert(std.bytes.to_str(got_s.view_of())? == "hello-from-mac")
+
+        Link.send(s, std.bytes.of_str("ack-from-ipad"))?
+        let got_c: Vec<u8> = Link.recv(c)?
+        assert(std.bytes.to_str(got_c.view_of())? == "ack-from-ipad")
+
+        Link.close(c)
+        let closed_err: bool = try {
+            Link.send(c, std.bytes.of_str("after-close"))?
+            false
+        } catch {
+            _ => true
+        }
+        assert(closed_err)
+    }
+}

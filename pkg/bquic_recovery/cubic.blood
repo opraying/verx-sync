@@ -1,0 +1,128 @@
+namespace bquic_recovery
+
+const CUBIC_C: f64 = 0.4
+const CUBIC_BETA: f64 = 0.7
+/// RFC 9002, section B.1.
+const RENO_BETA: f64 = 0.5
+/// 3 (1 - beta) / (1 + beta)
+const CUBIC_ALPHA: f64 = 0.529_411_764_705_882_4
+
+// HyStart++ (RFC 9406), with the values it recommends. We pace, so an ACK is not cut to 8 packets there (its L).
+const LEAST_RISE: u64 = 4_000_000
+const MOST_RISE: u64 = 16_000_000
+const RISE_PART: u64 = 8
+const ROUND_SAMPLES: u64 = 8
+const GENTLE_PART: f64 = 4.0
+const GENTLE_ROUNDS: u64 = 5
+
+/// RFC 9438. Windows are bytes here; the curve is in packets, as the RFC has it.
+@derive(Copy)
+struct Curve { window: f64 = 0.0, threshold: f64 = std.f64.INFINITY, most: f64 = 0.0, reno: f64 = 0.0, k: f64 = 0.0, prior: f64 = 0.0, from: u64 = 0 }
+
+/// The end of the first slow start, before anything is lost: when the shortest round trip of a round is longer than that of the
+/// round before, the window grows gently for five rounds, and then slow start is over, unless the round trips became shorter again.
+@derive(Copy)
+struct Rise { end: u64 = 0, before: u64 = NEVER, least: u64 = NEVER, samples: u64 = 0, gentle: u64 = 0, base: u64 = NEVER }
+
+/// Whether slow start is over. A round ends with the answer to a packet that left after the round began.
+priv fn Rise.on_ack(mut r: Rise, a: Ack) -> bool {
+    if !a.has { return false }
+    if a.prior_delivered >= r.end {
+        r.end = a.delivered
+        r.before = r.least
+        r.least = NEVER
+        r.samples = 0
+        if r.gentle > 0 { r.gentle += 1 }
+        if r.gentle > GENTLE_ROUNDS { return true }
+    }
+    r.least = std.num.min(r.least, a.rtt)
+    r.samples += 1
+    if r.samples < ROUND_SAMPLES { return false }
+    if r.gentle > 0 {
+        if r.least < r.base { r.gentle = 0 }
+    } else if r.before != NEVER && r.least >= r.before + std.num.clamp(r.before / RISE_PART, LEAST_RISE, MOST_RISE) {
+        r.base = r.least
+        r.gentle = 1
+    }
+    false
+}
+
+/// `plain`: Reno as RFC 9002, section 7, has it. That is the same without the curve: a packet more in each round trip, and half
+/// of it after a loss.
+struct Cubic { priv plain: bool, priv now: Curve, priv undo: Curve, priv last_ack: u64, priv rise: Rise }
+
+fn Cubic.new(plain: bool, window: u64) -> Cubic {
+    let c = Curve { window: window.to_f64() }
+    Cubic { plain, now: c, undo: c, last_ack: 0, rise: Rise {} }
+}
+
+fn Cubic.window(c: Cubic) -> u64 { c.now.window.to_u64() }
+
+fn Cubic.in_slow_start(c: Cubic) -> bool { c.now.window < c.now.threshold }
+
+fn Cubic.on_ack(mut c: Cubic, a: Ack) {
+    let now = a.now
+    let since = std.u64.saturating_sub(now, c.last_ack)
+    c.last_ack = now
+    if !a.limited {
+        // Time in which the window was not needed is no time on the curve (section 5.8).
+        if c.now.from > 0 { c.now.from = std.num.min(now, c.now.from + since) }
+        return
+    }
+    if a.fresh == 0 { return }
+    let (bytes, one) = (a.fresh.to_f64(), a.packet.to_f64())
+    if c.in_slow_start() {
+        // Later ones end at what the first has found.
+        if c.now.threshold == std.f64.INFINITY && c.rise.on_ack(a) {
+            let w = c.now.window
+            // The curve begins here (RFC 9438, section 4.8).
+            c.now = Curve { window: w, threshold: w, most: w, reno: w, prior: w, from: now }
+            return
+        }
+        c.now.window = c.now.window + if c.rise.gentle > 0 { bytes / GENTLE_PART } else { bytes }
+        return
+    }
+    let window = c.now.window
+    if c.plain {
+        c.now.window = window + one * bytes / window
+        return
+    }
+    let t = std.u64.saturating_sub(now, c.now.from).to_f64() / 1.0e9
+    let alpha = if c.now.reno >= c.now.prior { 1.0 } else { CUBIC_ALPHA }
+    c.now.reno = c.now.reno + alpha * one * bytes / window
+    let at = c.now.curve(t, one)
+    if at < c.now.reno {
+        c.now.window = std.f64.max(window, c.now.reno)
+        return
+    }
+    let target = std.f64.clamp(c.now.curve(t + a.smoothed.to_f64() / 1.0e9, one), window, 1.5 * window)
+    c.now.window = window + (target - window) / window * bytes
+}
+
+priv fn Curve.curve(c: Curve, t: f64, one: f64) -> f64 {
+    let off = t - c.k
+    CUBIC_C * off * off * off * one + c.most
+}
+
+/// Once for each round trip that lost something or was marked.
+fn Cubic.on_congestion(mut c: Cubic, packet: u64, now: u64) {
+    c.undo = c.now
+    let (window, one) = (c.now.window, packet.to_f64())
+    // Fast convergence (section 4.7).
+    let most = if window < c.now.most { window * (1.0 + CUBIC_BETA) / 2.0 } else { window }
+    let less = std.f64.max(window * if c.plain { RENO_BETA } else { CUBIC_BETA }, 2.0 * one)
+    let k = std.f64.cbrt(std.f64.max(most - less, 0.0) / one / CUBIC_C)
+    c.now = Curve { window: less, threshold: less, most, reno: less, k, prior: window, from: now }
+}
+
+/// Everything given up since the last reduction arrived after all.
+fn Cubic.on_spurious(mut c: Cubic) {
+    if c.undo.window > c.now.window { c.now = c.undo }
+}
+
+/// Nothing got through for a long time: as at the start, with the smallest window (RFC 9002, section 7.6.2).
+fn Cubic.on_persistent(mut c: Cubic, packet: u64) {
+    c.now.window = 2.0 * packet.to_f64()
+    c.now.reno = c.now.window
+    c.undo = c.now
+}

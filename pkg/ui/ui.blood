@@ -1,0 +1,301 @@
+/// sync_ui — Thin Elm-style UI state adapter (zero closures, zero signals, caps: []).
+///
+/// Registers named views/queries against `sync_state.ChangeEvent` key prefixes
+/// (e.g. "ui.", "todo:", "richtext", "tree:", "list:", "presence:") and drains
+/// local/remote CRDT events + `EphemeralStore` presence changes into a `SyncBatch`
+/// plus per-view `waits_key()` strings mirroring host `database.Live.waits()`.
+namespace sync_ui
+
+@derive(Eq, Show)
+pub struct ViewBinding {
+    pub view_name: str
+    pub prefixes: Vec<str>
+    pub watch_presence: bool
+    pub dirty: bool
+    pub revision: u64
+}
+
+@derive(Eq, Show)
+pub struct SyncBatch {
+    pub dirty_views: Vec<str>
+    pub has_local: bool
+    pub has_remote: bool
+    pub presence_changed: bool
+    pub event_count: u64
+    pub revision: u64
+}
+
+@derive(Eq, Show)
+pub struct LiveAdapter {
+    pub bindings: Vec<ViewBinding>
+    pub revision: u64
+}
+
+pub fn LiveAdapter.new() -> LiveAdapter {
+    LiveAdapter {
+        bindings: Vec.new<ViewBinding>(),
+        revision: 0u64,
+    }
+}
+
+/// Register a named view/projection with its watched `ChangeEvent` key prefixes.
+/// Passing `watch_presence = true` also marks this view dirty when `EphemeralStore` changes.
+pub fn LiveAdapter.register(
+    mut a: LiveAdapter,
+    view_name: str,
+    prefixes: Vec<str>,
+    watch_presence: bool,
+) {
+    let i: u64 = 0u64
+    while i < a.bindings.len() {
+        if a.bindings[i].view_name == view_name {
+            a.bindings[i].prefixes = prefixes.clone()
+            a.bindings[i].watch_presence = watch_presence
+            return ()
+        }
+        i += 1u64
+    }
+    a.bindings.push(ViewBinding {
+        view_name: view_name.clone(),
+        prefixes: prefixes.clone(),
+        watch_presence: watch_presence,
+        dirty: false,
+        revision: 0u64,
+    })
+}
+
+priv fn key_matches_any(key: str, prefixes: Vec<str>) -> bool {
+    for p in prefixes {
+        if p == "" || p == "*" || std.text.starts_with(key, p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Ingest drained `ChangeEvent`s and an optional `EphemeralStore` presence-changed flag.
+/// Advances global and per-view revisions only for views actually affected.
+pub fn LiveAdapter.ingest(
+    mut a: LiveAdapter,
+    events: Vec<sync_state.ChangeEvent>,
+    presence_changed: bool,
+) -> SyncBatch {
+    let has_local: bool = false
+    let has_remote: bool = false
+    let dirty_views: Vec<str> = Vec.new<str>()
+
+    for ev in events {
+        match ev.source {
+            .Local => { has_local = true }
+            .Remote => { has_remote = true }
+        }
+    }
+
+    if events.len() > 0u64 || presence_changed {
+        a.revision += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < a.bindings.len() {
+        let hit: bool = false
+        if presence_changed && (a.bindings[bi].watch_presence || key_matches_any("presence:", a.bindings[bi].prefixes)) {
+            hit = true
+        }
+        if !hit {
+            for ev in events {
+                if key_matches_any(ev.key, a.bindings[bi].prefixes) {
+                    hit = true
+                    break ()
+                }
+            }
+        }
+        if hit {
+            a.bindings[bi].dirty = true
+            a.bindings[bi].revision += 1u64
+            if !vec_contains_str(dirty_views, a.bindings[bi].view_name) {
+                dirty_views.push(a.bindings[bi].view_name.clone())
+            }
+        }
+        bi += 1u64
+    }
+
+    SyncBatch {
+        dirty_views: dirty_views,
+        has_local: has_local,
+        has_remote: has_remote,
+        presence_changed: presence_changed,
+        event_count: events.len(),
+        revision: a.revision,
+    }
+}
+
+/// Convenience helper: drain `doc.drain_events()` and ingest directly.
+pub fn LiveAdapter.drain_doc(
+    mut a: LiveAdapter,
+    mut doc: sync_state.StateDoc,
+    presence_changed: bool,
+) -> SyncBatch {
+    let evs: Vec<sync_state.ChangeEvent> = doc.drain_events()
+    a.ingest(evs, presence_changed)
+}
+
+pub fn LiveAdapter.is_dirty(a: LiveAdapter, view_name: str) -> bool {
+    for b in a.bindings {
+        if b.view_name == view_name { return b.dirty }
+    }
+    false
+}
+
+pub fn LiveAdapter.view_revision(a: LiveAdapter, view_name: str) -> u64 {
+    for b in a.bindings {
+        if b.view_name == view_name { return b.revision }
+    }
+    0u64
+}
+
+pub fn LiveAdapter.mark_rendered(mut a: LiveAdapter, view_name: str) {
+    let i: u64 = 0u64
+    while i < a.bindings.len() {
+        if a.bindings[i].view_name == view_name {
+            a.bindings[i].dirty = false
+            return ()
+        }
+        i += 1u64
+    }
+}
+
+/// Stable Elm `Component.wants` job key mirroring host `database.Live.waits()`.
+/// Only changes when `view_name`'s watched prefix or presence actually mutated!
+pub fn LiveAdapter.waits_key(a: LiveAdapter, view_name: str) -> str {
+    let rev: u64 = a.view_revision(view_name)
+    "verx.live:${view_name}:r${rev}"
+}
+
+/// Return `waits_key` for every registered view (in registration order).
+pub fn LiveAdapter.all_waits_keys(a: LiveAdapter) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for b in a.bindings {
+        out.push("verx.live:${b.view_name}:r${b.revision}")
+    }
+    out
+}
+
+// ===== Elm-style Model / Msg / update -> wants -> view simulation test =====
+
+@derive(Eq, Show)
+enum DemoMsg {
+    ToggleDark
+    RemoteSync(Vec<sync_state.StateOp>)
+    RemotePresence(Vec<sync_state.EphemeralEntry>)
+}
+
+struct DemoModel {
+    pub doc: sync_state.StateDoc
+    pub eph: sync_state.EphemeralStore
+    pub live: LiveAdapter
+    pub last_settings_key: str
+    pub last_todos_key: str
+    pub last_editor_key: str
+    pub settings_renders: u64
+    pub todos_renders: u64
+    pub editor_renders: u64
+}
+
+fn demo_update(mut m: DemoModel, msg: DemoMsg) -> SyncBatch {
+    match msg {
+        .ToggleDark => {
+            let cur: bool = m.doc.get_bool("ui.dark", false)
+            let _ = m.doc.set_bool("ui.dark", !cur)
+            m.live.drain_doc(mut m.doc, false)
+        }
+        .RemoteSync(ops) => {
+            let _ = m.doc.apply_remote_ops(ops)
+            m.live.drain_doc(mut m.doc, false)
+        }
+        .RemotePresence(entries) => {
+            let changed: u64 = m.eph.merge(entries)
+            m.live.drain_doc(mut m.doc, changed > 0u64)
+        }
+    }
+}
+
+fn demo_wants_and_view(mut m: DemoModel) {
+    let sk: str = m.live.waits_key("settings")
+    if sk != m.last_settings_key {
+        m.last_settings_key = sk
+        m.settings_renders += 1u64
+        m.live.mark_rendered("settings")
+    }
+    let tk: str = m.live.waits_key("todos")
+    if tk != m.last_todos_key {
+        m.last_todos_key = tk
+        m.todos_renders += 1u64
+        m.live.mark_rendered("todos")
+    }
+    let ek: str = m.live.waits_key("editor")
+    if ek != m.last_editor_key {
+        m.last_editor_key = ek
+        m.editor_renders += 1u64
+        m.live.mark_rendered("editor")
+    }
+}
+
+test "elm_update_wants_view_loop_dirty_tracking_and_presence" {
+    let live: LiveAdapter = LiveAdapter.new()
+    live.register("settings", ["ui."], false)
+    live.register("todos", ["todo:", "list:", "tree:"], false)
+    live.register("editor", ["richtext"], true)
+
+    let m: DemoModel = DemoModel {
+        doc: sync_state.StateDoc.new("doc-ui", 1u32),
+        eph: sync_state.EphemeralStore.new(),
+        live: live,
+        last_settings_key: "",
+        last_todos_key: "",
+        last_editor_key: "",
+        settings_renders: 0u64,
+        todos_renders: 0u64,
+        editor_renders: 0u64,
+    }
+    // Initial render pass (all 3 views mount at r0)
+    demo_wants_and_view(mut m)
+    assert(m.settings_renders == 1u64 && m.todos_renders == 1u64 && m.editor_renders == 1u64)
+
+    // 1) Local edit on "ui.dark" -> ONLY "settings" becomes dirty!
+    let b1: SyncBatch = demo_update(mut m, .ToggleDark)
+    assert(b1.has_local && !b1.has_remote && !b1.presence_changed)
+    assert(b1.dirty_views.len() == 1u64 && b1.dirty_views[0] == "settings")
+    assert(m.live.is_dirty("settings") && !m.live.is_dirty("todos") && !m.live.is_dirty("editor"))
+    demo_wants_and_view(mut m)
+    assert(m.settings_renders == 2u64 && m.todos_renders == 1u64 && m.editor_renders == 1u64)
+
+    // 2) Remote peer edits a todo record + richtext -> "todos" and "editor" dirty, "settings" untouched!
+    let peer: sync_state.StateDoc = sync_state.StateDoc.new("doc-ui", 2u32)
+    peer.upsert_record("todo", "t1", "Ship M3", "open", 10i64, 100i64, "notes")
+    let _ = peer.insert_text(0u64, "hello")
+    let remote_ops: Vec<sync_state.StateOp> = peer.missing_ops_for(m.doc.sv)
+
+    let b2: SyncBatch = demo_update(mut m, .RemoteSync(remote_ops))
+    assert(b2.has_remote && !b2.has_local)
+    assert(m.live.is_dirty("todos") && m.live.is_dirty("editor") && !m.live.is_dirty("settings"))
+    demo_wants_and_view(mut m)
+    assert(m.settings_renders == 2u64 && m.todos_renders == 2u64 && m.editor_renders == 2u64)
+
+    // 3) Remote EphemeralStore cursor/presence update -> ONLY "editor" (watch_presence = true) re-renders!
+    let peer_eph: sync_state.EphemeralStore = sync_state.EphemeralStore.new()
+    let _ = peer_eph.set("peer-2", "cursor", "line:1,col:5", 5000u64)
+    let b3: SyncBatch = demo_update(mut m, .RemotePresence(peer_eph.entries.clone()))
+    assert(b3.presence_changed && b3.dirty_views.len() == 1u64 && b3.dirty_views[0] == "editor")
+    demo_wants_and_view(mut m)
+    assert(m.settings_renders == 2u64 && m.todos_renders == 2u64 && m.editor_renders == 3u64)
+    assert(m.live.waits_key("settings") == "verx.live:settings:r1")
+    assert(m.live.waits_key("todos") == "verx.live:todos:r1")
+    assert(m.live.waits_key("editor") == "verx.live:editor:r2")
+}

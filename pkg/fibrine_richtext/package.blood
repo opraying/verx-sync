@@ -1,0 +1,11 @@
+/// fibrine_richtext — Peritext-style rich-text marks on top of `fibrine_text.Rga`.
+/// Marks are op-like spans anchored on character OpIds; inserts inside a span expand it.
+Package {
+    name: "fibrine_richtext"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fibrine_core" }
+        Dep { name: "fibrine_text" }
+    ]
+}

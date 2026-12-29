@@ -1,0 +1,215 @@
+/// sync_projection — Plain-SQL projection for `records`, `record_tags`, `records_fts`, `sync_meta` (caps: []).
+namespace sync_projection
+
+@derive(Eq, Show)
+pub enum ProjectionError {
+    SinkError(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SqlParam {
+    Text(str)
+    Int(i64)
+    Bool(bool)
+    Null
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SqlStmt {
+    pub sql: str
+    pub params: Vec<SqlParam>
+}
+
+/// Plain SQLite DDL for the 4 projection tables (no ORM, no schema codegen).
+pub fn schema_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS records (doc_id TEXT NOT NULL, table_name TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL, updated_at INTEGER NOT NULL, notes TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (doc_id, table_name, id));",
+        "CREATE TABLE IF NOT EXISTS record_tags (doc_id TEXT NOT NULL, table_name TEXT NOT NULL, rec_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (doc_id, table_name, rec_id, tag));",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(doc_id UNINDEXED, table_name UNINDEXED, rec_id UNINDEXED, title, notes);",
+        "CREATE TABLE IF NOT EXISTS sync_meta (doc_id TEXT PRIMARY KEY, state_vector_json TEXT NOT NULL, updated_seq INTEGER NOT NULL);",
+    ]
+}
+
+/// Convert drained `sync_state.ProjectionDelta` items + current `StateVector` into parameterized SQL DML.
+pub fn project_deltas(
+    doc_id: str,
+    deltas: Vec<sync_state.ProjectionDelta>,
+    sv: sync_core.StateVector,
+) -> Vec<SqlStmt> {
+    let stmts: Vec<SqlStmt> = Vec.new<SqlStmt>()
+    for delta in deltas {
+        match delta {
+            .Upsert(rec) => {
+                stmts.push(SqlStmt {
+                    sql: "INSERT INTO records (doc_id, table_name, id, title, status, priority, updated_at, notes, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0) ON CONFLICT(doc_id, table_name, id) DO UPDATE SET title=excluded.title, status=excluded.status, priority=excluded.priority, updated_at=excluded.updated_at, notes=excluded.notes, deleted=0;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(rec.table.clone()),
+                        .Text(rec.id.clone()),
+                        .Text(rec.title.clone()),
+                        .Text(rec.status.clone()),
+                        .Int(rec.priority),
+                        .Int(rec.updated_at),
+                        .Text(rec.notes.clone()),
+                    ],
+                })
+                // Replace record_tags for this record
+                stmts.push(SqlStmt {
+                    sql: "DELETE FROM record_tags WHERE doc_id = ?1 AND table_name = ?2 AND rec_id = ?3;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(rec.table.clone()),
+                        .Text(rec.id.clone()),
+                    ],
+                })
+                for tg in rec.tags {
+                    stmts.push(SqlStmt {
+                        sql: "INSERT INTO record_tags (doc_id, table_name, rec_id, tag) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING;",
+                        params: [
+                            .Text(doc_id.clone()),
+                            .Text(rec.table.clone()),
+                            .Text(rec.id.clone()),
+                            .Text(tg.clone()),
+                        ],
+                    })
+                }
+                // Refresh FTS5 row
+                stmts.push(SqlStmt {
+                    sql: "DELETE FROM records_fts WHERE doc_id = ?1 AND table_name = ?2 AND rec_id = ?3;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(rec.table.clone()),
+                        .Text(rec.id.clone()),
+                    ],
+                })
+                stmts.push(SqlStmt {
+                    sql: "INSERT INTO records_fts (doc_id, table_name, rec_id, title, notes) VALUES (?1, ?2, ?3, ?4, ?5);",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(rec.table.clone()),
+                        .Text(rec.id.clone()),
+                        .Text(rec.title.clone()),
+                        .Text(rec.notes.clone()),
+                    ],
+                })
+            }
+            .Delete { table, rec_id } => {
+                stmts.push(SqlStmt {
+                    sql: "DELETE FROM records WHERE doc_id = ?1 AND table_name = ?2 AND id = ?3;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(table.clone()),
+                        .Text(rec_id.clone()),
+                    ],
+                })
+                stmts.push(SqlStmt {
+                    sql: "DELETE FROM record_tags WHERE doc_id = ?1 AND table_name = ?2 AND rec_id = ?3;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(table.clone()),
+                        .Text(rec_id.clone()),
+                    ],
+                })
+                stmts.push(SqlStmt {
+                    sql: "DELETE FROM records_fts WHERE doc_id = ?1 AND table_name = ?2 AND rec_id = ?3;",
+                    params: [
+                        .Text(doc_id.clone()),
+                        .Text(table.clone()),
+                        .Text(rec_id.clone()),
+                    ],
+                })
+            }
+        }
+    }
+
+    // Always checkpoint sync_meta with current state vector
+    let max_seq: u64 = 0u64
+    for e in sv.entries {
+        if e.max_seq > max_seq { max_seq = e.max_seq }
+    }
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO sync_meta (doc_id, state_vector_json, updated_seq) VALUES (?1, ?2, ?3) ON CONFLICT(doc_id) DO UPDATE SET state_vector_json=excluded.state_vector_json, updated_seq=excluded.updated_seq;",
+        params: [
+            .Text(doc_id.clone()),
+            .Text(std.json.encode(sv)),
+            .Int(max_seq.to_i64()),
+        ],
+    })
+    stmts
+}
+
+/// Sink service matching host `data/database` transaction executor.
+pub shareable service SqlSink {
+    fn exec(stmt: SqlStmt) fails { ProjectionError }
+    fn executed_count() -> u64
+    fn executed_stmts() -> Vec<SqlStmt>
+}
+
+pub layer SqlSink.Memory: SqlSink {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<SqlStmt>>> =
+        std.sync.Shared.new_mutex(Vec.new<SqlStmt>())
+
+    fn exec(stmt: SqlStmt) fails { ProjectionError } {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.push(stmt.clone())
+        }
+    }
+
+    fn executed_count() -> u64 {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.len()
+        }
+    }
+
+    fn executed_stmts() -> Vec<SqlStmt> {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.clone()
+        }
+    }
+}
+
+pub fn apply_deltas_to_sink(
+    doc_id: str,
+    deltas: Vec<sync_state.ProjectionDelta>,
+    sv: sync_core.StateVector,
+) -> u64 needs { SqlSink } fails { ProjectionError } {
+    let stmts: Vec<SqlStmt> = project_deltas(doc_id, deltas, sv)
+    for s in stmts {
+        SqlSink.exec(s)?
+    }
+    stmts.len()
+}
+
+test "projection_ddl_and_parameterized_dml_into_memory_sql_sink" {
+    let ddl: Vec<str> = schema_ddl()
+    assert(ddl.len() == 4u64)
+    assert(ddl[0].contains("CREATE TABLE IF NOT EXISTS records"))
+    assert(ddl[1].contains("CREATE TABLE IF NOT EXISTS record_tags"))
+    assert(ddl[2].contains("CREATE VIRTUAL TABLE IF NOT EXISTS records_fts"))
+    assert(ddl[3].contains("CREATE TABLE IF NOT EXISTS sync_meta"))
+
+    let d: sync_state.StateDoc = sync_state.StateDoc.new("tasks-doc", 1u32)
+    d.upsert_record("todo", "t1", "Ship M2", "open", 10i64, 1766900u64.to_i64(), "SQL projection")
+    let _ = d.add_record_tag("todo", "t1", "release")
+    let _ = d.delete_record("todo", "t2")
+
+    let deltas: Vec<sync_state.ProjectionDelta> = d.index.drain_deltas()
+    assert(deltas.len() >= 2u64)
+
+    provide { SqlSink.Memory } {
+        let ran: u64 = apply_deltas_to_sink("tasks-doc", deltas, d.sv)?
+        assert(ran == SqlSink.executed_count())
+        let stmts: Vec<SqlStmt> = SqlSink.executed_stmts()
+        let saw_upsert: bool = false
+        let saw_tag: bool = false
+        let saw_fts: bool = false
+        let saw_meta: bool = false
+        for s in stmts {
+            if s.sql.contains("INSERT INTO records ") { saw_upsert = true }
+            if s.sql.contains("INSERT INTO record_tags ") { saw_tag = true }
+            if s.sql.contains("INSERT INTO records_fts ") { saw_fts = true }
+            if s.sql.contains("INSERT INTO sync_meta ") { saw_meta = true }
+        }
+        assert(saw_upsert && saw_tag && saw_fts && saw_meta)
+    }
+}

@@ -1,0 +1,695 @@
+namespace bquic_recovery
+
+// BBR version 3, from draft-ietf-ccwg-bbr. The names in brackets are the draft's. Rates are bytes a second.
+
+const STARTUP_GAIN: f64 = 2.77
+const DRAIN_GAIN: f64 = 0.5
+const DOWN_GAIN: f64 = 0.9
+const UP_GAIN: f64 = 1.25
+const WINDOW_GAIN: f64 = 2.0
+const UP_WINDOW_GAIN: f64 = 2.25
+const PROBE_RTT_GAIN: f64 = 0.5
+const MARGIN: f64 = 0.99
+/// Not in the draft: how much faster than its rate the first window leaves, so within an eleventh of a round trip. With 1
+/// the start is slower on every line tried, with 8 it loses too much where a queue holds 30 kB.
+const FIRST_FLIGHT: f64 = 4.0
+const LOSS_THRESHOLD: f64 = 0.02
+/// Not in the draft: the same where losses are rare. A full queue drops much in few round trips, and a CUBIC beside us has stepped back
+/// long before 2 %. A path that loses by itself does so in many of them, and with so little allowed 1 % of that costs four fifths
+/// of the rate.
+const RARE_LOSS_THRESHOLD: f64 = 0.001
+/// Losses are rare when they came in less than this part of about the last `LOSSY_ROUNDS` round trips.
+const RARE: f64 = 0.1
+const LOSSY_ROUNDS: f64 = 32.0
+const BBR_BETA: f64 = 0.7
+const HEADROOM: f64 = 0.15
+const STARTUP_LOSSES: u64 = 6
+const LEAST_RTT_FOR: u64 = 10_000_000_000
+const PROBE_RTT_FOR: u64 = 200_000_000
+const EXTRA_ROUNDS: u64 = 10
+/// Not in the draft: when more than this part of what the line holds comes acknowledged at once, an end is woken late.
+const USUAL: f64 = 0.25
+/// A queue has room for much at once when so many times what the line holds has been under way without much loss.
+const ROOMY: f64 = 2.0
+/// After so many round trips without a queue the shortest one needs no probe.
+const EMPTY_ROUNDS: u64 = 10
+/// So many packets waiting are no queue, and so many lost without one are no sign of too much.
+const FEW_PACKETS: f64 = 4.0
+
+@derive(Copy, Eq, Show)
+enum Phase { Startup, Drain, Down, Cruise, Refill, Up, ProbeRtt }
+
+/// What an ACK told, for the congestion control [RS, and what the draft reads of C].
+struct Ack {
+    now: u64
+    /// Bytes this ACK acknowledged for the first time.
+    acked: u64
+    /// Of those, sent since the last loss was answered.
+    fresh: u64
+    /// Whether the fields down to `app_limited` say anything.
+    has: bool
+    rtt: u64
+    rate: f64
+    over: u64
+    prior_delivered: u64
+    flight_then: u64
+    lost: u64
+    app_limited: bool
+    /// All bytes ever delivered, this ACK's too, and those still under way.
+    delivered: u64
+    in_flight: u64
+    limited: bool
+    recovering: bool
+    smoothed: u64
+    packet: u64
+}
+
+/// What the congestion control decides.
+@derive(Copy)
+struct Orders { window: u64, rate: f64, quantum: u64 }
+
+/// The largest value of about the last `rounds` round trips, in two halves.
+@derive(Copy)
+struct Peak { now: u64 = 0, before: u64 = 0, from: u64 = 0 }
+
+fn Peak.put(mut p: Peak, value: u64, round: u64, rounds: u64) -> u64 {
+    let half = std.num.max(rounds / 2, 1)
+    if round - p.from >= half {
+        p.before = if round - p.from >= 2 * half { 0 } else { p.now }
+        p.now = 0
+        p.from = round
+    }
+    p.now = std.num.max(p.now, value)
+    std.num.max(p.now, p.before)
+}
+
+/// What to go back to when a loss turns out to be none.
+@derive(Copy)
+struct Before { saved: bool = false, phase: Option<Phase> = .None, bw_short: f64 = 0.0, flight_short: u64 = 0, flight_long: u64 = 0 }
+
+struct Bbr {
+    priv phase: Phase = .Startup
+    priv pace: f64 = STARTUP_GAIN
+    priv gain: f64 = WINDOW_GAIN
+    priv seed: u64
+    priv first_window: u64
+    priv paced_by_rtt: bool = false
+    // Round trips, counted by packets.
+    priv round_end: u64 = 0
+    priv round_start: bool = false
+    priv rounds: u64 = 0
+    // The path: what it carries, how long it is, how much fits.
+    priv bw: f64 = 0.0
+    priv most_bw: f64 = 0.0
+    priv cycle_bw: f64 = 0.0
+    priv last_cycle_bw: f64 = 0.0
+    priv bw_short: f64 = std.f64.INFINITY
+    priv least_rtt: u64 = NEVER
+    /// The shortest round trip of all. The one above may have been measured while another connection's queue stood; against that
+    /// our own queue would look like an empty line, and ProbeRTT, which could show the error, would be left out for good.
+    /// note: on a path that has become longer nothing is empty any more, and ProbeRTT comes every 10 s as in the draft.
+    priv shortest: u64 = NEVER
+    priv least_at: u64
+    priv least_expired: bool = false
+    /// The latest round trip was as short as the shortest, but for a 64th or a few packets: no queue stands on the line.
+    priv empty: bool = false
+    /// For how many round trips in a row it was so at least once: a queue that empties in each does not stand.
+    priv empty_rounds: u64 = 0
+    priv was_empty: bool = false
+    /// How many times ProbeRTT was entered.
+    probe_rtts: u64 = 0
+    priv flight_long: u64 = NEVER
+    priv flight_short: u64 = NEVER
+    // The latest round trip and what it lost.
+    priv bw_latest: f64 = 0.0
+    priv flight_latest: u64 = 0
+    priv loss_round_end: u64 = 0
+    priv loss_round_start: bool = false
+    priv loss_in_round: bool = false
+    priv losses: u64 = 0
+    /// In which part of the latest round trips something was lost. Not judged by how long they take: on a path that wavers or has
+    /// become longer a queue would seem to stand for good.
+    priv lossy: f64 = 0.0
+    // Whether the pipe is full.
+    priv filled: bool = false
+    priv full_now: bool = false
+    priv full_bw: f64 = 0.0
+    priv full_count: u64 = 0
+    // How much comes acknowledged at once.
+    priv extra_from: u64
+    priv extra_delivered: u64 = 0
+    priv extra_peak: Peak = Peak {}
+    priv extra: u64 = 0
+    // Probing for more.
+    priv stopping: bool = false
+    priv check_loss: bool = false
+    priv too_high: bool = false
+    priv precaution: bool = false
+    priv up_rounds: u64 = 0
+    priv up_acked: u64 = 0
+    priv up_step: u64 = NEVER
+    priv since_up: u64 = 0
+    priv wait: u64 = 0
+    priv cycle_at: u64 = 0
+    priv drain_round: u64 = 0
+    // Probing for the shortest round trip.
+    priv probe_done_at: u64 = 0
+    priv probe_round_done: bool = false
+    priv probe_window: u64 = NEVER
+    priv idle_restart: bool = false
+    priv prior_window: u64 = 0
+    priv undo: Before = Before {}
+}
+
+fn Bbr.new(window: u64, seed: u64, now: u64) -> Bbr {
+    Bbr { seed: seed | 1, first_window: window, least_at: now, extra_from: now }
+}
+
+/// The rate before anything was delivered [InitPacingRate]. Before a round trip is known the draft takes 1 ms.
+fn first_rate(window: u64, rtt: u64) -> f64 { STARTUP_GAIN * window.to_f64() * 1.0e9 / std.num.max(rtt, 1_000).to_f64() }
+
+fn Bbr.phase(b: Bbr) -> Phase { b.phase }
+
+/// The most the line has delivered of late, in bytes a second (the draft's BBR.max_bw). None before anything was measured.
+fn Bbr.delivers(b: Bbr) -> Option<u64> { if b.most_bw > 0.0 { .Some(b.most_bw.to_u64()) } else { .None } }
+
+priv fn Bbr.probing_bw(b: Bbr) -> bool { b.phase is .Down | .Cruise | .Refill | .Up }
+
+priv fn Bbr.start_round(mut b: Bbr, a: Ack) { b.round_end = a.delivered }
+
+priv fn Bbr.reset_full(mut b: Bbr) {
+    b.full_bw = 0.0
+    b.full_count = 0
+    b.full_now = false
+}
+
+priv fn Bbr.reset_short(mut b: Bbr) {
+    b.bw_short = std.f64.INFINITY
+    b.flight_short = NEVER
+}
+
+// Volumes.
+
+/// [BDPMultiple]
+priv fn Bbr.pipe(b: Bbr, bw: f64, gain: f64) -> u64 {
+    if b.least_rtt == NEVER { return b.first_window }
+    (gain * bw * b.least_rtt.to_f64() / 1.0e9).to_u64()
+}
+
+/// [QuantizationBudget]
+priv fn Bbr.at_least(b: Bbr, volume: u64, o: Orders, packet: u64) -> u64 {
+    let v = std.num.max(std.num.max(volume, o.quantum), 4 * packet)
+    if b.phase is .Up { v + 2 * packet } else { v }
+}
+
+/// [TargetInflight]
+priv fn Bbr.target(b: Bbr, o: Orders) -> u64 { std.num.min(b.pipe(b.bw, 1.0), o.window) }
+
+/// [InflightWithHeadroom]
+priv fn Bbr.with_headroom(b: Bbr, packet: u64) -> u64 {
+    if b.flight_long == NEVER { return NEVER }
+    let room = std.num.max(packet, (HEADROOM * b.flight_long.to_f64()).to_u64())
+    std.num.max(std.u64.saturating_sub(b.flight_long, room), 4 * packet)
+}
+
+/// Whether an end is woken late, and the line takes it if what was missed then leaves at once.
+priv fn Bbr.may_hurry(b: Bbr, packet: u64) -> bool { b.extra > b.pipe(b.bw, USUAL) && b.with_headroom(packet) >= b.pipe(b.bw, ROOMY) }
+
+priv fn Bbr.probe_rtt_window(b: Bbr, packet: u64) -> u64 {
+    std.num.max(std.num.min(b.pipe(b.bw, PROBE_RTT_GAIN), b.probe_window), 4 * packet)
+}
+
+// Phases.
+
+priv fn Bbr.enter_startup(mut b: Bbr) {
+    b.phase = .Startup
+    b.pace = STARTUP_GAIN
+    b.gain = WINDOW_GAIN
+}
+
+priv fn Bbr.random(mut b: Bbr) -> u64 {
+    // xorshift64: it only has to keep connections from probing in step.
+    b.seed = b.seed ^ (b.seed << 13)
+    b.seed = b.seed ^ (b.seed >> 7)
+    b.seed = b.seed ^ (b.seed << 17)
+    b.seed
+}
+
+priv fn Bbr.start_down(mut b: Bbr, a: Ack) {
+    b.loss_in_round = false
+    b.losses = 0
+    b.bw_latest = 0.0
+    b.flight_latest = 0
+    b.up_step = NEVER
+    let r = b.random()
+    b.since_up = r & 1
+    b.wait = 2_000_000_000 + (r >> 8) % 1_000_000_000
+    b.cycle_at = a.now
+    b.stopping = true
+    b.start_round(a)
+    b.phase = .Down
+    b.pace = DOWN_GAIN
+    b.gain = WINDOW_GAIN
+}
+
+priv fn Bbr.start_cruise(mut b: Bbr) {
+    b.phase = .Cruise
+    b.pace = 1.0
+    b.gain = WINDOW_GAIN
+}
+
+priv fn Bbr.start_refill(mut b: Bbr, a: Ack) {
+    b.reset_short()
+    b.up_rounds = 0
+    b.up_acked = 0
+    b.precaution = false
+    b.stopping = false
+    b.start_round(a)
+    b.phase = .Refill
+    b.pace = 1.0
+    b.gain = WINDOW_GAIN
+}
+
+priv fn Bbr.start_up(mut b: Bbr, a: Ack, o: Orders) {
+    b.start_round(a)
+    b.reset_full()
+    b.full_bw = a.rate
+    b.phase = .Up
+    b.pace = UP_GAIN
+    b.gain = UP_WINDOW_GAIN
+    b.steeper(a, o)
+}
+
+/// [RaiseInflightLongtermSlope]
+priv fn Bbr.steeper(mut b: Bbr, a: Ack, o: Orders) {
+    let growth = 1u64 << b.up_rounds
+    b.up_rounds = std.num.min(b.up_rounds + 1, 30)
+    b.up_step = std.num.max(o.window / growth, a.packet)
+}
+
+/// [IsTimeToProbeBW]
+priv fn Bbr.time_to_probe(mut b: Bbr, a: Ack, o: Orders) -> bool {
+    let reno = std.num.min(b.target(o) / a.packet, 63)
+    if a.now > b.cycle_at + b.wait || b.since_up >= reno {
+        b.start_refill(a)
+        return true
+    }
+    false
+}
+
+/// [IsTimeToGoDown]
+priv fn Bbr.time_to_go_down(mut b: Bbr, a: Ack, o: Orders) -> bool {
+    if b.too_high && a.in_flight >= b.flight_long {
+        b.precaution = true
+        return true
+    }
+    if a.limited && o.window >= b.flight_long {
+        b.reset_full()
+        b.full_bw = a.rate
+        return false
+    }
+    b.full_now
+}
+
+// Each ACK.
+
+/// [UpdateOnACK]
+fn Bbr.on_ack(mut b: Bbr, a: Ack, mut o: Orders) {
+    if !b.paced_by_rtt && a.smoothed > 0 {
+        // The rate only rises until the pipe is full, so the guess of 1 ms must go as soon as something was measured: with it
+        // whole windows leave at once, a key beside them waits a round trip, and a short queue loses most of them.
+        b.paced_by_rtt = true
+        o.rate = FIRST_FLIGHT * first_rate(b.first_window, a.smoothed)
+    }
+    b.latest_signals(a)
+    b.congestion_signals(a, o)
+    b.aggregation(a, o)
+    b.check_full(a)
+    b.check_startup_done(a, o)
+    if b.phase is .Drain && (a.in_flight <= b.at_least(b.pipe(b.bw, 1.0), o, a.packet) || b.rounds > b.drain_round + 3) { b.start_down(a) }
+    b.cycle(a, o)
+    b.update_least_rtt(a)
+    b.check_probe_rtt(a, mut o)
+    if b.loss_round_start {
+        b.bw_latest = a.rate
+        b.flight_latest = a.over
+        b.losses = 0
+    }
+    b.bw = std.f64.min(b.most_bw, b.bw_short)
+    // Not in the draft: whoever is woken late leaves the line empty for a while, and what BBR then measures is less than the line
+    // carries. At exactly that rate it never finds back, so it goes faster until as much is under way again as the line holds. Much
+    // faster where that is known to happen: a peer's window that was used up late is otherwise not used again in time. Not where the
+    // queue is short, it would cost a fifth of the stream there. And not after a loss, until the next Refill: there it is to step back.
+    let hurry = b.may_hurry(a.packet)
+    let calm = b.bw_short == std.f64.INFINITY && !a.recovering
+    let behind = calm && a.in_flight < b.pipe(b.bw, 1.0) && (b.phase is .Cruise || hurry && b.phase is .Refill | .Up)
+    b.set_rate(if !behind { b.pace } else if hurry { STARTUP_GAIN } else { UP_GAIN }, mut o)
+    o.quantum = quantum(o.rate, a.packet)
+    b.set_window(a, mut o)
+}
+
+/// What may leave at once: a millisecond's worth, two packets at least [SetSendQuantum].
+fn quantum(rate: f64, packet: u64) -> u64 { std.num.max(std.num.min((rate / 1_000.0).to_u64(), 65_536), 2 * packet) }
+
+priv fn Bbr.latest_signals(mut b: Bbr, a: Ack) {
+    b.loss_round_start = false
+    if !a.has { return }
+    b.bw_latest = std.f64.max(b.bw_latest, a.rate)
+    b.flight_latest = std.num.max(b.flight_latest, a.over)
+    if a.prior_delivered >= b.loss_round_end {
+        b.loss_round_end = a.delivered
+        b.loss_round_start = true
+    }
+}
+
+priv fn Bbr.congestion_signals(mut b: Bbr, a: Ack, o: Orders) {
+    b.round_start = false
+    if a.has && a.prior_delivered >= b.round_end {
+        b.start_round(a)
+        b.rounds += 1
+        b.since_up += 1
+        b.round_start = true
+    }
+    if a.rate > 0.0 && (a.rate >= b.most_bw || !a.app_limited) {
+        b.cycle_bw = std.f64.max(b.cycle_bw, a.rate)
+        b.most_bw = std.f64.max(b.cycle_bw, b.last_cycle_bw)
+    }
+    if !b.loss_round_start { return }
+    b.lossy += (if b.loss_in_round { 1.0 } else { 0.0 } - b.lossy) / LOSSY_ROUNDS
+    if b.loss_in_round && !(b.phase is .Startup | .Refill | .Up) {
+        if b.bw_short == std.f64.INFINITY { b.bw_short = b.most_bw }
+        if b.flight_short == NEVER { b.flight_short = o.window }
+        b.bw_short = std.f64.max(b.bw_latest, BBR_BETA * b.bw_short)
+        b.flight_short = std.num.max(b.flight_latest, (BBR_BETA * b.flight_short.to_f64()).to_u64())
+    }
+    b.loss_in_round = false
+}
+
+/// [UpdateACKAggregation]
+priv fn Bbr.aggregation(mut b: Bbr, a: Ack, o: Orders) {
+    let expected = (b.bw * std.u64.saturating_sub(a.now, b.extra_from).to_f64() / 1.0e9).to_u64()
+    if b.extra_delivered <= expected {
+        b.extra_delivered = 0
+        b.extra_from = a.now
+        expected = 0
+    }
+    b.extra_delivered += a.acked
+    let extra = std.num.min(b.extra_delivered - expected, o.window)
+    b.extra = b.extra_peak.put(extra, b.rounds, if b.filled { EXTRA_ROUNDS } else { 1 })
+}
+
+/// [CheckFullBWReached]
+priv fn Bbr.check_full(mut b: Bbr, a: Ack) {
+    if b.full_now || !b.round_start || a.app_limited { return }
+    if a.rate >= b.full_bw * 1.25 {
+        b.reset_full()
+        b.full_bw = a.rate
+        return
+    }
+    b.full_count += 1
+    b.full_now = b.full_count >= 3
+    if b.full_now { b.filled = true }
+}
+
+/// Not in the draft: a few packets lost while no queue stands do not count, where losses are not rare. With little under way each of
+/// them is more than 2 %, and BBR, once slow on such a path, stayed so. note: judged by the shortest of the last 10 s, so on a path that
+/// wavers they do count; without this condition BBR took from a CUBIC beside it on a slow line.
+priv fn Bbr.beyond(b: Bbr, a: Ack) -> bool {
+    let few = if b.lossy >= RARE && a.smoothed <= std.u64.saturating_add(b.least_rtt, b.least_rtt / 16) { FEW_PACKETS } else { 0.0 }
+    too_much_lost(a, b.loss_threshold()) && a.lost.to_f64() > few * a.packet.to_f64()
+}
+
+priv fn too_much_lost(a: Ack, threshold: f64) -> bool { a.lost.to_f64() > a.flight_then.to_f64() * threshold }
+
+priv fn Bbr.loss_threshold(b: Bbr) -> f64 { if b.lossy < RARE { RARE_LOSS_THRESHOLD } else { LOSS_THRESHOLD } }
+
+priv fn Bbr.check_startup_done(mut b: Bbr, a: Ack, o: Orders) {
+    if !b.filled && b.loss_round_start && a.recovering && b.losses >= STARTUP_LOSSES && too_much_lost(a, LOSS_THRESHOLD) {
+        b.undo.phase = .Some(.Startup)
+        b.filled = true
+        b.flight_long = std.num.max(b.pipe(b.bw, 1.0), b.flight_latest)
+    }
+    if b.phase is .Startup && b.filled {
+        b.phase = .Drain
+        b.pace = DRAIN_GAIN
+        b.gain = WINDOW_GAIN
+        b.drain_round = b.rounds
+    }
+    let _ = o
+}
+
+/// [UpdateProbeBWCyclePhase]
+priv fn Bbr.cycle(mut b: Bbr, a: Ack, o: Orders) {
+    if !b.filled || b.adapt_long(a, o) { return }
+    match b.phase {
+        .Down => {
+            if b.time_to_probe(a, o) { return }
+            let bdp = b.at_least(b.pipe(b.most_bw, 1.0), o, a.packet)
+            if a.in_flight <= b.with_headroom(a.packet) && a.in_flight <= bdp { b.start_cruise() }
+        },
+        .Cruise => {
+            let _ = b.time_to_probe(a, o)
+        },
+        .Refill => {
+            if b.round_start {
+                b.check_loss = true
+                b.start_up(a, o)
+            }
+        },
+        .Up => {
+            if b.time_to_go_down(a, o) {
+                b.too_high = false
+                b.start_down(a)
+            }
+        },
+        .Startup | .Drain | .ProbeRtt => {},
+    }
+}
+
+/// [AdaptLongTermModel]. True: the phase was changed here.
+priv fn Bbr.adapt_long(mut b: Bbr, a: Ack, o: Orders) -> bool {
+    if b.stopping && b.round_start {
+        b.check_loss = false
+        b.stopping = false
+        if b.probing_bw() {
+            if !a.app_limited {
+                b.last_cycle_bw = b.cycle_bw
+                b.cycle_bw = 0.0
+            }
+            if b.precaution && !b.too_high {
+                b.start_refill(a)
+                return true
+            }
+        }
+    }
+    if b.flight_long == NEVER || !a.has || b.beyond(a) { return false }
+    b.flight_long = std.num.max(b.flight_long, a.flight_then)
+    if b.phase is .Up && a.limited && o.window >= b.flight_long {
+        b.up_acked += a.acked
+        if b.up_acked >= b.up_step {
+            let steps = b.up_acked / b.up_step
+            b.up_acked -= steps * b.up_step
+            b.flight_long += steps * a.packet
+        }
+        if b.round_start { b.steeper(a, o) }
+    }
+    false
+}
+
+/// [UpdateMinRTT]
+priv fn Bbr.update_least_rtt(mut b: Bbr, a: Ack) {
+    b.least_expired = a.now > b.least_at + LEAST_RTT_FOR
+    if b.least_expired { b.probe_window = b.pipe(b.bw, PROBE_RTT_GAIN) }
+    if a.has {
+        // On a full line up to three packets of ours always wait, and at 20 Mbit/s one of them takes a 64th of 40 ms. The fourth
+        // is for clocks and threads that are late.
+        let few = if b.most_bw > 0.0 { (FEW_PACKETS * a.packet.to_f64() * 1.0e9 / b.most_bw).to_u64() } else { 0 }
+        b.shortest = std.num.min(b.shortest, a.rtt)
+        b.empty = a.rtt <= std.u64.saturating_add(b.shortest, std.num.max(b.shortest / 64, few))
+        if b.round_start {
+            b.empty_rounds = if b.was_empty { b.empty_rounds + 1 } else { 0 }
+            b.was_empty = false
+        }
+        if b.empty { b.was_empty = true }
+    }
+    if a.has && (a.rtt < b.least_rtt || b.least_expired) {
+        b.least_rtt = a.rtt
+        // Not in the draft: lower than before, but not as low as it was once, so a queue still stands. The next look at the line stays
+        // due then.
+        if b.least_expired || b.empty { b.least_at = a.now }
+    } else if b.empty_rounds >= EMPTY_ROUNDS {
+        // Not in the draft: ProbeRTT would empty the line, for a fifth of a second and more, to learn what every packet says.
+        // One short round trip is not enough: with that, BBR left a CUBIC that came later nothing at all in 5 of 24 simulated
+        // starts on a deep queue.
+        b.least_at = a.now
+    }
+}
+
+/// [CheckProbeRTT]
+priv fn Bbr.check_probe_rtt(mut b: Bbr, a: Ack, mut o: Orders) {
+    if !(b.phase is .ProbeRtt) && b.least_expired && !b.idle_restart {
+        b.save_window(a.recovering, o)
+        b.phase = .ProbeRtt
+        b.probe_rtts += 1
+        b.pace = 1.0
+        b.gain = PROBE_RTT_GAIN
+        b.probe_done_at = 0
+        b.stopping = true
+        b.start_round(a)
+    }
+    if b.phase is .ProbeRtt {
+        if b.probe_done_at == 0 {
+            if a.in_flight <= b.probe_rtt_window(a.packet) {
+                b.probe_done_at = a.now + PROBE_RTT_FOR
+                b.probe_round_done = false
+                b.start_round(a)
+            }
+        } else {
+            if b.round_start { b.probe_round_done = true }
+            // Not in the draft: once a round trip is as short as the shortest, the line is empty and there is nothing more to learn.
+            let seen = a.has && b.empty
+            if seen { b.probe_done_at = std.num.min(b.probe_done_at, a.now - 1) }
+            if seen || b.probe_round_done { b.check_probe_rtt_done(a, mut o) }
+        }
+    }
+    if a.has { b.idle_restart = false }
+}
+
+priv fn Bbr.check_probe_rtt_done(mut b: Bbr, a: Ack, mut o: Orders) {
+    if b.probe_done_at == 0 || a.now <= b.probe_done_at { return }
+    b.least_at = a.now
+    o.window = std.num.max(o.window, b.prior_window)
+    b.reset_short()
+    if b.filled {
+        b.start_down(a)
+        b.start_cruise()
+    } else {
+        b.enter_startup()
+    }
+}
+
+/// Whether what is sent now says nothing about the path: ProbeRTT keeps the line half empty on purpose.
+fn Bbr.wants_app_limited(b: Bbr) -> bool { b.phase is .ProbeRtt }
+
+/// [SetPacingRateWithGain]
+priv fn Bbr.set_rate(b: Bbr, gain: f64, mut o: Orders) {
+    // The margin is there to drain a queue. Not in the draft: without a queue it goes.
+    let rate = gain * b.bw * if b.empty { 1.0 } else { MARGIN }
+    if b.filled || rate > o.rate { o.rate = std.f64.max(rate, 1.0) }
+}
+
+/// [SetCwnd]
+priv fn Bbr.set_window(mut b: Bbr, a: Ack, mut o: Orders) {
+    let least = 4 * a.packet
+    let most = b.at_least(b.pipe(b.bw, b.gain) + b.extra, o, a.packet)
+    if b.filled {
+        o.window = std.num.min(o.window + a.acked, most)
+    } else if o.window < most || a.delivered < b.first_window {
+        o.window += a.acked
+    }
+    if b.phase is .ProbeRtt { o.window = std.num.min(o.window, b.probe_rtt_window(a.packet)) }
+    let cap = match b.phase {
+        .Down | .Refill | .Up => b.flight_long,
+        .Cruise | .ProbeRtt => b.with_headroom(a.packet),
+        .Startup | .Drain => NEVER,
+    }
+    o.window = std.num.max(std.num.min(o.window, std.num.min(cap, b.flight_short)), least)
+}
+
+// Loss.
+
+priv fn Bbr.save_window(mut b: Bbr, recovering: bool, o: Orders) {
+    b.prior_window = if !recovering && !(b.phase is .ProbeRtt) { o.window } else { std.num.max(b.prior_window, o.window) }
+}
+
+/// [SaveStateUponLoss]
+priv fn Bbr.save(mut b: Bbr, recovering: bool, o: Orders) {
+    if b.undo.saved { return }
+    b.save_window(recovering, o)
+    b.undo = Before { saved: true, phase: .None, bw_short: b.bw_short, flight_short: b.flight_short, flight_long: b.flight_long }
+}
+
+/// [NoteLoss]
+priv fn Bbr.note(mut b: Bbr, delivered: u64) {
+    if !b.loss_in_round { b.loss_round_end = delivered }
+    b.loss_in_round = true
+    b.losses += 1
+}
+
+/// [HandleLostPacket]. `a` has the packet's own numbers in `flight_then`, `lost` and `app_limited`.
+fn Bbr.on_lost(mut b: Bbr, a: Ack, bytes: u64, o: Orders) {
+    b.save(a.recovering, o)
+    b.note(a.delivered)
+    let threshold = b.loss_threshold()
+    if !b.check_loss || !b.beyond(a) { return }
+    // The flight at which losses crossed the threshold may lie inside this packet [InflightAtLoss].
+    let before = std.u64.saturating_sub(a.flight_then, bytes).to_f64()
+    let lost = std.u64.saturating_sub(a.lost, bytes).to_f64()
+    let part = std.f64.max((threshold * before - lost) / (1.0 - threshold), 0.0)
+    b.on_too_high(Ack { flight_then: (before + part).to_u64(), ..a }, o)
+}
+
+/// The path marked packets instead of dropping them. The draft wants that treated as congestion and leaves open how.
+fn Bbr.on_marked(mut b: Bbr, a: Ack, o: Orders) {
+    b.save(a.recovering, o)
+    b.note(a.delivered)
+    if b.check_loss { b.on_too_high(a, o) }
+}
+
+/// [HandleInflightTooHigh]
+priv fn Bbr.on_too_high(mut b: Bbr, a: Ack, o: Orders) {
+    b.too_high = true
+    b.check_loss = false
+    if !a.app_limited { b.flight_long = std.num.max(a.flight_then, (b.target(o).to_f64() * BBR_BETA).to_u64()) }
+    if b.phase is .Up {
+        b.undo.phase = .Some(.Up)
+        b.start_down(a)
+    }
+}
+
+/// Everything lost was answered by a round trip without news of more.
+fn Bbr.on_recovered(mut b: Bbr, mut o: Orders) {
+    o.window = std.num.max(o.window, b.prior_window)
+    b.undo.saved = false
+}
+
+/// [HandleSpuriousLossDetection]
+fn Bbr.on_spurious(mut b: Bbr, a: Ack, mut o: Orders) {
+    if !b.undo.saved { return }
+    o.window = std.num.max(o.window, b.prior_window)
+    b.loss_in_round = false
+    b.losses = 0
+    b.reset_full()
+    b.bw_short = std.f64.max(b.bw_short, b.undo.bw_short)
+    b.flight_short = std.num.max(b.flight_short, b.undo.flight_short)
+    b.flight_long = std.num.max(b.flight_long, b.undo.flight_long)
+    match b.undo.phase {
+        .Some(.Startup) => {
+            b.filled = false
+            if !(b.phase is .ProbeRtt) { b.enter_startup() }
+        },
+        .Some(_) => {
+            if !(b.phase is .ProbeRtt | .Up) { b.start_refill(a) }
+        },
+        .None => {},
+    }
+    b.undo = Before {}
+}
+
+/// Nothing got through for a long time [OnEnterRTO].
+fn Bbr.on_persistent(mut b: Bbr, a: Ack, mut o: Orders) {
+    b.save(a.recovering, o)
+    o.window = std.num.max(a.in_flight + a.packet, 4 * a.packet)
+}
+
+/// Before the first packet after a pause [HandleRestartFromIdle].
+fn Bbr.on_restart(mut b: Bbr, a: Ack, mut o: Orders) {
+    b.idle_restart = true
+    b.extra_from = a.now
+    b.extra_delivered = 0
+    if b.probing_bw() {
+        b.set_rate(1.0, mut o)
+    } else if b.phase is .ProbeRtt {
+        b.check_probe_rtt_done(a, mut o)
+    }
+}

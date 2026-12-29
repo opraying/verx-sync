@@ -1,0 +1,195 @@
+namespace bquic_recovery
+
+/// How many packets later one must be acknowledged before an earlier one counts as lost (RFC 9002, section 6.1.1).
+pub const PACKET_THRESHOLD: u64 = 3
+
+/// The peer acknowledged a packet that was never sent. The connection ends with PROTOCOL_VIOLATION.
+@derive(Copy, Eq, Show)
+pub struct Violation {}
+
+/// What became of a packet number.
+@derive(Copy, Eq)
+enum Fate { Skipped, Out, Acked, Lost }
+
+/// One packet that was sent, and what was known then: BBR's samples need it. 64 bytes, a line of the cache.
+@derive(Copy)
+struct Slot {
+    fate: Fate = .Skipped
+    eliciting: bool = false
+    in_flight: bool = false
+    mtu_probe: bool = false
+    app_limited: bool = false
+    marked: bool = false
+    /// It was given up as lost and acknowledged after that.
+    late: bool = false
+    /// Goes round after 256 moves of the path, long after the packets of the first are settled.
+    epoch: u8 = 0
+    bytes: u32 = 0
+    flight: u32 = 0
+    time: u64 = 0
+    first_sent: u64 = 0
+    delivered_at: u64 = 0
+    delivered: u64 = 0
+    lost: u64 = 0
+    /// On the first of a run of acknowledged ones: where the run ends. An ACK names the same run again and again.
+    jump: u64 = 0
+}
+
+/// The packets of one number space that were sent and whose fate matters: a ring, by number.
+struct Sent {
+    slots: Vec<Slot>
+    base: u64 = 0
+    next: u64 = 0
+    /// Nothing before it is still out.
+    oldest: u64 = 0
+    largest_acked: u64 = NEVER
+    loss_at: u64 = NEVER
+    eliciting_at: u64 = 0
+    eliciting_out: u64 = 0
+    /// ECN: marked packets that were sent, and what the peer said last.
+    marked: u64 = 0
+    told: Counts = Counts {}
+}
+
+fn Sent.new() -> Sent { Sent { slots: [] } }
+
+@inline
+fn Sent.at(s: Sent, pn: u64) -> u64 { pn & (s.slots.len() - 1) }
+
+priv fn Sent.push(mut s: Sent, move slot: Slot) {
+    if s.next - s.base == s.slots.len() {
+        let more: Vec<Slot> = Vec.filled(std.num.max(64, s.slots.len() * 2), Slot {})
+        for pn in s.base..s.next { more[pn & (more.len() - 1)] = s.slots[s.at(pn)] }
+        s.slots = move more
+    }
+    let i = s.at(s.next)
+    s.slots[i] = slot
+    s.next += 1
+}
+
+/// Adds packet `pn`; the numbers left out before it are remembered as never sent.
+fn Sent.add(mut s: Sent, pn: u64, slot: Slot) {
+    if s.base == s.next {
+        // Nothing is under way, so the ring may begin anywhere, but one skipped number is worth keeping as a trap.
+        let from = if pn > s.next { pn - 1 } else { pn }
+        s.base = from
+        s.next = from
+        s.oldest = from
+    }
+    while s.next < pn { s.push(Slot {}) }
+    s.push(slot)
+    if slot.eliciting {
+        s.eliciting_at = slot.time
+        s.eliciting_out += 1
+    }
+}
+
+/// Marks what `ranges` names, newest first, and adds what is new to `acked`. True: the newest it names is new.
+fn Sent.take(mut s: Sent, ranges: [Range], mut acked: Vec<u64>) -> bool fails { Violation } {
+    if ranges.len() == 0 || ranges[0].last >= s.next { fail Violation {} }
+    let newest = false
+    for r in ranges {
+        if r.first > r.last || r.last >= s.next { fail Violation {} }
+        let from = std.num.max(r.first, s.base)
+        if r.last < from { continue }
+        let pn = from
+        while pn <= r.last {
+            let i = s.at(pn)
+            match s.slots[i].fate {
+                .Skipped => fail Violation {},
+                .Acked => {
+                    pn = std.num.max(pn + 1, s.slots[i].jump)
+                    continue
+                },
+                .Out => {
+                    if s.slots[i].eliciting { s.eliciting_out -= 1 }
+                },
+                .Lost => s.slots[i].late = true,
+            }
+            s.slots[i].fate = .Acked
+            acked.push(pn)
+            if pn == ranges[0].last && !s.slots[i].late { newest = true }
+            pn += 1
+        }
+        let i = s.at(from)
+        s.slots[i].jump = std.num.max(s.slots[i].jump, pn)
+    }
+    if s.largest_acked == NEVER || ranges[0].last > s.largest_acked { s.largest_acked = ranges[0].last }
+    newest
+}
+
+/// Whether a packet of more than `bytes` that went out on this way waits for its answer. One of the length search does not count:
+/// it says something about a length that nothing else uses yet.
+fn Sent.any_longer(s: Sent, bytes: u64, epoch: u8) -> bool {
+    for pn in s.oldest..s.next {
+        let slot = s.slots[s.at(pn)]
+        if slot.fate is .Out && slot.in_flight && slot.epoch == epoch && !slot.mtu_probe && slot.bytes.to_u64() > bytes { return true }
+    }
+    false
+}
+
+/// Moves `oldest` to the next packet that is still out, or to the end.
+priv fn Sent.seek(mut s: Sent) {
+    while s.oldest < s.next {
+        let slot = s.slots[s.at(s.oldest)]
+        if slot.fate is .Out { return }
+        s.oldest = if slot.fate is .Acked { std.num.max(s.oldest + 1, std.num.min(slot.jump, s.next)) } else { s.oldest + 1 }
+    }
+}
+
+/// Gives up what RFC 9002, section 6.1, gives up now, and sets when to look again. Later packets have later times and
+/// higher numbers, so the first that is not lost ends the search.
+fn Sent.find_lost(mut s: Sent, packets: u64, delay: u64, now: u64, mut lost: Vec<u64>) {
+    s.loss_at = NEVER
+    if s.largest_acked == NEVER { return }
+    loop {
+        s.seek()
+        if s.oldest >= s.next || s.oldest > s.largest_acked { return }
+        let i = s.at(s.oldest)
+        let due = std.u64.saturating_add(s.slots[i].time, delay)
+        if s.largest_acked - s.oldest < packets && due > now {
+            s.loss_at = due
+            return
+        }
+        s.slots[i].fate = .Lost
+        if s.slots[i].eliciting { s.eliciting_out -= 1 }
+        lost.push(s.oldest)
+        s.oldest += 1
+    }
+}
+
+/// Gives up all that is still out and left at `until` or before, whatever came after it. Gives the bytes that are no longer under
+/// way. An ACK that comes for them after all says nothing.
+fn Sent.give_back(mut s: Sent, until: u64, epoch: u8, mut lost: Vec<u64>) -> u64 {
+    let bytes: u64 = 0
+    for pn in s.oldest..s.next {
+        let i = s.at(pn)
+        if !(s.slots[i].fate is .Out) || s.slots[i].time > until { continue }
+        if s.slots[i].in_flight && s.slots[i].epoch == epoch { bytes += s.slots[i].bytes.to_u64() }
+        s.slots[i].fate = .Lost
+        s.slots[i].in_flight = false
+        if s.slots[i].eliciting { s.eliciting_out -= 1 }
+        lost.push(pn)
+    }
+    bytes
+}
+
+/// Lets go of the front. A lost packet stays for `keep` after it was sent, in case it was only late.
+fn Sent.trim(mut s: Sent, keep: u64, now: u64) {
+    while s.base < s.next {
+        let slot = s.slots[s.at(s.base)]
+        match slot.fate {
+            .Out => return,
+            .Lost => {
+                if std.u64.saturating_add(slot.time, keep) > now { return }
+            },
+            .Skipped => {
+                // A trap for a peer that acknowledges what it cannot have seen, until something after it is settled.
+                if s.base + 1 == s.next || s.slots[s.at(s.base + 1)].fate is .Out { return }
+            },
+            .Acked => {},
+        }
+        s.base += 1
+    }
+    s.oldest = std.num.max(s.oldest, s.base)
+}

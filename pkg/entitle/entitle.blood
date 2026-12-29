@@ -1,0 +1,241 @@
+/// sync_entitle — Unified commercial entitlement Lease & offline verifier (caps: []).
+namespace sync_entitle
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeviceKeyAlg {
+    Ed25519
+    P256
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LeaseStatus {
+    Active
+    RefreshRecommended
+    GracePeriod
+    ExpiredLocalReadOnly
+}
+
+@derive(Eq, Show, std.Json)
+pub enum EntitleError {
+    UnknownIssuerKey(str)
+    InvalidSignature
+    MalformedSignature
+    DeviceMismatch { expected: str, actual: str }
+    WorkspaceMismatch { expected: str, actual: str }
+    UnsupportedVersion(u32)
+    ClockRollback { last_seen_ms: u64, observed_ms: u64 }
+}
+
+/// Compact canonical Lease issued by any channel (IAP StoreKit 2, license code, email session).
+@derive(Eq, Show, std.Json)
+pub struct Lease {
+    pub v: u32
+    pub lease_id: str
+    pub account_id: str
+    pub workspace_id: str
+    pub plan: str
+    pub features: Vec<str>
+    pub max_seats: u64
+    pub device_key_alg: DeviceKeyAlg
+    pub device_pubkey: str
+    pub seat_epoch: u64
+    pub issued_at: u64
+    pub refresh_after: u64
+    pub expires_at: u64
+    pub grace_until: u64
+    pub issuer_kid: str
+    pub signature_hex: str
+}
+
+/// Multi-key issuer verification ring keyed by `issuer_kid`.
+@derive(Eq)
+pub struct IssuerKeyRing {
+    pub keys: Map<str, [u8; 32]>
+}
+
+pub fn IssuerKeyRing.new() -> IssuerKeyRing {
+    IssuerKeyRing { keys: Map.new<str, [u8; 32]>() }
+}
+
+pub fn IssuerKeyRing.add(mut kr: IssuerKeyRing, kid: str, pubkey: [u8; 32]) {
+    kr.keys.insert(kid.clone(), pubkey)
+}
+
+pub fn IssuerKeyRing.lookup(kr: IssuerKeyRing, kid: str) -> Option<[u8; 32]> {
+    kr.keys.lookup(kid)
+}
+
+/// Monotonic wall-clock guard (persisted in `caps/safe` on device) to detect clock rollback.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockGuard {
+    pub last_seen_ms: u64
+    pub max_skew_ms: u64
+}
+
+pub fn ClockGuard.new(max_skew_ms: u64) -> ClockGuard {
+    ClockGuard { last_seen_ms: 0u64, max_skew_ms: max_skew_ms }
+}
+
+pub fn ClockGuard.check_and_advance(mut cg: ClockGuard, now_ms: u64) fails { EntitleError } {
+    if cg.last_seen_ms > 0u64 && now_ms + cg.max_skew_ms < cg.last_seen_ms {
+        fail EntitleError.ClockRollback {
+            last_seen_ms: cg.last_seen_ms,
+            observed_ms: now_ms,
+        }
+    }
+    if now_ms > cg.last_seen_ms {
+        cg.last_seen_ms = now_ms
+    }
+}
+
+priv fn alg_str(a: DeviceKeyAlg) -> str {
+    match a {
+        .Ed25519 => "ed25519",
+        .P256 => "p256",
+    }
+}
+
+/// Canonical deterministic signing payload for a Lease (excludes `signature_hex`).
+pub fn lease_signing_payload(l: Lease) -> str {
+    let feats: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < l.features.len() {
+        if i > 0u64 { feats.push_byte(44u8) } // ','
+        feats.push_str(l.features[i])
+        i += 1u64
+    }
+    let fstr: str = std.bytes.to_str(feats.view_of()) catch { _ => "" }
+    let alg: str = alg_str(l.device_key_alg)
+    "verx-lease-v${l.v}|${l.lease_id}|${l.account_id}|${l.workspace_id}|${l.plan}|${fstr}|${l.max_seats}|${alg}|${l.device_pubkey}|${l.seat_epoch}|${l.issued_at}|${l.refresh_after}|${l.expires_at}|${l.grace_until}|${l.issuer_kid}"
+}
+
+pub fn sign_lease(issuer_seed: [u8; 32], issuer_kid: str, lease: Lease) -> Lease {
+    let out: Lease = lease.clone()
+    out.issuer_kid = issuer_kid.clone()
+    let payload: Vec<u8> = std.bytes.of_str(lease_signing_payload(out.clone()))
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(issuer_seed, payload.view_of())
+    out.signature_hex = std.enc.hex_str(sig[..])
+    out
+}
+
+pub fn Lease.has_feature(l: Lease, feat: str) -> bool {
+    for f in l.features {
+        if f == feat { return true }
+    }
+    false
+}
+
+/// Verify lease signature (by `issuer_kid`), device binding, workspace binding,
+/// monotonic clock rollback, and evaluate the offline status state machine.
+pub fn verify_lease(
+    lease: Lease,
+    keyring: IssuerKeyRing,
+    expected_device_pubkey: str,
+    expected_workspace_id: str,
+    now_ms: u64,
+    mut clock_guard: ClockGuard,
+) -> LeaseStatus fails { EntitleError } {
+    if lease.v != 1u32 {
+        fail EntitleError.UnsupportedVersion(lease.v)
+    }
+    clock_guard.check_and_advance(now_ms)?
+    if expected_device_pubkey != "" && lease.device_pubkey != expected_device_pubkey {
+        fail EntitleError.DeviceMismatch {
+            expected: expected_device_pubkey.clone(),
+            actual: lease.device_pubkey.clone(),
+        }
+    }
+    if expected_workspace_id != "" && lease.workspace_id != expected_workspace_id {
+        fail EntitleError.WorkspaceMismatch {
+            expected: expected_workspace_id.clone(),
+            actual: lease.workspace_id.clone(),
+        }
+    }
+    let issuer_pub: [u8; 32] = match keyring.lookup(lease.issuer_kid.clone()) {
+        .Some(pk) => pk,
+        .None => fail EntitleError.UnknownIssuerKey(lease.issuer_kid.clone()),
+    }
+    let sig_vec: Vec<u8> = std.enc.hex_decode_vec(lease.signature_hex) catch {
+        _ => fail EntitleError.MalformedSignature
+    }
+    if sig_vec.len() != 64u64 {
+        fail EntitleError.MalformedSignature
+    }
+    let payload: Vec<u8> = std.bytes.of_str(lease_signing_payload(lease.clone()))
+    let check: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+        issuer_pub,
+        payload.view_of(),
+        sig_vec.view_of(),
+    )
+    match check {
+        .Valid => (),
+        .Invalid => fail EntitleError.InvalidSignature,
+    }
+
+    // Offline entitlement state machine
+    if now_ms < lease.refresh_after {
+        return .Active
+    }
+    if now_ms <= lease.expires_at {
+        return .RefreshRecommended
+    }
+    if now_ms <= lease.grace_until {
+        return .GracePeriod
+    }
+    .ExpiredLocalReadOnly
+}
+
+test "entitle_offline_state_machine_multikey_and_clock_rollback" {
+    let seed1: [u8; 32] = [0x11u8; 32]
+    let seed2: [u8; 32] = [0x22u8; 32]
+    let kr: IssuerKeyRing = IssuerKeyRing.new()
+    kr.add("kid-2026-a", std.crypto.ed25519_public(seed1))
+    kr.add("kid-2026-b", std.crypto.ed25519_public(seed2))
+
+    let raw: Lease = Lease {
+        v: 1u32,
+        lease_id: "ls-001",
+        account_id: "acct-ray",
+        workspace_id: "ws-studio",
+        plan: "pro-2seat",
+        features: ["cloud_sync", "relay", "e2ee_blobs"],
+        max_seats: 2u64,
+        device_key_alg: .Ed25519,
+        device_pubkey: "dev-mac-pub",
+        seat_epoch: 1u64,
+        issued_at: 1000u64,
+        refresh_after: 2000u64,
+        expires_at: 3000u64,
+        grace_until: 5000u64,
+        issuer_kid: "",
+        signature_hex: "",
+    }
+    let signed: Lease = sign_lease(seed2, "kid-2026-b", raw)
+    let cg: ClockGuard = ClockGuard.new(60u64)
+
+    assert(verify_lease(signed.clone(), kr.clone(), "dev-mac-pub", "ws-studio", 1500u64, mut cg)? == .Active)
+    assert(verify_lease(signed.clone(), kr.clone(), "dev-mac-pub", "ws-studio", 2500u64, mut cg)? == .RefreshRecommended)
+    assert(verify_lease(signed.clone(), kr.clone(), "dev-mac-pub", "ws-studio", 4000u64, mut cg)? == .GracePeriod)
+    assert(verify_lease(signed.clone(), kr.clone(), "dev-mac-pub", "ws-studio", 6000u64, mut cg)? == .ExpiredLocalReadOnly)
+
+    // Clock rollback detected (observed 4000 vs last_seen 6000, skew 60)
+    let rolled_back: bool = try {
+        let _ = verify_lease(signed.clone(), kr.clone(), "dev-mac-pub", "ws-studio", 4000u64, mut cg)?
+        false
+    } catch {
+        EntitleError.ClockRollback { .. } => true
+        _ => false
+    }
+    assert(rolled_back)
+
+    // Wrong device rejected
+    let wrong_dev: bool = try {
+        let cg2: ClockGuard = ClockGuard.new(60u64)
+        let _ = verify_lease(signed.clone(), kr.clone(), "dev-other", "ws-studio", 1500u64, mut cg2)?
+        false
+    } catch {
+        EntitleError.DeviceMismatch { .. } => true
+        _ => false
+    }
+    assert(wrong_dev)
+}

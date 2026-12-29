@@ -1,0 +1,1987 @@
+namespace sync_state
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChangeSource {
+    Local
+    Remote
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChangeEvent {
+    pub doc_id: str
+    pub key: str
+    pub kind: str
+    pub source: ChangeSource
+    pub seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Record {
+    pub table: str
+    pub id: str
+    pub title: str
+    pub status: str
+    pub priority: i64
+    pub updated_at: i64
+    pub notes: str
+    pub tags: Vec<str>
+    pub deleted: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ProjectionDelta {
+    Upsert(Record)
+    Delete { table: str, rec_id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SortKey {
+    PriorityDesc
+    UpdatedAtDesc
+    ManualOrder(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordQuery {
+    pub table: str
+    pub status: Option<str>
+    pub tag: Option<str>
+    pub min_priority: Option<i64>
+    pub sort_by: SortKey
+    pub limit: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProfileView {
+    pub display_name: str
+    pub email: str
+    pub avatar: Option<sync_blob.BlobRef>
+    pub active_devices: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDot {
+    pub agent: u32
+    pub seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum StatePayload {
+    SetBool { key: str, value: bool }
+    SetStr { key: str, value: str }
+    SetInt { key: str, value: i64 }
+    SetBlobRef { key: str, blob: sync_blob.BlobRef }
+    OrSetAdd { set_name: str, elem: str, dot_agent: u32, dot_seq: u64 }
+    OrSetRemove { set_name: str, elem: str, observed_dots: Vec<WireDot> }
+    CounterInc { name: str, delta: u64 }
+    CounterDec { name: str, delta: u64 }
+    RecordSetStr { table: str, rec_id: str, field: str, value: str }
+    RecordSetInt { table: str, rec_id: str, field: str, value: i64 }
+    RecordSetBool { table: str, rec_id: str, field: str, value: bool }
+    RecordTagAdd { table: str, rec_id: str, tag: str, dot_agent: u32, dot_seq: u64 }
+    RecordTagRemove { table: str, rec_id: str, tag: str, observed_dots: Vec<WireDot> }
+    OrderInsert { list_name: str, id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, token: u32, item_id: str }
+    OrderDelete { list_name: str, target: sync_core.WireOpId }
+    TextInsert { id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, ch: u32 }
+    TextDelete { target: sync_core.WireOpId }
+    RichMark { id: sync_core.WireOpId, kind: str, start: sync_core.WireOpId, end: sync_core.WireOpId }
+    TextRestore { id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, ch: u32 }
+    ListUpsert { list_name: str, item_id: str, pos: str }
+    ListMove { list_name: str, item_id: str, pos: str }
+    ListDelete { list_name: str, item_id: str }
+    TreeMove { tree_name: str, node_id: str, new_parent: str, frac_pos: str, label: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateOp {
+    pub agent_id: u32
+    pub seq: u64
+    pub lamport_time: u64
+    pub doc_id: str
+    pub payload: StatePayload
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateOpBatch {
+    pub doc_id: str
+    pub ops: Vec<StateOp>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateSnapshot {
+    pub doc_id: str
+    pub sv: sync_core.StateVector
+    pub ops: Vec<StateOp>
+}
+
+/// Loro-style shallow snapshot boundary: ops strictly before `shallow_since_sv` have been
+/// compacted away into a minimal state checkpoint.
+@derive(Eq, Show, std.Json)
+pub struct ShallowBoundary {
+    pub shallow_since_sv: sync_core.StateVector
+    pub frontier: Vec<sync_core.WireOpId>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShallowSnapshot {
+    pub doc_id: str
+    pub boundary: ShallowBoundary
+    pub checkpoint_ops: Vec<StateOp>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShallowApplyResult {
+    Applied(u64)
+    NeedsFreshSnapshot
+}
+
+/// RGA-backed ordered ID list (supports concurrent inserts and drag-and-drop moves).
+pub struct OrderedList {
+    pub rga: fibrine_text.Rga
+    pub token_to_id: Map<u32, str>
+    pub next_token: u32
+}
+
+pub fn OrderedList.new() -> OrderedList {
+    OrderedList {
+        rga: fibrine_text.Rga.new(),
+        token_to_id: Map.new<u32, str>(),
+        next_token: 1u32,
+    }
+}
+
+pub fn OrderedList.items(ol: OrderedList) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for ch in ol.rga.chars {
+        if !ch.deleted {
+            match ol.token_to_id.lookup(ch.ch) {
+                .Some(id) => out.push(id),
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+pub fn OrderedList.visible_op_id_at(ol: OrderedList, index: u64) -> Option<fibrine_core.OpId> {
+    let seen: u64 = 0u64
+    for ch in ol.rga.chars {
+        if !ch.deleted {
+            if seen == index {
+                return .Some(ch.id)
+            }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+pub fn OrderedList.find_op_id(ol: OrderedList, item_id: str) -> Option<fibrine_core.OpId> {
+    for ch in ol.rga.chars {
+        if !ch.deleted {
+            match ol.token_to_id.lookup(ch.ch) {
+                .Some(id) => {
+                    if id == item_id {
+                        return .Some(ch.id)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Incrementally maintained secondary query index over structured records.
+/// Also emits ProjectionDelta records for downstream SQLite/FTS adapters.
+pub struct QueryIndex {
+    pub rows: Map<str, Record>
+    pub pending_deltas: Vec<ProjectionDelta>
+}
+
+pub fn QueryIndex.new() -> QueryIndex {
+    QueryIndex {
+        rows: Map.new<str, Record>(),
+        pending_deltas: Vec.new<ProjectionDelta>(),
+    }
+}
+
+priv fn row_key(table: str, rec_id: str) -> str {
+    "${table}::${rec_id}"
+}
+
+pub fn QueryIndex.upsert(mut idx: QueryIndex, rec: Record) {
+    let k: str = row_key(rec.table, rec.id)
+    if rec.deleted {
+        let _ = idx.rows.remove(k)
+        idx.pending_deltas.push(.Delete { table: rec.table.clone(), rec_id: rec.id.clone() })
+    } else {
+        idx.pending_deltas.push(.Upsert(rec.clone()))
+        idx.rows.insert(move k, rec.clone())
+    }
+}
+
+pub fn QueryIndex.drain_deltas(mut idx: QueryIndex) -> Vec<ProjectionDelta> {
+    let out: Vec<ProjectionDelta> = idx.pending_deltas.clone()
+    idx.pending_deltas.clear()
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn index_of_str(xs: Vec<str>, target: str) -> u64 {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return i
+        }
+        i += 1u64
+    }
+    999_999_999u64
+}
+
+/// Unified CRDT-native state document covering settings, profile, sets, counters,
+/// structured records + ordered lists, incremental query index, reactive events,
+/// and rich text with local-aware undo.
+pub struct StateDoc {
+    pub doc_id: str
+    pub agent_id: u32
+    pub clock: u64
+    pub next_seq: u64
+    pub sv: sync_core.StateVector
+    pub ops: Vec<StateOp>
+    pub map: fibrine_doc.DocMap
+    pub sets: Map<str, fibrine_core.OrSet<str>>
+    pub counters: Map<str, fibrine_core.PnCounter>
+    pub orders: Map<str, OrderedList>
+    pub movable_lists: Map<str, MovableList>
+    pub trees: Map<str, MovableTree>
+    pub shallow_since_sv: sync_core.StateVector
+    pub shallow_frontier: Vec<sync_core.WireOpId>
+    pub rich: fibrine_richtext.RichText
+    pub undo: fibrine_undo.UndoStack
+    pub index: QueryIndex
+    pub events: Vec<ChangeEvent>
+    pub blobs: Vec<sync_blob.BlobRef>
+}
+
+pub fn StateDoc.new(doc_id: str, agent_id: u32) -> StateDoc {
+    StateDoc {
+        doc_id: doc_id.clone(),
+        agent_id: agent_id,
+        clock: 0u64,
+        next_seq: 0u64,
+        sv: sync_core.StateVector.new(),
+        ops: Vec.new<StateOp>(),
+        map: fibrine_doc.DocMap.new(),
+        sets: Map.new<str, fibrine_core.OrSet<str>>(),
+        counters: Map.new<str, fibrine_core.PnCounter>(),
+        orders: Map.new<str, OrderedList>(),
+        movable_lists: Map.new<str, MovableList>(),
+        trees: Map.new<str, MovableTree>(),
+        shallow_since_sv: sync_core.StateVector.new(),
+        shallow_frontier: Vec.new<sync_core.WireOpId>(),
+        rich: fibrine_richtext.RichText.new_agent(agent_id),
+        undo: fibrine_undo.UndoStack.new(),
+        index: QueryIndex.new(),
+        events: Vec.new<ChangeEvent>(),
+        blobs: Vec.new<sync_blob.BlobRef>(),
+    }
+}
+
+priv fn StateDoc.next_stamp(mut d: StateDoc) -> (u64, u64) {
+    d.clock += 1u64
+    d.next_seq += 1u64
+    (d.next_seq, d.clock)
+}
+
+priv fn StateDoc.has_op(d: StateDoc, agent_id: u32, seq: u64) -> bool {
+    for op in d.ops {
+        if op.agent_id == agent_id && op.seq == seq {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
+    if kind == "bold" {
+        return .Bold
+    }
+    if kind == "italic" {
+        return .Italic
+    }
+    .Link { href: kind.clone() }
+}
+
+priv fn mark_name(m: fibrine_richtext.Mark) -> str {
+    match m {
+        .Bold => "bold",
+        .Italic => "italic",
+        .Link { href } => href.clone(),
+        .Comment { id } => id.clone(),
+    }
+}
+
+priv fn collect_observed_dots(s: fibrine_core.OrSet<str>, elem: str) -> Vec<WireDot> {
+    let out: Vec<WireDot> = Vec.new<WireDot>()
+    for p in s.pairs {
+        if p.elem == elem {
+            out.push(WireDot { agent: p.dot.agent, seq: p.dot.seq })
+        }
+    }
+    out
+}
+
+priv fn apply_orset_remove_dots(mut s: fibrine_core.OrSet<str>, elem: str, dots: Vec<WireDot>) {
+    // Build a minimal peer OrSet containing those tombstones and merge via fibrine_core.OrSet.merge
+    let tombed: fibrine_core.OrSet<str> = fibrine_core.OrSet.new<str>()
+    for wd in dots {
+        let d: fibrine_core.Dot = fibrine_core.Dot.new(wd.agent, wd.seq)
+        fibrine_core.OrSet.add(mut tombed, elem.clone(), d)
+    }
+    fibrine_core.OrSet.remove(mut tombed, elem)
+    s = fibrine_core.OrSet.merge(s, tombed)
+}
+
+priv fn rec_field_key(table: str, rec_id: str, field: str) -> str {
+    "rec:${table}:${rec_id}:${field}"
+}
+
+priv fn rec_tag_set_name(table: str, rec_id: str) -> str {
+    "rectags:${table}:${rec_id}"
+}
+
+priv fn StateDoc.materialize_record(d: StateDoc, table: str, rec_id: str) -> Record {
+    let title: str = match d.map.get_str(rec_field_key(table, rec_id, "title")) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let status: str = match d.map.get_str(rec_field_key(table, rec_id, "status")) {
+        .Some(v) => v,
+        .None => "open",
+    }
+    let notes: str = match d.map.get_str(rec_field_key(table, rec_id, "notes")) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let priority: i64 = match d.map.get_int(rec_field_key(table, rec_id, "priority")) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let updated_at: i64 = match d.map.get_int(rec_field_key(table, rec_id, "updated_at")) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let deleted: bool = match d.map.lookup(rec_field_key(table, rec_id, "deleted")) {
+        .Some(e) => match e.value {
+            .Bool(b) => b,
+            _ => false,
+        },
+        .None => false,
+    }
+    let tname: str = rec_tag_set_name(table, rec_id)
+    let tags: Vec<str> = match d.sets.lookup(tname) {
+        .Some(s) => fibrine_core.OrSet.elements(s),
+        .None => Vec.new<str>(),
+    }
+    Record {
+        table: table.clone(),
+        id: rec_id.clone(),
+        title: title,
+        status: status,
+        priority: priority,
+        updated_at: updated_at,
+        notes: notes,
+        tags: tags,
+        deleted: deleted,
+    }
+}
+
+priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeSource) -> bool {
+    if d.has_op(op.agent_id, op.seq) {
+        return false
+    }
+    if op.lamport_time > d.clock {
+        d.clock = op.lamport_time
+    }
+    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+    let ev_key: str = ""
+    let ev_kind: str = ""
+
+    match op.payload.clone() {
+        .SetBool { key, value } => {
+            d.map.set_bool(key.clone(), value, stamp)
+            ev_key = key
+            ev_kind = "setting.bool"
+        }
+        .SetStr { key, value } => {
+            d.map.set_str(key.clone(), value, stamp)
+            ev_key = key
+            ev_kind = "setting.str"
+        }
+        .SetInt { key, value } => {
+            d.map.set_int(key.clone(), value, stamp)
+            ev_key = key
+            ev_kind = "setting.int"
+        }
+        .SetBlobRef { key, blob } => {
+            let encoded: str = std.json.encode(blob.clone())
+            d.map.set_str(key.clone(), encoded, stamp)
+            let already: bool = false
+            for b in d.blobs {
+                if b.sha256_hex == blob.sha256_hex {
+                    already = true
+                }
+            }
+            if !already {
+                d.blobs.push(blob)
+            }
+            ev_key = key
+            ev_kind = "blob.ref"
+        }
+        .OrSetAdd { set_name, elem, dot_agent, dot_seq } => {
+            let s: fibrine_core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.OrSet.new<str>(),
+            }
+            fibrine_core.OrSet.add(mut s, elem, fibrine_core.Dot.new(dot_agent, dot_seq))
+            d.sets.insert(set_name.clone(), move s)
+            ev_key = set_name
+            ev_kind = "set.add"
+        }
+        .OrSetRemove { set_name, elem, observed_dots } => {
+            let s: fibrine_core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.OrSet.new<str>(),
+            }
+            apply_orset_remove_dots(mut s, elem, observed_dots)
+            d.sets.insert(set_name.clone(), move s)
+            ev_key = set_name
+            ev_kind = "set.remove"
+        }
+        .CounterInc { name, delta } => {
+            let c: fibrine_core.PnCounter = match d.counters.lookup(name.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.PnCounter.new(),
+            }
+            fibrine_core.PnCounter.inc(mut c, op.agent_id, delta)
+            d.counters.insert(name.clone(), move c)
+            ev_key = name
+            ev_kind = "counter.inc"
+        }
+        .CounterDec { name, delta } => {
+            let c: fibrine_core.PnCounter = match d.counters.lookup(name.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.PnCounter.new(),
+            }
+            fibrine_core.PnCounter.dec(mut c, op.agent_id, delta)
+            d.counters.insert(name.clone(), move c)
+            ev_key = name
+            ev_kind = "counter.dec"
+        }
+        .RecordSetStr { table, rec_id, field, value } => {
+            d.map.set_str(rec_field_key(table, rec_id, field), value, stamp)
+            let rec: Record = d.materialize_record(table, rec_id)
+            d.index.upsert(rec)
+            ev_key = "${table}:${rec_id}"
+            ev_kind = "record.field"
+        }
+        .RecordSetInt { table, rec_id, field, value } => {
+            d.map.set_int(rec_field_key(table, rec_id, field), value, stamp)
+            let rec: Record = d.materialize_record(table, rec_id)
+            d.index.upsert(rec)
+            ev_key = "${table}:${rec_id}"
+            ev_kind = "record.field"
+        }
+        .RecordSetBool { table, rec_id, field, value } => {
+            d.map.set_bool(rec_field_key(table, rec_id, field), value, stamp)
+            let rec: Record = d.materialize_record(table, rec_id)
+            d.index.upsert(rec)
+            ev_key = "${table}:${rec_id}"
+            ev_kind = "record.field"
+        }
+        .RecordTagAdd { table, rec_id, tag, dot_agent, dot_seq } => {
+            let tname: str = rec_tag_set_name(table, rec_id)
+            let s: fibrine_core.OrSet<str> = match d.sets.lookup(tname.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.OrSet.new<str>(),
+            }
+            fibrine_core.OrSet.add(mut s, tag, fibrine_core.Dot.new(dot_agent, dot_seq))
+            d.sets.insert(move tname, move s)
+            let rec: Record = d.materialize_record(table, rec_id)
+            d.index.upsert(rec)
+            ev_key = "${table}:${rec_id}"
+            ev_kind = "record.tag"
+        }
+        .RecordTagRemove { table, rec_id, tag, observed_dots } => {
+            let tname: str = rec_tag_set_name(table, rec_id)
+            let s: fibrine_core.OrSet<str> = match d.sets.lookup(tname.clone()) {
+                .Some(existing) => existing,
+                .None => fibrine_core.OrSet.new<str>(),
+            }
+            apply_orset_remove_dots(mut s, tag, observed_dots)
+            d.sets.insert(move tname, move s)
+            let rec: Record = d.materialize_record(table, rec_id)
+            d.index.upsert(rec)
+            ev_key = "${table}:${rec_id}"
+            ev_kind = "record.tag"
+        }
+        .OrderInsert { list_name, id, has_origin, origin, token, item_id } => {
+            let ol: OrderedList = match d.orders.lookup(list_name.clone()) {
+                .Some(existing) => existing,
+                .None => OrderedList.new(),
+            }
+            let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+            fibrine_text.Rga.apply(mut ol.rga, .Insert { id: id.to_core(), origin: orig, ch: token })
+            ol.token_to_id.insert(token, item_id)
+            if token >= ol.next_token {
+                ol.next_token = token + 1u32
+            }
+            d.orders.insert(list_name.clone(), move ol)
+            ev_key = list_name
+            ev_kind = "order.insert"
+        }
+        .OrderDelete { list_name, target } => {
+            let ol: OrderedList = match d.orders.lookup(list_name.clone()) {
+                .Some(existing) => existing,
+                .None => OrderedList.new(),
+            }
+            fibrine_text.Rga.apply(mut ol.rga, .Delete { target: target.to_core() })
+            d.orders.insert(list_name.clone(), move ol)
+            ev_key = list_name
+            ev_kind = "order.delete"
+        }
+        .TextInsert { id, has_origin, origin, ch } => {
+            let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+            fibrine_richtext.RichText.apply_op(mut d.rich, .Insert { id: id.to_core(), origin: orig, ch: ch })
+            ev_key = "richtext"
+            ev_kind = "text.insert"
+        }
+        .TextDelete { target } => {
+            fibrine_richtext.RichText.apply_op(mut d.rich, .Delete { target: target.to_core() })
+            ev_key = "richtext"
+            ev_kind = "text.delete"
+        }
+        .RichMark { id, kind, start, end } => {
+            fibrine_richtext.RichText.apply_mark(mut d.rich, fibrine_richtext.MarkOp {
+                id: id.to_core(),
+                mark: parse_mark(kind),
+                start: start.to_core(),
+                end: end.to_core(),
+                stamp: stamp,
+            })
+            ev_key = "richtext"
+            ev_kind = "text.mark"
+        }
+        .TextRestore { id, has_origin, origin, ch } => {
+            let core_id: fibrine_core.OpId = id.to_core()
+            // Drop from tombstones so a stale delete cannot resurrect
+            let kept_tombs: Vec<fibrine_core.OpId> = Vec.new<fibrine_core.OpId>()
+            for t in d.rich.rga.tombstones {
+                if t != core_id {
+                    kept_tombs.push(t)
+                }
+            }
+            d.rich.rga.tombstones = kept_tombs
+            let found_idx: Option<u64> = fibrine_text.Rga.position(d.rich.rga, core_id)
+            match found_idx {
+                .Some(idx) => {
+                    d.rich.rga.chars[idx].deleted = false
+                }
+                .None => {
+                    let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                    fibrine_richtext.RichText.apply_op(mut d.rich, .Insert { id: core_id, origin: orig, ch: ch })
+                }
+            }
+            ev_key = "richtext"
+            ev_kind = "text.restore"
+        }
+        .ListUpsert { list_name, item_id, pos } => {
+            let ml: MovableList = match d.movable_lists.lookup(list_name.clone()) {
+                .Some(existing) => existing,
+                .None => MovableList.new(),
+            }
+            ml.apply_upsert(item_id, pos, op.lamport_time, op.agent_id)
+            d.movable_lists.insert(list_name.clone(), move ml)
+            ev_key = list_name
+            ev_kind = "list.upsert"
+        }
+        .ListMove { list_name, item_id, pos } => {
+            let ml: MovableList = match d.movable_lists.lookup(list_name.clone()) {
+                .Some(existing) => existing,
+                .None => MovableList.new(),
+            }
+            ml.apply_move(item_id, pos, op.lamport_time, op.agent_id)
+            d.movable_lists.insert(list_name.clone(), move ml)
+            ev_key = list_name
+            ev_kind = "list.move"
+        }
+        .ListDelete { list_name, item_id } => {
+            let ml: MovableList = match d.movable_lists.lookup(list_name.clone()) {
+                .Some(existing) => existing,
+                .None => MovableList.new(),
+            }
+            ml.apply_delete(item_id, op.lamport_time, op.agent_id)
+            d.movable_lists.insert(list_name.clone(), move ml)
+            ev_key = list_name
+            ev_kind = "list.delete"
+        }
+        .TreeMove { tree_name, node_id, new_parent, frac_pos, label } => {
+            let tr: MovableTree = match d.trees.lookup(tree_name.clone()) {
+                .Some(existing) => existing,
+                .None => MovableTree.new(),
+            }
+            let _ = tr.apply_move(TreeMoveOp {
+                time: op.lamport_time,
+                agent: op.agent_id,
+                node_id: node_id,
+                new_parent: new_parent,
+                frac_pos: frac_pos,
+                label: label,
+            })
+            d.trees.insert(tree_name.clone(), move tr)
+            ev_key = tree_name
+            ev_kind = "tree.move"
+        }
+    }
+
+    d.sv.observe(op.agent_id, op.seq)
+    d.events.push(ChangeEvent {
+        doc_id: d.doc_id.clone(),
+        key: ev_key,
+        kind: ev_kind,
+        source: source,
+        seq: op.seq,
+    })
+    d.ops.push(op.clone())
+    true
+}
+
+priv fn StateDoc.emit_local(mut d: StateDoc, payload: StatePayload) -> StateOp {
+    let (seq, t) = d.next_stamp()
+    let op: StateOp = StateOp {
+        agent_id: d.agent_id,
+        seq: seq,
+        lamport_time: t,
+        doc_id: d.doc_id.clone(),
+        payload: payload.clone(),
+    }
+    let _ = d.apply_op_internal(op.clone(), .Local)
+    op
+}
+
+// ===== 1. Typed Settings & Toggles (LWW registers on fibrine_doc.DocMap) =====
+
+pub fn StateDoc.set_bool(mut d: StateDoc, key: str, value: bool) -> StateOp {
+    d.emit_local(.SetBool { key: key.clone(), value: value })
+}
+
+pub fn StateDoc.get_bool(d: StateDoc, key: str, default_val: bool) -> bool {
+    match d.map.lookup(key) {
+        .Some(e) => match e.value {
+            .Bool(b) => b,
+            _ => default_val,
+        },
+        .None => default_val,
+    }
+}
+
+pub fn StateDoc.set_str(mut d: StateDoc, key: str, value: str) -> StateOp {
+    d.emit_local(.SetStr { key: key.clone(), value: value.clone() })
+}
+
+pub fn StateDoc.get_str(d: StateDoc, key: str, default_val: str) -> str {
+    match d.map.get_str(key) {
+        .Some(v) => v,
+        .None => default_val,
+    }
+}
+
+pub fn StateDoc.set_i64(mut d: StateDoc, key: str, value: i64) -> StateOp {
+    d.emit_local(.SetInt { key: key.clone(), value: value })
+}
+
+pub fn StateDoc.get_i64(d: StateDoc, key: str, default_val: i64) -> i64 {
+    match d.map.get_int(key) {
+        .Some(v) => v,
+        .None => default_val,
+    }
+}
+
+pub fn StateDoc.set_blob(mut d: StateDoc, key: str, blob: sync_blob.BlobRef) -> StateOp {
+    d.emit_local(.SetBlobRef { key: key.clone(), blob: blob.clone() })
+}
+
+pub fn StateDoc.get_blob(d: StateDoc, key: str) -> Option<sync_blob.BlobRef> {
+    match d.map.get_str(key) {
+        .Some(encoded) => {
+            let decoded: Option<sync_blob.BlobRef> = try {
+                .Some(std.json.decode<sync_blob.BlobRef>(encoded)?)
+            } catch {
+                _ => .None
+            }
+            decoded
+        }
+        .None => .None,
+    }
+}
+
+// ===== 2. Account / Profile & Device Seat Registry =====
+
+pub fn StateDoc.set_profile(mut d: StateDoc, display_name: str, email: str) {
+    let _ = d.set_str("profile.display_name", display_name)
+    let _ = d.set_str("profile.email", email)
+}
+
+pub fn StateDoc.set_avatar(mut d: StateDoc, avatar: sync_blob.BlobRef) -> StateOp {
+    d.set_blob("profile.avatar", avatar)
+}
+
+pub fn StateDoc.register_device(
+    mut d: StateDoc,
+    mut seats: sync_license.SeatGuard,
+    device_pubkey_hex: str,
+    now_ms: u64,
+) -> StateOp fails { sync_license.LicenseError } {
+    seats.admit(device_pubkey_hex.clone(), now_ms)?
+    d.tag_add("profile.devices", device_pubkey_hex)
+}
+
+pub fn StateDoc.revoke_device(mut d: StateDoc, device_pubkey_hex: str) -> StateOp {
+    d.tag_remove("profile.devices", device_pubkey_hex)
+}
+
+pub fn StateDoc.get_profile(d: StateDoc) -> ProfileView {
+    ProfileView {
+        display_name: d.get_str("profile.display_name", ""),
+        email: d.get_str("profile.email", ""),
+        avatar: d.get_blob("profile.avatar"),
+        active_devices: d.tags("profile.devices"),
+    }
+}
+
+// ===== 3. Collections / Tags (OR-Set) & Counters (PN-Counter) =====
+
+pub fn StateDoc.tag_add(mut d: StateDoc, set_name: str, elem: str) -> StateOp {
+    let (seq, t) = d.next_stamp()
+    let op: StateOp = StateOp {
+        agent_id: d.agent_id,
+        seq: seq,
+        lamport_time: t,
+        doc_id: d.doc_id.clone(),
+        payload: .OrSetAdd {
+            set_name: set_name.clone(),
+            elem: elem.clone(),
+            dot_agent: d.agent_id,
+            dot_seq: seq,
+        },
+    }
+    let _ = d.apply_op_internal(op.clone(), .Local)
+    op
+}
+
+pub fn StateDoc.tag_remove(mut d: StateDoc, set_name: str, elem: str) -> StateOp {
+    let dots: Vec<WireDot> = match d.sets.lookup(set_name.clone()) {
+        .Some(s) => collect_observed_dots(s, elem.clone()),
+        .None => Vec.new<WireDot>(),
+    }
+    d.emit_local(.OrSetRemove { set_name: set_name.clone(), elem: elem.clone(), observed_dots: dots })
+}
+
+pub fn StateDoc.tag_contains(d: StateDoc, set_name: str, elem: str) -> bool {
+    match d.sets.lookup(set_name) {
+        .Some(s) => fibrine_core.OrSet.contains(s, elem),
+        .None => false,
+    }
+}
+
+pub fn StateDoc.tags(d: StateDoc, set_name: str) -> Vec<str> {
+    match d.sets.lookup(set_name) {
+        .Some(s) => fibrine_core.OrSet.elements(s),
+        .None => Vec.new<str>(),
+    }
+}
+
+pub fn StateDoc.counter_inc(mut d: StateDoc, name: str, delta: u64) -> StateOp {
+    d.emit_local(.CounterInc { name: name.clone(), delta: delta })
+}
+
+pub fn StateDoc.counter_dec(mut d: StateDoc, name: str, delta: u64) -> StateOp {
+    d.emit_local(.CounterDec { name: name.clone(), delta: delta })
+}
+
+pub fn StateDoc.counter_value(d: StateDoc, name: str) -> i64 {
+    match d.counters.lookup(name) {
+        .Some(c) => fibrine_core.PnCounter.value(c),
+        .None => 0i64,
+    }
+}
+
+// ===== 4. Structured Records + RGA Ordered Lists + Query Projection =====
+
+pub fn StateDoc.upsert_record(
+    mut d: StateDoc,
+    table: str,
+    rec_id: str,
+    title: str,
+    status: str,
+    priority: i64,
+    updated_at: i64,
+    notes: str,
+) {
+    let _ = d.emit_local(.RecordSetStr { table: table.clone(), rec_id: rec_id.clone(), field: "title", value: title.clone() })
+    let _ = d.emit_local(.RecordSetStr { table: table.clone(), rec_id: rec_id.clone(), field: "status", value: status.clone() })
+    let _ = d.emit_local(.RecordSetInt { table: table.clone(), rec_id: rec_id.clone(), field: "priority", value: priority })
+    let _ = d.emit_local(.RecordSetInt { table: table.clone(), rec_id: rec_id.clone(), field: "updated_at", value: updated_at })
+    let _ = d.emit_local(.RecordSetStr { table: table.clone(), rec_id: rec_id.clone(), field: "notes", value: notes.clone() })
+    let _ = d.emit_local(.RecordSetBool { table: table.clone(), rec_id: rec_id.clone(), field: "deleted", value: false })
+}
+
+pub fn StateDoc.set_record_str(mut d: StateDoc, table: str, rec_id: str, field: str, value: str) -> StateOp {
+    d.emit_local(.RecordSetStr { table: table.clone(), rec_id: rec_id.clone(), field: field.clone(), value: value.clone() })
+}
+
+pub fn StateDoc.set_record_int(mut d: StateDoc, table: str, rec_id: str, field: str, value: i64) -> StateOp {
+    d.emit_local(.RecordSetInt { table: table.clone(), rec_id: rec_id.clone(), field: field.clone(), value: value })
+}
+
+pub fn StateDoc.delete_record(mut d: StateDoc, table: str, rec_id: str) -> StateOp {
+    d.emit_local(.RecordSetBool { table: table.clone(), rec_id: rec_id.clone(), field: "deleted", value: true })
+}
+
+pub fn StateDoc.add_record_tag(mut d: StateDoc, table: str, rec_id: str, tag: str) -> StateOp {
+    let (seq, t) = d.next_stamp()
+    let op: StateOp = StateOp {
+        agent_id: d.agent_id,
+        seq: seq,
+        lamport_time: t,
+        doc_id: d.doc_id.clone(),
+        payload: .RecordTagAdd {
+            table: table.clone(),
+            rec_id: rec_id.clone(),
+            tag: tag.clone(),
+            dot_agent: d.agent_id,
+            dot_seq: seq,
+        },
+    }
+    let _ = d.apply_op_internal(op.clone(), .Local)
+    op
+}
+
+pub fn StateDoc.remove_record_tag(mut d: StateDoc, table: str, rec_id: str, tag: str) -> StateOp {
+    let tname: str = rec_tag_set_name(table, rec_id)
+    let dots: Vec<WireDot> = match d.sets.lookup(tname) {
+        .Some(s) => collect_observed_dots(s, tag.clone()),
+        .None => Vec.new<WireDot>(),
+    }
+    d.emit_local(.RecordTagRemove { table: table.clone(), rec_id: rec_id.clone(), tag: tag.clone(), observed_dots: dots })
+}
+
+pub fn StateDoc.get_record(d: StateDoc, table: str, rec_id: str) -> Option<Record> {
+    d.index.rows.lookup(row_key(table, rec_id))
+}
+
+/// Insert or upsert an item into a true MovableList at `pos` (move-identity CRDT, never duplicates).
+pub fn StateDoc.order_insert_at(mut d: StateDoc, list_name: str, pos: u64, item_id: str) -> StateOp {
+    let ml: MovableList = match d.movable_lists.lookup(list_name.clone()) {
+        .Some(existing) => existing,
+        .None => MovableList.new(),
+    }
+    let frac: str = ml.pos_for_index(pos, item_id.clone())
+    d.emit_local(.ListUpsert {
+        list_name: list_name.clone(),
+        item_id: item_id.clone(),
+        pos: frac,
+    })
+}
+
+/// Move `item_id` to `new_pos` using LWW move-identity semantics (concurrent moves NEVER duplicate).
+pub fn StateDoc.order_move_to(mut d: StateDoc, list_name: str, item_id: str, new_pos: u64) {
+    let ml: MovableList = match d.movable_lists.lookup(list_name.clone()) {
+        .Some(existing) => existing,
+        .None => MovableList.new(),
+    }
+    let frac: str = ml.pos_for_index(new_pos, item_id.clone())
+    let _ = d.emit_local(.ListMove {
+        list_name: list_name.clone(),
+        item_id: item_id.clone(),
+        pos: frac,
+    })
+}
+
+pub fn StateDoc.order_delete(mut d: StateDoc, list_name: str, item_id: str) -> StateOp {
+    d.emit_local(.ListDelete {
+        list_name: list_name.clone(),
+        item_id: item_id.clone(),
+    })
+}
+
+pub fn StateDoc.order_ids(d: StateDoc, list_name: str) -> Vec<str> {
+    match d.movable_lists.lookup(list_name.clone()) {
+        .Some(ml) => ml.items(),
+        .None => match d.orders.lookup(list_name) {
+            .Some(ol) => ol.items(),
+            .None => Vec.new<str>(),
+        },
+    }
+}
+
+// ===== 4b. Cycle-Free MovableTree (Kleppmann et al.) =====
+
+pub fn StateDoc.tree_move(
+    mut d: StateDoc,
+    tree_name: str,
+    node_id: str,
+    new_parent: str,
+    index: u64,
+    label: str,
+) -> StateOp {
+    let tr: MovableTree = match d.trees.lookup(tree_name.clone()) {
+        .Some(existing) => existing,
+        .None => MovableTree.new(),
+    }
+    let frac: str = tr.pos_for_child_index(new_parent.clone(), index, node_id.clone())
+    d.emit_local(.TreeMove {
+        tree_name: tree_name.clone(),
+        node_id: node_id.clone(),
+        new_parent: new_parent.clone(),
+        frac_pos: frac,
+        label: label.clone(),
+    })
+}
+
+pub fn StateDoc.tree_children(d: StateDoc, tree_name: str, parent_id: str) -> Vec<str> {
+    match d.trees.lookup(tree_name) {
+        .Some(tr) => tr.children(parent_id),
+        .None => Vec.new<str>(),
+    }
+}
+
+pub fn StateDoc.tree_parent(d: StateDoc, tree_name: str, node_id: str) -> Option<str> {
+    match d.trees.lookup(tree_name) {
+        .Some(tr) => tr.parent_of(node_id),
+        .None => .None,
+    }
+}
+
+pub fn StateDoc.tree_is_cycle_free(d: StateDoc, tree_name: str) -> bool {
+    match d.trees.lookup(tree_name) {
+        .Some(tr) => tr.is_cycle_free(),
+        .None => true,
+    }
+}
+
+pub fn StateDoc.query_records(d: StateDoc, q: RecordQuery) -> Vec<Record> {
+    let matched: Vec<Record> = Vec.new<Record>()
+    let keys: [str] = d.index.rows.keys_view()
+    for k in keys {
+        match d.index.rows.lookup(k) {
+            .Some(rec) => {
+                if rec.table != q.table || rec.deleted {
+                    continue
+                }
+                let ok_status: bool = match q.status {
+                    .Some(st) => rec.status == st,
+                    .None => true,
+                }
+                if !ok_status {
+                    continue
+                }
+                let ok_tag: bool = match q.tag {
+                    .Some(tg) => vec_contains_str(rec.tags.clone(), tg),
+                    .None => true,
+                }
+                if !ok_tag {
+                    continue
+                }
+                let ok_prio: bool = match q.min_priority {
+                    .Some(mp) => rec.priority >= mp,
+                    .None => true,
+                }
+                if !ok_prio {
+                    continue
+                }
+                matched.push(rec)
+            }
+            .None => (),
+        }
+    }
+
+    match q.sort_by {
+        .PriorityDesc => {
+            matched.sort_by { a, b =>
+                if b.priority != a.priority {
+                    b.priority.cmp(a.priority)
+                } else {
+                    b.updated_at.cmp(a.updated_at)
+                }
+            }
+        }
+        .UpdatedAtDesc => {
+            matched.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+        }
+        .ManualOrder(list_name) => {
+            let order: Vec<str> = d.order_ids(list_name)
+            matched.sort_by { a, b =>
+                let ia: u64 = index_of_str(order.clone(), a.id)
+                let ib: u64 = index_of_str(order.clone(), b.id)
+                ia.cmp(ib)
+            }
+        }
+    }
+
+    if q.limit > 0u64 && matched.len() > q.limit {
+        let trimmed: Vec<Record> = Vec.new<Record>()
+        let i: u64 = 0u64
+        while i < q.limit {
+            trimmed.push(matched[i].clone())
+            i += 1u64
+        }
+        return trimmed
+    }
+    matched
+}
+
+// ===== 5. Rich Text + Local-Aware Undo (fibrine_richtext + fibrine_undo) =====
+
+pub fn StateDoc.insert_text(mut d: StateDoc, pos: u64, text: str) -> Vec<StateOp> {
+    let raw_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.insert(mut d.rich, pos, text)
+    fibrine_undo.UndoStack.record_rga_insert(mut d.undo, raw_ops.clone())
+    let emitted: Vec<StateOp> = Vec.new<StateOp>()
+    for rop in raw_ops {
+        match rop {
+            .Insert { id, origin, ch } => {
+                let (seq, t) = d.next_stamp()
+                let (has_orig, wire_orig) = match origin {
+                    .Some(o) => (true, sync_core.WireOpId.from_core(o)),
+                    .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+                }
+                let sop: StateOp = StateOp {
+                    agent_id: d.agent_id,
+                    seq: seq,
+                    lamport_time: t,
+                    doc_id: d.doc_id.clone(),
+                    payload: .TextInsert {
+                        id: sync_core.WireOpId.from_core(id),
+                        has_origin: has_orig,
+                        origin: wire_orig,
+                        ch: ch,
+                    },
+                }
+                d.sv.observe(sop.agent_id, sop.seq)
+                d.events.push(ChangeEvent {
+                    doc_id: d.doc_id.clone(),
+                    key: "richtext",
+                    kind: "text.insert",
+                    source: .Local,
+                    seq: sop.seq,
+                })
+                d.ops.push(sop.clone())
+                emitted.push(sop)
+            }
+            _ => (),
+        }
+    }
+    emitted
+}
+
+pub fn StateDoc.mark_text(mut d: StateDoc, start_pos: u64, end_pos: u64, mark: fibrine_richtext.Mark) -> Option<StateOp> {
+    let (mseq, mt) = d.next_stamp()
+    let mstamp: fibrine_core.Stamp = fibrine_core.Stamp.new(mt, d.agent_id)
+    let maybe_op: Option<fibrine_richtext.MarkOp> = fibrine_richtext.RichText.mark(mut d.rich, start_pos, end_pos, mark.clone(), mstamp)
+    match maybe_op {
+        .Some(mop) => {
+            let seq: u64 = mseq
+            let t: u64 = mt
+            let sop: StateOp = StateOp {
+                agent_id: d.agent_id,
+                seq: seq,
+                lamport_time: t,
+                doc_id: d.doc_id.clone(),
+                payload: .RichMark {
+                    id: sync_core.WireOpId.from_core(mop.id),
+                    kind: mark_name(mark),
+                    start: sync_core.WireOpId.from_core(mop.start),
+                    end: sync_core.WireOpId.from_core(mop.end),
+                },
+            }
+            d.sv.observe(sop.agent_id, sop.seq)
+            d.events.push(ChangeEvent {
+                doc_id: d.doc_id.clone(),
+                key: "richtext",
+                kind: "text.mark",
+                source: .Local,
+                seq: sop.seq,
+            })
+            d.ops.push(sop.clone())
+            .Some(sop)
+        }
+        .None => .None,
+    }
+}
+
+pub fn StateDoc.delete_text(mut d: StateDoc, pos: u64, count: u64) -> Vec<StateOp> {
+    let raw_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.delete(mut d.rich, pos, count)
+    fibrine_undo.UndoStack.record_rga_delete(mut d.undo, raw_ops.clone())
+    let emitted: Vec<StateOp> = Vec.new<StateOp>()
+    for rop in raw_ops {
+        match rop {
+            .Delete { target } => {
+                let (seq, t) = d.next_stamp()
+                let sop: StateOp = StateOp {
+                    agent_id: d.agent_id,
+                    seq: seq,
+                    lamport_time: t,
+                    doc_id: d.doc_id.clone(),
+                    payload: .TextDelete { target: sync_core.WireOpId.from_core(target) },
+                }
+                d.sv.observe(sop.agent_id, sop.seq)
+                d.events.push(ChangeEvent {
+                    doc_id: d.doc_id.clone(),
+                    key: "richtext",
+                    kind: "text.delete",
+                    source: .Local,
+                    seq: sop.seq,
+                })
+                d.ops.push(sop.clone())
+                emitted.push(sop)
+            }
+            _ => (),
+        }
+    }
+    emitted
+}
+
+priv fn StateDoc.emit_undo_redo_ops(mut d: StateDoc, touched: Vec<fibrine_core.OpId>, ev_kind: str) -> Vec<StateOp> {
+    let emitted: Vec<StateOp> = Vec.new<StateOp>()
+    for id in touched {
+        let (seq, t) = d.next_stamp()
+        let payload: StatePayload = match fibrine_text.Rga.position(d.rich.rga, id) {
+            .Some(idx) => {
+                let node: fibrine_text.RgaChar = d.rich.rga.chars[idx]
+                if node.deleted {
+                    .TextDelete { target: sync_core.WireOpId.from_core(id) }
+                } else {
+                    let (has_orig, wire_orig) = match node.origin {
+                        .Some(o) => (true, sync_core.WireOpId.from_core(o)),
+                        .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+                    }
+                    .TextRestore {
+                        id: sync_core.WireOpId.from_core(node.id),
+                        has_origin: has_orig,
+                        origin: wire_orig,
+                        ch: node.ch,
+                    }
+                }
+            }
+            .None => .TextDelete { target: sync_core.WireOpId.from_core(id) },
+        }
+        let sop: StateOp = StateOp {
+            agent_id: d.agent_id,
+            seq: seq,
+            lamport_time: t,
+            doc_id: d.doc_id.clone(),
+            payload: payload,
+        }
+        d.sv.observe(sop.agent_id, sop.seq)
+        d.events.push(ChangeEvent {
+            doc_id: d.doc_id.clone(),
+            key: "richtext",
+            kind: ev_kind.clone(),
+            source: .Local,
+            seq: sop.seq,
+        })
+        d.ops.push(sop.clone())
+        emitted.push(sop)
+    }
+    emitted
+}
+
+/// Local-aware undo: inverts ONLY this peer's most recent edit (never reverting remote peers).
+/// Emits TextDelete for tombstoned characters AND TextRestore for restored characters so remote peers converge!
+pub fn StateDoc.undo_local(mut d: StateDoc) -> Vec<StateOp> {
+    let rep: fibrine_text.TextReplica = fibrine_text.TextReplica {
+        agent: d.rich.agent,
+        clock: d.rich.clock,
+        seq: d.rich.seq,
+        rga: d.rich.rga.clone(),
+    }
+    let touched: Vec<fibrine_core.OpId> = fibrine_undo.UndoStack.undo(mut d.undo, mut rep)
+    d.rich.rga = rep.rga
+    d.emit_undo_redo_ops(touched, "text.undo")
+}
+
+/// Local-aware redo: re-applies this peer's most recently undone edit and emits proper remote sync ops.
+pub fn StateDoc.redo_local(mut d: StateDoc) -> Vec<StateOp> {
+    let rep: fibrine_text.TextReplica = fibrine_text.TextReplica {
+        agent: d.rich.agent,
+        clock: d.rich.clock,
+        seq: d.rich.seq,
+        rga: d.rich.rga.clone(),
+    }
+    let touched: Vec<fibrine_core.OpId> = fibrine_undo.UndoStack.redo(mut d.undo, mut rep)
+    d.rich.rga = rep.rga
+    d.emit_undo_redo_ops(touched, "text.redo")
+}
+
+pub fn StateDoc.plain_text(d: StateDoc) -> str {
+    fibrine_richtext.RichText.text(d.rich)
+}
+
+pub fn StateDoc.mark_spans(d: StateDoc) -> Vec<fibrine_richtext.Span> {
+    fibrine_richtext.RichText.spans(d.rich)
+}
+
+// ===== 6. Reactive Watch & Delta Sync & Snapshot =====
+
+pub fn StateDoc.drain_events(mut d: StateDoc) -> Vec<ChangeEvent> {
+    let out: Vec<ChangeEvent> = d.events.clone()
+    d.events.clear()
+    out
+}
+
+pub fn StateDoc.watch_prefix(mut d: StateDoc, prefix: str, on_event: (ChangeEvent) -> ()) -> u64 {
+    let fired: u64 = 0u64
+    let evs: Vec<ChangeEvent> = d.drain_events()
+    for ev in evs {
+        if prefix == "" || ev.key.starts_with(prefix) {
+            on_event(ev)
+            fired += 1u64
+        }
+    }
+    fired
+}
+
+pub fn StateDoc.missing_ops_for(d: StateDoc, remote_sv: sync_core.StateVector) -> Vec<StateOp> {
+    let out: Vec<StateOp> = Vec.new<StateOp>()
+    for op in d.ops {
+        if op.seq > remote_sv.get(op.agent_id) {
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+priv fn is_text_payload(p: StatePayload) -> bool {
+    match p {
+        .TextInsert { id: _, has_origin: _, origin: _, ch: _ } => true,
+        .TextDelete { target: _ } => true,
+        .TextRestore { id: _, has_origin: _, origin: _, ch: _ } => true,
+        .RichMark { id: _, kind: _, start: _, end: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn op_comes_before(a: StateOp, b: StateOp) -> bool {
+    // Synthetic shallow-snapshot checkpoint ops (agent 0xFFFF_FFFF) always replay first in seq order
+    let a_synth: bool = a.agent_id == 0xFFFF_FFFFu32
+    let b_synth: bool = b.agent_id == 0xFFFF_FFFFu32
+    if a_synth != b_synth {
+        return a_synth
+    }
+    if a_synth && b_synth {
+        return a.seq < b.seq
+    }
+    if a.lamport_time != b.lamport_time {
+        return a.lamport_time < b.lamport_time
+    }
+    if a.agent_id != b.agent_id {
+        return a.agent_id < b.agent_id
+    }
+    a.seq < b.seq
+}
+
+priv fn sort_ops_canonical(ops: Vec<StateOp>) -> Vec<StateOp> {
+    let sorted: Vec<StateOp> = ops.clone()
+    let n: u64 = sorted.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: StateOp = sorted[i].clone()
+        let j: u64 = i
+        while j > 0u64 && op_comes_before(key, sorted[j - 1u64]) {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    sorted
+}
+
+/// Deterministic causal replay of all RichText ops in canonical `(lamport_time, agent_id, seq)` order.
+/// Guarantees 100% convergence for RGA inserts (origin-before-child), deletes, and undo/redo restores
+/// even under arbitrary out-of-order delivery, duplicates, and network partitions.
+priv fn StateDoc.rebuild_rich_text(mut d: StateDoc) {
+    let text_ops: Vec<StateOp> = Vec.new<StateOp>()
+    for op in d.ops {
+        if is_text_payload(op.payload) {
+            text_ops.push(op.clone())
+        }
+    }
+    let ordered: Vec<StateOp> = sort_ops_canonical(text_ops)
+    let fresh: fibrine_richtext.RichText = fibrine_richtext.RichText.new()
+    fresh.agent = d.agent_id
+    for op in ordered {
+        let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+        match op.payload.clone() {
+            .TextInsert { id, has_origin, origin, ch } => {
+                let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                fibrine_richtext.RichText.apply_op(mut fresh, .Insert { id: id.to_core(), origin: orig, ch: ch })
+            }
+            .TextDelete { target } => {
+                fibrine_richtext.RichText.apply_op(mut fresh, .Delete { target: target.to_core() })
+            }
+            .RichMark { id, kind, start, end } => {
+                fibrine_richtext.RichText.apply_mark(mut fresh, fibrine_richtext.MarkOp {
+                    id: id.to_core(),
+                    mark: parse_mark(kind),
+                    start: start.to_core(),
+                    end: end.to_core(),
+                    stamp: stamp,
+                })
+            }
+            .TextRestore { id, has_origin, origin, ch } => {
+                let core_id: fibrine_core.OpId = id.to_core()
+                let kept_tombs: Vec<fibrine_core.OpId> = Vec.new<fibrine_core.OpId>()
+                for t in fresh.rga.tombstones {
+                    if t != core_id {
+                        kept_tombs.push(t)
+                    }
+                }
+                fresh.rga.tombstones = kept_tombs
+                match fibrine_text.Rga.position(fresh.rga, core_id) {
+                    .Some(idx) => {
+                        fresh.rga.chars[idx].deleted = false
+                    }
+                    .None => {
+                        let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                        fibrine_richtext.RichText.apply_op(mut fresh, .Insert { id: core_id, origin: orig, ch: ch })
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    // Preserve local agent's RGA clock/seq high-water mark so future local inserts stay monotonic
+    if d.rich.clock > fresh.clock { fresh.clock = d.rich.clock }
+    if d.rich.seq > fresh.seq { fresh.seq = d.rich.seq }
+    d.rich = fresh
+}
+
+pub fn StateDoc.apply_remote_ops(mut d: StateDoc, ops: Vec<StateOp>) -> u64 {
+    let ordered: Vec<StateOp> = sort_ops_canonical(ops)
+    let applied: u64 = 0u64
+    let saw_text: bool = false
+    for op in ordered {
+        let is_txt: bool = is_text_payload(op.payload)
+        if d.apply_op_internal(op, .Remote) {
+            applied += 1u64
+            if is_txt {
+                saw_text = true
+            }
+        }
+    }
+    if saw_text {
+        d.rebuild_rich_text()
+    }
+    applied
+}
+
+pub fn StateDoc.snapshot(d: StateDoc) -> StateSnapshot {
+    StateSnapshot {
+        doc_id: d.doc_id.clone(),
+        sv: d.sv.clone(),
+        ops: d.ops.clone(),
+    }
+}
+
+pub fn StateDoc.from_snapshot(snap: StateSnapshot, agent_id: u32) -> StateDoc {
+    let d: StateDoc = StateDoc.new(snap.doc_id, agent_id)
+    let _ = d.apply_remote_ops(snap.ops)
+    // Preserve local sequence continuity if reloading our own ops
+    d.next_seq = d.sv.get(agent_id)
+    d.events.clear()
+    d
+}
+
+/// Produce a Loro-style state-based shallow snapshot: compacts historical ops into a minimal
+/// state checkpoint (dropping superseded LWW edits, deleted records, tombstoned text chars,
+/// and redundant list/tree history) with a `ShallowBoundary` (`shallow_since_sv` + `frontier`).
+pub fn StateDoc.compact_shallow(d: StateDoc) -> ShallowSnapshot {
+    let frontier: Vec<sync_core.WireOpId> = Vec.new<sync_core.WireOpId>()
+    for e in d.sv.entries {
+        let best_time: u64 = 0u64
+        for op in d.ops {
+            if op.agent_id == e.agent_id && op.seq == e.max_seq {
+                best_time = op.lamport_time
+            }
+        }
+        frontier.push(sync_core.WireOpId { time: best_time, agent: e.agent_id, seq: e.max_seq })
+    }
+
+    let ck: Vec<StateOp> = Vec.new<StateOp>()
+    let synth_seq: u64 = 0u64
+    let synth_agent: u32 = 0u32 // reserved checkpoint agent id
+
+    // 1. Live LWW map entries (skipping rec:* which are emitted from live records)
+    for entry in d.map.entries {
+        if !entry.key.starts_with("rec:") {
+            synth_seq += 1u64
+            let p: Option<StatePayload> = match entry.value {
+                .Bool { value } => .Some(.SetBool { key: entry.key.clone(), value: value }),
+                .Str { value } => .Some(.SetStr { key: entry.key.clone(), value: value.clone() }),
+                .Int { value } => .Some(.SetInt { key: entry.key.clone(), value: value }),
+                _ => .None,
+            }
+            match p {
+                .Some(payload) => ck.push(StateOp {
+                    agent_id: synth_agent,
+                    seq: synth_seq,
+                    lamport_time: entry.stamp.time,
+                    doc_id: d.doc_id.clone(),
+                    payload: payload,
+                }),
+                .None => (),
+            }
+        }
+    }
+
+    // 2. Live OR-Set elements (skipping rectags:* which are emitted from live records)
+    for sname in d.sets.keys_view() {
+        if !sname.starts_with("rectags:") {
+            match d.sets.lookup(sname.clone()) {
+                .Some(orset) => {
+                    for elem in fibrine_core.OrSet.elements(orset) {
+                        synth_seq += 1u64
+                        ck.push(StateOp {
+                            agent_id: synth_agent,
+                            seq: synth_seq,
+                            lamport_time: d.clock,
+                            doc_id: d.doc_id.clone(),
+                            payload: .OrSetAdd { set_name: sname.clone(), elem: elem.clone(), dot_agent: synth_agent, dot_seq: synth_seq },
+                        })
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+
+    // 3. Converged PN-Counters
+    for cname in d.counters.keys_view() {
+        let v: i64 = d.counter_value(cname.clone())
+        if v > 0i64 {
+            synth_seq += 1u64
+            ck.push(StateOp {
+                agent_id: synth_agent,
+                seq: synth_seq,
+                lamport_time: d.clock,
+                doc_id: d.doc_id.clone(),
+                payload: .CounterInc { name: cname.clone(), delta: v.to_u64() },
+            })
+        } else if v < 0i64 {
+            synth_seq += 1u64
+            ck.push(StateOp {
+                agent_id: synth_agent,
+                seq: synth_seq,
+                lamport_time: d.clock,
+                doc_id: d.doc_id.clone(),
+                payload: .CounterDec { name: cname.clone(), delta: (0i64 - v).to_u64() },
+            })
+        }
+    }
+
+    // 4. Live Records (from materialized QueryIndex)
+    for rk in d.index.rows.keys_view() {
+        match d.index.rows.lookup(rk) {
+            .Some(rec) => {
+                if !rec.deleted {
+                    synth_seq += 1u64
+                    ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordSetStr { table: rec.table.clone(), rec_id: rec.id.clone(), field: "title", value: rec.title } })
+                    synth_seq += 1u64
+                    ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordSetStr { table: rec.table.clone(), rec_id: rec.id.clone(), field: "status", value: rec.status } })
+                    synth_seq += 1u64
+                    ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordSetInt { table: rec.table.clone(), rec_id: rec.id.clone(), field: "priority", value: rec.priority } })
+                    synth_seq += 1u64
+                    ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordSetInt { table: rec.table.clone(), rec_id: rec.id.clone(), field: "updated_at", value: rec.updated_at } })
+                    synth_seq += 1u64
+                    ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordSetStr { table: rec.table.clone(), rec_id: rec.id.clone(), field: "notes", value: rec.notes } })
+                    for tg in rec.tags {
+                        synth_seq += 1u64
+                        ck.push(StateOp { agent_id: synth_agent, seq: synth_seq, lamport_time: d.clock, doc_id: d.doc_id.clone(), payload: .RecordTagAdd { table: rec.table.clone(), rec_id: rec.id.clone(), tag: tg.clone(), dot_agent: synth_agent, dot_seq: synth_seq } })
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // 5. Live MovableList entries
+    for lname in d.movable_lists.keys_view() {
+        match d.movable_lists.lookup(lname.clone()) {
+            .Some(ml) => {
+                for e in ml.visible_entries() {
+                    synth_seq += 1u64
+                    ck.push(StateOp {
+                        agent_id: synth_agent,
+                        seq: synth_seq,
+                        lamport_time: e.move_time,
+                        doc_id: d.doc_id.clone(),
+                        payload: .ListUpsert { list_name: lname.clone(), item_id: e.item_id.clone(), pos: e.pos.clone() },
+                    })
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // 6. Live MovableTree nodes
+    for tname in d.trees.keys_view() {
+        match d.trees.lookup(tname.clone()) {
+            .Some(tr) => {
+                for nk in tr.nodes.keys_view() {
+                    match tr.nodes.lookup(nk) {
+                        .Some(nd) => {
+                            synth_seq += 1u64
+                            ck.push(StateOp {
+                                agent_id: synth_agent,
+                                seq: synth_seq,
+                                lamport_time: d.clock,
+                                doc_id: d.doc_id.clone(),
+                                payload: .TreeMove { tree_name: tname.clone(), node_id: nd.id, new_parent: nd.parent, frac_pos: nd.frac_pos, label: nd.label },
+                            })
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // 7. Non-tombstoned RichText chars (re-chained cleanly, discarding all tombstones!)
+    let prev_id: Option<sync_core.WireOpId> = .None
+    for ch in d.rich.rga.chars {
+        if !ch.deleted {
+            synth_seq += 1u64
+            let wid: sync_core.WireOpId = sync_core.WireOpId.from_core(ch.id)
+            let (ho, orig) = match prev_id {
+                .Some(p) => (true, p),
+                .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+            }
+            ck.push(StateOp {
+                agent_id: synth_agent,
+                seq: synth_seq,
+                lamport_time: ch.id.time,
+                doc_id: d.doc_id.clone(),
+                payload: .TextInsert { id: wid, has_origin: ho, origin: orig, ch: ch.ch },
+            })
+            prev_id = .Some(wid)
+        }
+    }
+
+    ShallowSnapshot {
+        doc_id: d.doc_id.clone(),
+        boundary: ShallowBoundary {
+            shallow_since_sv: d.sv.clone(),
+            frontier: frontier,
+        },
+        checkpoint_ops: ck,
+    }
+}
+
+/// Restore a StateDoc from a ShallowSnapshot, setting `shallow_since_sv` and `shallow_frontier`.
+pub fn StateDoc.from_shallow_snapshot(snap: ShallowSnapshot, agent_id: u32) -> StateDoc {
+    let d: StateDoc = StateDoc.new(snap.doc_id, agent_id)
+    let _ = d.apply_remote_ops(snap.checkpoint_ops)
+    // Advance state vector & clock to the shallow boundary so post-root updates merge cleanly
+    for e in snap.boundary.shallow_since_sv.entries {
+        d.sv.observe(e.agent_id, e.max_seq)
+    }
+    for f in snap.boundary.frontier {
+        if f.time > d.clock {
+            d.clock = f.time
+        }
+    }
+    d.shallow_since_sv = snap.boundary.shallow_since_sv.clone()
+    d.shallow_frontier = snap.boundary.frontier.clone()
+    d.next_seq = d.sv.get(agent_id)
+    d.events.clear()
+    d
+}
+
+/// Apply remote ops while checking the shallow snapshot boundary.
+/// If `remote_base_sv` is strictly behind `d.shallow_since_sv` (peer missed history that was compacted away),
+/// returns `.NeedsFreshSnapshot` instead of silently corrupting causality.
+pub fn StateDoc.apply_remote_with_boundary(
+    mut d: StateDoc,
+    remote_base_sv: sync_core.StateVector,
+    ops: Vec<StateOp>,
+) -> ShallowApplyResult {
+    for req in d.shallow_since_sv.entries {
+        if req.agent_id != 0u32 && remote_base_sv.get(req.agent_id) < req.max_seq {
+            return .NeedsFreshSnapshot
+        }
+    }
+    let applied: u64 = d.apply_remote_ops(ops)
+    .Applied(applied)
+}
+
+// ===== Unit & Convergence Tests =====
+
+test "state_settings_and_reactive_watch" {
+    let a: StateDoc = StateDoc.new("settings", 1u32)
+    let b: StateDoc = StateDoc.new("settings", 2u32)
+
+    let _ = a.set_bool("ui.dark_mode", true)
+    let _ = a.set_str("ui.locale", "zh-HK")
+    let _ = a.set_i64("sync.interval_sec", 15i64)
+
+    // B concurrently sets a different toggle and higher-timestamp locale
+    let _ = b.set_bool("ui.haptics", false)
+    let _ = b.set_i64("sync.interval_sec", 30i64)
+    let _ = b.set_str("ui.locale", "en-US")
+
+    let d_ab: Vec<StateOp> = a.missing_ops_for(b.sv)
+    let d_ba: Vec<StateOp> = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(d_ab)
+    let _ = a.apply_remote_ops(d_ba)
+
+    assert(a.get_bool("ui.dark_mode", false) == true)
+    assert(b.get_bool("ui.dark_mode", false) == true)
+    assert(a.get_bool("ui.haptics", true) == false)
+    assert(b.get_bool("ui.haptics", true) == false)
+    assert(a.get_str("ui.locale", "") == b.get_str("ui.locale", ""))
+    assert(a.get_i64("sync.interval_sec", 0i64) == b.get_i64("sync.interval_sec", 0i64))
+
+    // Watch events fired for both local and remote changes
+    let evs: Vec<ChangeEvent> = a.drain_events()
+    let saw_local: bool = false
+    let saw_remote: bool = false
+    for ev in evs {
+        match ev.source {
+            .Local => saw_local = true,
+            .Remote => saw_remote = true,
+        }
+    }
+    assert(saw_local && saw_remote)
+}
+
+test "state_orset_tags_and_pncounter_convergence" {
+    let a: StateDoc = StateDoc.new("tags", 1u32)
+    let b: StateDoc = StateDoc.new("tags", 2u32)
+
+    // Initial add synced to both
+    let _ = a.tag_add("labels", "urgent")
+    let _ = a.tag_add("labels", "work")
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+
+    // Offline concurrent: A removes "work", B concurrently adds "personal" and re-adds "work" (add-wins)
+    let _ = a.tag_remove("labels", "work")
+    let _ = b.tag_add("labels", "personal")
+    let _ = b.tag_add("labels", "work")
+
+    // PN-Counter concurrent inc/dec
+    let _ = a.counter_inc("streak", 5u64)
+    let _ = b.counter_inc("streak", 3u64)
+    let _ = b.counter_dec("streak", 2u64)
+
+    let ab = a.missing_ops_for(b.sv)
+    let ba = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(ab)
+    let _ = a.apply_remote_ops(ba)
+
+    assert(a.tag_contains("labels", "urgent"))
+    assert(a.tag_contains("labels", "personal"))
+    assert(a.tag_contains("labels", "work"))
+    assert(b.tag_contains("labels", "work"))
+    assert(a.counter_value("streak") == 6i64)
+    assert(b.counter_value("streak") == 6i64)
+}
+
+test "state_records_ordered_list_and_query_projection" {
+    let a: StateDoc = StateDoc.new("tasks", 1u32)
+    let b: StateDoc = StateDoc.new("tasks", 2u32)
+
+    a.upsert_record("todo", "t1", "Ship sync_state", "open", 10i64, 100i64, "core SDK")
+    let _ = a.add_record_tag("todo", "t1", "release")
+    a.upsert_record("todo", "t2", "Polish icons", "open", 3i64, 200i64, "design")
+    let _ = a.add_record_tag("todo", "t2", "ui")
+    a.upsert_record("todo", "t3", "Archive old docs", "done", 1i64, 300i64, "cleanup")
+
+    let _ = a.order_insert_at("board", 0u64, "t1")
+    let _ = a.order_insert_at("board", 1u64, "t2")
+    let _ = a.order_insert_at("board", 2u64, "t3")
+
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+
+    // Concurrent field edits on t1: A changes notes, B bumps priority & drags t2 to top
+    let _ = a.set_record_str("todo", "t1", "notes", "core SDK + tests")
+    let _ = b.set_record_int("todo", "t1", "priority", 20i64)
+    b.order_move_to("board", "t2", 0u64)
+
+    let ab = a.missing_ops_for(b.sv)
+    let ba = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(ab)
+    let _ = a.apply_remote_ops(ba)
+
+    // Field-level merge preserved BOTH edits
+    let t1_a = a.get_record("todo", "t1")
+    let t1_b = b.get_record("todo", "t1")
+    assert(t1_a == t1_b)
+    match t1_a {
+        .Some(r) => {
+            assert(r.notes == "core SDK + tests")
+            assert(r.priority == 20i64)
+        }
+        .None => assert(false),
+    }
+
+    // Filtered + sorted query projection
+    let open_high = a.query_records(RecordQuery {
+        table: "todo",
+        status: .Some("open"),
+        tag: .None,
+        min_priority: .Some(5i64),
+        sort_by: .PriorityDesc,
+        limit: 10u64,
+    })
+    assert(open_high.len() == 1u64)
+    assert(open_high[0].id == "t1")
+
+    // Manual drag-and-drop RGA order converged
+    assert(a.order_ids("board") == b.order_ids("board"))
+    assert(a.order_ids("board")[0] == "t2")
+
+    // Projection deltas ready for SQLite adapter
+    let deltas = a.index.drain_deltas()
+    assert(deltas.len() > 0u64)
+}
+
+test "state_richtext_local_aware_undo" {
+    let a: StateDoc = StateDoc.new("note-1", 1u32)
+    let b: StateDoc = StateDoc.new("note-1", 2u32)
+
+    let _ = a.insert_text(0u64, "Hello ")
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+
+    // A types "mistake", B concurrently types "World"
+    let _ = a.insert_text(6u64, "mistake")
+    let _ = b.insert_text(6u64, "World")
+
+    let ab = a.missing_ops_for(b.sv)
+    let ba = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(ab)
+    let _ = a.apply_remote_ops(ba)
+
+    // A hits Cmd+Z -> ONLY "mistake" is undone; B's "World" stays intact!
+    let undo_ops = a.undo_local()
+    assert(undo_ops.len() > 0u64)
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+
+    assert(a.plain_text() == "Hello World")
+    assert(b.plain_text() == "Hello World")
+}
+
+test "state_profile_and_license_seat_guard" {
+    let issuer: [u8; 32] = [0xA1u8; 32]
+    let issuer_pub: [u8; 32] = std.crypto.ed25519_public(issuer)
+    let cert = sync_license.issue_cert(issuer, "ws-studio", 2u64, 2_000_000_000_000u64)
+    let seats = sync_license.SeatGuard.new(cert, issuer_pub)
+    let d: StateDoc = StateDoc.new("profile", 1u32)
+
+    d.set_profile("Ray", "ray@verx.dev")
+    let _ = d.register_device(mut seats, "dev-mac-01", 1_766_900_000_000u64)?
+    let _ = d.register_device(mut seats, "dev-ipad-02", 1_766_900_000_000u64)?
+
+    // 3rd device exceeds max_devices=2 and is rejected offline
+    let third_rejected: bool = try {
+        let _ = d.register_device(mut seats, "dev-extra-03", 1_766_900_000_000u64)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(third_rejected)
+    assert(d.get_profile().active_devices.len() == 2u64)
+}
+
+test "state_undo_local_restores_deleted_text_across_peers" {
+    let a: StateDoc = StateDoc.new("note-undo-del", 1u32)
+    let b: StateDoc = StateDoc.new("note-undo-del", 2u32)
+
+    let _ = a.insert_text(0u64, "Hello World")
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+    assert(b.plain_text() == "Hello World")
+
+    // Peer A deletes "World" and syncs to Peer B
+    let _ = a.delete_text(6u64, 5u64)
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+    assert(a.plain_text() == "Hello ")
+    assert(b.plain_text() == "Hello ")
+
+    // Peer A hits Cmd+Z (undo_local) -> restores "World" and emits TextRestore (NOT TextDelete!)
+    let undo_ops: Vec<StateOp> = a.undo_local()
+    assert(undo_ops.len() == 5u64)
+    let saw_restore: bool = false
+    for op in undo_ops {
+        if op.payload is .TextRestore { .. } {
+            saw_restore = true
+        }
+    }
+    assert(saw_restore)
+
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+    assert(a.plain_text() == "Hello World")
+    assert(b.plain_text() == "Hello World")
+
+    // Peer A hits Cmd+Shift+Z (redo_local) -> deletes "World" again on BOTH peers
+    let _ = a.redo_local()
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+    assert(a.plain_text() == "Hello ")
+    assert(b.plain_text() == "Hello ")
+}
+
+test "state_movable_list_concurrent_move_never_duplicates" {
+    let a: StateDoc = StateDoc.new("kanban", 1u32)
+    let b: StateDoc = StateDoc.new("kanban", 2u32)
+
+    let _ = a.order_insert_at("col-1", 0u64, "card-A")
+    let _ = a.order_insert_at("col-1", 1u64, "card-B")
+    let _ = a.order_insert_at("col-1", 2u64, "card-C")
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+    assert(a.order_ids("col-1") == ["card-A", "card-B", "card-C"])
+    assert(b.order_ids("col-1") == ["card-A", "card-B", "card-C"])
+
+    // Concurrent move of the SAME item "card-B":
+    // Peer A moves "card-B" to index 0; Peer B moves "card-B" to index 2!
+    a.order_move_to("col-1", "card-B", 0u64)
+    b.order_move_to("col-1", "card-B", 2u64)
+
+    let ab: Vec<StateOp> = a.missing_ops_for(b.sv)
+    let ba: Vec<StateOp> = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(ab)
+    let _ = a.apply_remote_ops(ba)
+
+    let items_a: Vec<str> = a.order_ids("col-1")
+    let items_b: Vec<str> = b.order_ids("col-1")
+    assert(items_a == items_b)
+    // Must have EXACTLY 3 items — zero duplication!
+    assert(items_a.len() == 3u64)
+    // Agent 2 > Agent 1 at equal Lamport time, so Peer B's move wins deterministically
+    assert(items_a == ["card-A", "card-C", "card-B"])
+}
+
+test "state_movable_tree_concurrent_cyclic_move_converges_cycle_free" {
+    let a: StateDoc = StateDoc.new("folders", 1u32)
+    let b: StateDoc = StateDoc.new("folders", 2u32)
+
+    let _ = a.tree_move("fs", "X", TREE_ROOT, 0u64, "Folder X")
+    let _ = a.tree_move("fs", "Y", TREE_ROOT, 1u64, "Folder Y")
+    let _ = a.tree_move("fs", "Z", "Y", 0u64, "File Z")
+    let _ = b.apply_remote_ops(a.missing_ops_for(b.sv))
+
+    // Concurrent cyclic move:
+    // Peer A moves X under Y, while Peer B concurrently moves Y under X!
+    let _ = a.tree_move("fs", "X", "Y", 0u64, "Folder X")
+    let _ = b.tree_move("fs", "Y", "X", 0u64, "Folder Y")
+
+    let ab: Vec<StateOp> = a.missing_ops_for(b.sv)
+    let ba: Vec<StateOp> = b.missing_ops_for(a.sv)
+    let _ = b.apply_remote_ops(ab)
+    let _ = a.apply_remote_ops(ba)
+
+    assert(a.tree_is_cycle_free("fs"))
+    assert(b.tree_is_cycle_free("fs"))
+    assert(a.tree_parent("fs", "X") == b.tree_parent("fs", "X"))
+    assert(a.tree_parent("fs", "Y") == b.tree_parent("fs", "Y"))
+    assert(a.tree_children("fs", TREE_ROOT) == b.tree_children("fs", TREE_ROOT))
+    assert(a.tree_children("fs", "Y") == b.tree_children("fs", "Y"))
+    assert(a.tree_children("fs", "X") == b.tree_children("fs", "X"))
+}
+
+test "state_ephemeral_store_lww_ttl_and_binary_roundtrip" {
+    let a: EphemeralStore = EphemeralStore.new()
+    let b: EphemeralStore = EphemeralStore.new()
+
+    let _ = a.set("mac-1", "cursor", "line:12:col:4", 1000u64)
+    let _ = b.set("ipad-2", "typing", "true", 1500u64)
+
+    // Binary wire sync
+    let wire_a: Vec<u8> = a.encode_binary()
+    let decoded_a: Vec<EphemeralEntry> = decode_ephemeral_binary(wire_a.view_of())?
+    let _ = b.merge(decoded_a)
+
+    assert(b.get("mac-1", "cursor", 2000u64, 5000u64) == .Some("line:12:col:4"))
+    assert(b.active_peers(2000u64, 5000u64) == ["ipad-2", "mac-1"])
+
+    // Advance clock past TTL (5000ms) for mac-1 (updated at 1000), while ipad-2 (updated at 1500) is still alive at 6200
+    let expired_cnt: u64 = b.expire(6200u64, 5000u64)
+    assert(expired_cnt == 1u64)
+    assert(b.get("mac-1", "cursor", 6200u64, 5000u64) == .None)
+    assert(b.get("ipad-2", "typing", 6200u64, 5000u64) == .Some("true"))
+}
+
+test "state_binary_wire_codec_roundtrip_and_compactness" {
+    let a: StateDoc = StateDoc.new("wire-doc", 1u32)
+    let _ = a.set_str("title", "Binary Sync")
+    let _ = a.set_bool("dark", true)
+    let _ = a.insert_text(0u64, "Compact binary beats JSON!")
+    let _ = a.order_insert_at("list", 0u64, "item-1")
+    let _ = a.tree_move("tree", "n1", TREE_ROOT, 0u64, "Root Node")
+
+    let bin: Vec<u8> = encode_state_batch_binary(a.doc_id, a.sv, a.ops)
+    let json_bytes: Vec<u8> = std.bytes.of_str(std.json.encode(StateOpBatch { doc_id: a.doc_id.clone(), ops: a.ops.clone() }))
+    // Binary frame must be strictly smaller than JSON
+    assert(bin.len() < json_bytes.len())
+
+    let (doc_id, sv, ops) = decode_state_batch_binary(bin.view_of())?
+    assert(doc_id == "wire-doc")
+    assert(sv == a.sv)
+    assert(ops == a.ops)
+
+    // Columnar fibrine_store ("FIBR") roundtrip
+    let col: Vec<u8> = encode_state_log_columnar(a.doc_id, a.ops)
+    let (cdoc, cops) = decode_state_log_columnar(col.view_of())?
+    assert(cdoc == "wire-doc")
+    assert(cops.len() == a.ops.len())
+}
+
+test "state_shallow_snapshot_compaction_and_boundary_check" {
+    let a: StateDoc = StateDoc.new("shallow-doc", 1u32)
+    // Generate many superseded edits + deleted text to bloat history
+    let _ = a.set_str("title", "v1")
+    let _ = a.set_str("title", "v2")
+    let _ = a.set_str("title", "v3-final")
+    let _ = a.insert_text(0u64, "Old text ")
+    let _ = a.delete_text(0u64, 9u64)
+    let _ = a.insert_text(0u64, "Clean")
+
+    let orig_op_count: u64 = a.ops.len()
+    let shallow: ShallowSnapshot = a.compact_shallow()
+    assert(shallow.checkpoint_ops.len() < orig_op_count)
+
+    // Reload from shallow snapshot
+    let reloaded: StateDoc = StateDoc.from_shallow_snapshot(shallow, 1u32)
+    assert(reloaded.get_str("title", "") == "v3-final")
+    assert(reloaded.plain_text() == "Clean")
+
+    // Stale peer with empty base SV -> rejected with NeedsFreshSnapshot
+    let stale_sv: sync_core.StateVector = sync_core.StateVector.new()
+    let stale_res: ShallowApplyResult = reloaded.apply_remote_with_boundary(stale_sv, Vec.new<StateOp>())
+    assert(stale_res == .NeedsFreshSnapshot)
+
+    // Up-to-date peer with base SV >= shallow_since_sv -> post-root update merges cleanly
+    let fresh_peer: StateDoc = StateDoc.from_shallow_snapshot(a.compact_shallow(), 2u32)
+    let post_op: StateOp = fresh_peer.set_str("title", "v4-post-shallow")
+    let ok_res: ShallowApplyResult = reloaded.apply_remote_with_boundary(a.sv, [post_op])
+    assert(ok_res == .Applied(1u64))
+    assert(reloaded.get_str("title", "") == "v4-post-shallow")
+}

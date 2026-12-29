@@ -1,0 +1,90 @@
+namespace bquic_wire
+
+/// The most bytes a connection id has in QUIC v1 (RFC 9000, section 17.2).
+pub const MAX_CID_LEN: u64 = 20
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    Client,
+    Server,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StreamDir {
+    Bidi,
+    Uni,
+}
+
+/// A stream's number. It says who opened the stream and whether both sides send on it (RFC 9000, section 2.1).
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct StreamId {
+    priv raw: u64,
+}
+
+pub fn StreamId.from_raw(raw: u64) -> StreamId fails { Error } {
+    if raw > MAX_VARINT { fail .Malformed }
+    StreamId { raw }
+}
+
+@inline
+pub fn StreamId.raw(id: StreamId) -> u64 { id.raw }
+
+@inline
+pub fn StreamId.is_client_initiated(id: StreamId) -> bool { id.raw & 1 == 0 }
+
+@inline
+pub fn StreamId.is_server_initiated(id: StreamId) -> bool { id.raw & 1 == 1 }
+
+@inline
+pub fn StreamId.is_bidirectional(id: StreamId) -> bool { id.raw & 2 == 0 }
+
+@inline
+pub fn StreamId.is_unidirectional(id: StreamId) -> bool { id.raw & 2 == 2 }
+
+@inline
+pub fn StreamId.initiator(id: StreamId) -> Role { if id.is_client_initiated() { .Client } else { .Server } }
+
+@inline
+pub fn StreamId.direction(id: StreamId) -> StreamDir { if id.is_bidirectional() { .Bidi } else { .Uni } }
+
+/// Whether the endpoint in `role` sends on this stream.
+@inline
+pub fn StreamId.is_writable_by(id: StreamId, role: Role) -> bool { id.is_bidirectional() || id.initiator() == role }
+
+/// Whether the endpoint in `role` receives on this stream.
+@inline
+pub fn StreamId.is_readable_by(id: StreamId, role: Role) -> bool { id.is_bidirectional() || id.initiator() != role }
+
+/// A connection id, 0 to 20 bytes. Copied, never on the heap.
+@derive(Copy, Eq, Hash)
+pub struct ConnectionId {
+    priv bytes: [u8; 20],
+    priv len: u8,
+}
+
+pub fn ConnectionId.from_bytes(src: [u8]) -> ConnectionId fails { Error } {
+    if src.len() > MAX_CID_LEN { fail .Unsupported }
+    let bytes: [u8; 20] = [0u8; 20]
+    let _ = std.slice.copy_bytes(mut bytes, src)
+    ConnectionId { bytes, len: src.len().to_u8() }
+}
+
+pub fn ConnectionId.empty() -> ConnectionId { ConnectionId { bytes: [0u8; 20], len: 0 } }
+
+@inline
+pub fn ConnectionId.len(cid: ConnectionId) -> u64 { cid.len.to_u64() }
+
+@inline
+pub fn ConnectionId.is_empty(cid: ConnectionId) -> bool { cid.len == 0 }
+
+/// The byte at `i`, or none behind the end.
+pub fn ConnectionId.byte(cid: ConnectionId, i: u64) -> Option<u8> { if i < cid.len.to_u64() { .Some(cid.bytes[i]) } else { .None } }
+
+@inline
+pub fn ConnectionId.write_to(cid: ConnectionId, mut out: std.bytes.Bytes) { out.push_bytes(cid.bytes[0..cid.len.to_u64()]) }
+
+pub fn ConnectionId.to_bytes(cid: ConnectionId) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(cid.len.to_u64())
+    cid.write_to(mut out)
+    out
+}

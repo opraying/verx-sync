@@ -1,0 +1,666 @@
+/// What happens on a connection, as qlog: draft-ietf-quic-qlog-main-schema-16 and draft-ietf-quic-qlog-quic-events-16, in JSON text
+/// sequences (RFC 7464). iroh 1.7.0 writes drafts 13 and 12. The names of the events are the same there; a packet's path is in
+/// `data.tuple` here and beside `data` there, its length in `data.raw.length` here and in `data.header.length` there, a length of
+/// data in `payload_length` here and in `length` there, addresses in `address_v4` here and in `ip_v4` and `port_v4` there. Frames
+/// and parameters that the drafts do not know have iroh's names for them. Of `timer_updated` only a probe timeout that went by is
+/// logged: there are no timers here that anybody sets.
+namespace bquic
+
+/// Switches a connection's log on, see `Connection.take_qlog`. Whoever reads the log learns the addresses of both sides, the
+/// connection ids, by which packets that somebody recorded can be told to belong together, the reason given for the end, and when
+/// how much was sent. Data of streams and datagrams, tokens, reset tokens and keys are not in it.
+pub struct Qlog {
+    pub title: str = "",
+    pub description: str = "",
+    /// From when the times in it count, on the clock of `now_ns`, less the time the program was stopped. None: from the beginning of the connection.
+    pub start_ns: Option<u64> = .None,
+}
+
+/// How much is kept for an app that does not fetch it.
+const TRACE_MOST: u64 = 4_194_304
+
+/// What every record begins with.
+priv const RECORD: u8 = 0x1e
+
+/// What the log has last said of a path.
+priv struct Told { path: u32, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, net: [u64; 8] = [0u64; 8] }
+
+/// Empty and without use when `on` is false.
+struct Trace { on: bool, over: bool, text: Json, start: u64, last: u64, missing: u64, told: Vec<Told> }
+
+/// Path numbers go up for as long as a peer opens and closes paths; so many are remembered.
+priv const TOLD_MOST: u64 = 64
+
+/// A packet and what is around its frames. `tail`: how many bytes of a stream follow behind the frames, whose last one is its head.
+/// `exponent`: how the delay in an ACK is to be shifted.
+struct Wrapped { sent: bool, kind: bquic_wire.PacketKind, path: u32, pn: u64, dcid: bquic_wire.ConnectionId, scid: bquic_wire.ConnectionId, size: u64, exponent: u64 = 3, tail: u64 = 0, mtu_probe: bool = false }
+
+/// JSON that grows. Names and words are ours, so nothing in them has to be escaped; for what others wrote there is `text`.
+priv struct Json { out: std.bytes.Bytes }
+
+priv fn Json.next(mut o: Json) {
+    let last = o.out.byte(o.out.len() - 1)
+    if last != '{' && last != '[' { o.out.push_byte(',') }
+}
+
+priv fn Json.key(mut o: Json, name: str) {
+    o.next()
+    o.out.push_byte('"')
+    o.out.push_str(name)
+    o.out.push_str("\":")
+}
+
+priv fn Json.num(mut o: Json, name: str, x: u64) {
+    o.key(name)
+    o.out.push_u64(x)
+}
+
+priv fn Json.flag(mut o: Json, name: str, x: bool) {
+    o.key(name)
+    o.out.push_str(if x { "true" } else { "false" })
+}
+
+priv fn Json.word(mut o: Json, name: str, x: str) {
+    o.key(name)
+    o.out.push_byte('"')
+    o.out.push_str(x)
+    o.out.push_byte('"')
+}
+
+/// What somebody else wrote.
+priv fn Json.text(mut o: Json, name: str, x: str) {
+    o.key(name)
+    std.json.push_str_with(mut o.out, x, std.json.PutStrOptions {})
+}
+
+priv fn Json.hex(mut o: Json, name: str, x: [u8]) {
+    o.key(name)
+    o.out.push_byte('"')
+    for b in x { o.out.push_hex(b.to_u64(), 2, .Lower) }
+    o.out.push_byte('"')
+}
+
+priv fn Json.id(mut o: Json, name: str, x: bquic_wire.ConnectionId) { o.hex(name, x.to_bytes().view_of()) }
+
+/// Milliseconds with three places.
+priv fn Json.millis(mut o: Json, name: str, ns: u64) {
+    o.key(name)
+    o.out.push_u64(ns / 1_000_000)
+    let us = ns / 1_000 % 1_000
+    o.out.push_byte('.')
+    o.out.push_byte('0' + (us / 100).to_u8())
+    o.out.push_byte('0' + (us / 10 % 10).to_u8())
+    o.out.push_byte('0' + (us % 10).to_u8())
+}
+
+priv fn Json.inner(mut o: Json, name: str) {
+    o.key(name)
+    o.out.push_byte('{')
+}
+
+priv fn Json.raw(mut o: Json, what: str, len: u64) {
+    o.inner("raw")
+    o.num(what, len)
+    o.out.push_byte('}')
+}
+
+priv fn Json.endpoint(mut o: Json, name: str, a: std.sys.SocketAddr, cid: Option<bquic_wire.ConnectionId>) {
+    o.inner(name)
+    o.inner(if a.is_v4() { "address_v4" } else { "address_v6" })
+    o.word("ip", a.ip().text())
+    o.num("port", a.port().to_u64())
+    o.out.push_byte('}')
+    if cid is .Some(c) {
+        o.key("connection_ids")
+        o.out.push_str("[\"")
+        for b in c.to_bytes().view_of() { o.out.push_hex(b.to_u64(), 2, .Lower) }
+        o.out.push_str("\"]")
+    }
+    o.out.push_byte('}')
+}
+
+/// How iroh says an address in a frame.
+priv fn Json.address(mut o: Json, a: std.sys.SocketAddr) {
+    o.word(if a.is_v4() { "ip_v4" } else { "ip_v6" }, a.ip().text())
+    o.num("port", a.port().to_u64())
+}
+
+priv fn kind_name(k: bquic_wire.PacketKind) -> str {
+    match k {
+        .Initial => "initial",
+        .Handshake => "handshake",
+        .ZeroRtt => "0RTT",
+        .Short => "1RTT",
+        .Retry => "retry",
+        .VersionNegotiation => "version_negotiation",
+        .Unknown => "unknown",
+    }
+}
+
+/// RFC 9000, section 20.1.
+priv const QUIC_ERRORS: [str; 18] = [
+    "no_error", "internal_error", "connection_refused", "flow_control_error", "stream_limit_error", "stream_state_error", "final_size_error", "frame_encoding_error", "transport_parameter_error",
+    "connection_id_limit_error", "protocol_violation", "invalid_token", "application_error", "crypto_buffer_exceeded", "key_update_error", "aead_limit_reached", "no_viable_path", "version_negotiation_error",
+]
+
+priv fn Json.transport_error(mut o: Json, name: str, code: u64) {
+    if code < QUIC_ERRORS.len() {
+        o.word(name, QUIC_ERRORS[code])
+    } else if code >= 0x100 && code < 0x200 {
+        o.key(name)
+        o.out.push_str("\"crypto_error_0x")
+        o.out.push_hex(code, 3, .Lower)
+        o.out.push_byte('"')
+    } else {
+        o.word(name, "unknown")
+        o.num("error_code", code)
+    }
+}
+
+/// An error of the application, of which only the number is known here.
+priv fn Json.app_error(mut o: Json, name: str, code: u64) {
+    o.word(name, "unknown")
+    o.num("error_code", code)
+}
+
+priv fn Json.reason(mut o: Json, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    let said = try std.text.from_utf8_slice(bytes)
+    match said {
+        .Ok(s) => o.text("reason", s),
+        .Err(_) => o.hex("reason_bytes", bytes),
+    }
+}
+
+priv fn Json.ack(mut o: Json, plain: [u8], a: bquic_wire.AckFrame, exponent: u64) {
+    o.word("frame_type", if a.path is .Some(_) { "path_ack" } else { "ack" })
+    if a.path is .Some(p) { o.num("path_id", p.to_u64()) }
+    o.millis("ack_delay", bquic_recovery.ack_delay_ns(a.delay, exponent))
+    let ranges: Vec<u64> = []
+    let read = try bquic_wire.take_ack_ranges(plain, a, mut ranges)
+    if read.is_err() { ranges.clear() }
+    if !ranges.is_empty() {
+        o.key("acked_ranges")
+        o.out.push_byte('[')
+        for i in 0..ranges.len() / 2 {
+            let (high, low) = (ranges[2 * i], ranges[2 * i + 1])
+            o.next()
+            o.out.push_byte('[')
+            o.out.push_u64(low)
+            if high != low {
+                o.out.push_byte(',')
+                o.out.push_u64(high)
+            }
+            o.out.push_byte(']')
+        }
+        o.out.push_byte(']')
+    }
+    if a.ecn is .Some(e) {
+        o.num("ect0", e.ect0)
+        o.num("ect1", e.ect1)
+        o.num("ce", e.ce)
+    }
+}
+
+priv fn Json.path_frame(mut o: Json, name: str, path: Option<u32>) {
+    if path is .Some(p) {
+        o.key("frame_type")
+        o.out.push_str("\"path_")
+        o.out.push_str(name)
+        o.out.push_byte('"')
+        o.num("path_id", p.to_u64())
+    } else {
+        o.word("frame_type", name)
+    }
+}
+
+priv fn Json.frame(mut o: Json, plain: [u8], f: bquic_wire.Frame, exponent: u64, tail: u64) {
+    match f {
+        .Padding { count } => {
+            o.word("frame_type", "padding")
+            o.raw("length", count)
+        },
+        .Ping => o.word("frame_type", "ping"),
+        .Ack(a) => o.ack(plain, a, exponent),
+        .ResetStream { id: s, code, final_size } => {
+            o.word("frame_type", "reset_stream")
+            o.num("stream_id", s.raw())
+            o.app_error("error", code)
+            o.num("final_size", final_size)
+        },
+        .StopSending { id: s, code } => {
+            o.word("frame_type", "stop_sending")
+            o.num("stream_id", s.raw())
+            o.app_error("error", code)
+        },
+        .Crypto { offset, len, .. } => {
+            o.word("frame_type", "crypto")
+            o.num("offset", offset)
+            o.raw("payload_length", len)
+        },
+        .NewToken { len, .. } => {
+            o.word("frame_type", "new_token")
+            o.inner("token")
+            o.word("type", "new_token")
+            o.raw("length", len)
+            o.out.push_byte('}')
+        },
+        .Stream { id: s, offset, fin, len, .. } => {
+            o.word("frame_type", "stream")
+            o.num("stream_id", s.raw())
+            o.num("offset", offset)
+            if fin { o.flag("fin", true) }
+            o.raw("payload_length", len + tail)
+        },
+        .MaxData { max } => {
+            o.word("frame_type", "max_data")
+            o.num("maximum", max)
+        },
+        .MaxStreamData { id: s, max } => {
+            o.word("frame_type", "max_stream_data")
+            o.num("stream_id", s.raw())
+            o.num("maximum", max)
+        },
+        .MaxStreams { dir, max } => {
+            o.word("frame_type", "max_streams")
+            o.word("stream_type", if dir is .Bidi { "bidirectional" } else { "unidirectional" })
+            o.num("maximum", max)
+        },
+        .DataBlocked { limit } => {
+            o.word("frame_type", "data_blocked")
+            o.num("limit", limit)
+        },
+        .StreamDataBlocked { id: s, limit } => {
+            o.word("frame_type", "stream_data_blocked")
+            o.num("stream_id", s.raw())
+            o.num("limit", limit)
+        },
+        .StreamsBlocked { dir, limit } => {
+            o.word("frame_type", "streams_blocked")
+            o.word("stream_type", if dir is .Bidi { "bidirectional" } else { "unidirectional" })
+            o.num("limit", limit)
+        },
+        .NewConnectionId { path, seq, retire_prior_to, cid, .. } => {
+            o.path_frame("new_connection_id", path)
+            o.num("sequence_number", seq)
+            o.num("retire_prior_to", retire_prior_to)
+            o.id("connection_id", cid)
+        },
+        .RetireConnectionId { path, seq } => {
+            o.path_frame("retire_connection_id", path)
+            o.num("sequence_number", seq)
+        },
+        .PathChallenge { data } | .PathResponse { data } => {
+            o.word("frame_type", if f is .PathChallenge { .. } { "path_challenge" } else { "path_response" })
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_u64_be(data)
+            o.hex("data", bytes.view_of())
+        },
+        .Close { code, frame, at, len } => {
+            o.word("frame_type", "connection_close")
+            o.word("error_space", "transport")
+            o.transport_error("error", code)
+            o.reason(plain[at..at + len])
+            if frame > 0 {
+                o.word("trigger_frame_type", "unknown")
+                o.num("trigger_frame_type_value", frame)
+            }
+        },
+        .CloseByApp { code, at, len } => {
+            o.word("frame_type", "connection_close")
+            o.word("error_space", "application")
+            o.app_error("error", code)
+            o.reason(plain[at..at + len])
+        },
+        .HandshakeDone => o.word("frame_type", "handshake_done"),
+        .ImmediateAck => o.word("frame_type", "immediate_ack"),
+        .AckFrequency { seq, most, delay, reorder } => {
+            o.word("frame_type", "ack_frequency")
+            o.num("sequence_number", seq)
+            o.num("ack_eliciting_threshold", most)
+            o.num("requested_max_ack_delay", delay)
+            o.num("reordering_threshold", reorder)
+        },
+        .Datagram { len, .. } => {
+            o.word("frame_type", "datagram")
+            o.raw("payload_length", len)
+        },
+        .PathAbandon { path, code } => {
+            o.path_frame("abandon", .Some(path))
+            o.num("error_code", code)
+        },
+        .PathStatusBackup { path, seq } => {
+            o.path_frame("status_backup", .Some(path))
+            o.num("path_status_sequence_number", seq)
+        },
+        .PathStatusAvailable { path, seq } => {
+            o.path_frame("status_available", .Some(path))
+            o.num("path_status_sequence_number", seq)
+        },
+        .MaxPathId { max } => {
+            o.word("frame_type", "max_path_id")
+            o.num("maximum_path_id", max.to_u64())
+        },
+        .PathsBlocked { max } => {
+            o.word("frame_type", "paths_blocked")
+            o.num("maximum_path_id", max.to_u64())
+        },
+        .PathCidsBlocked { path, next_seq } => {
+            o.path_frame("cids_blocked", .Some(path))
+            o.num("next_sequence_number", next_seq)
+        },
+        .ObservedAddress { seq, addr } => {
+            o.word("frame_type", "observed_address")
+            o.num("sequence_number", seq)
+            o.address(addr)
+        },
+        .AddAddress { seq, addr } => {
+            o.word("frame_type", "add_address")
+            o.num("sequence_number", seq)
+            o.address(addr)
+        },
+        .ReachOut { round, addr } => {
+            o.word("frame_type", "reach_out")
+            o.num("round", round)
+            o.address(addr)
+        },
+        .RemoveAddress { seq } => {
+            o.word("frame_type", "remove_address")
+            o.num("sequence_number", seq)
+        },
+    }
+}
+
+/// The frames of a packet, as they lie in it. The first that makes no sense ends the list.
+priv fn Json.frames(mut o: Json, plain: [u8], exponent: u64, tail: u64) {
+    o.key("frames")
+    o.out.push_byte('[')
+    let at: u64 = 0
+    loop {
+        let kind = bquic_wire.frame_type(plain, at)
+        let read = try bquic_wire.next_frame(plain, mut at)
+        let .Ok(found) = read else {
+            o.next()
+            o.out.push_byte('{')
+            o.word("frame_type", "unknown")
+            o.num("frame_type_value", kind)
+            o.out.push_byte('}')
+            break
+        }
+        let .Some(f) = found else { break }
+        o.next()
+        o.out.push_byte('{')
+        o.frame(plain, f, exponent, if at >= plain.len() { tail } else { 0 })
+        o.out.push_byte('}')
+    }
+    o.out.push_byte(']')
+}
+
+/// The id of a path as a tuple.
+priv fn Json.way(mut o: Json, name: str, path: u32) {
+    o.key(name)
+    o.out.push_str("\"p")
+    o.out.push_u64(path.to_u64())
+    o.out.push_byte('"')
+}
+
+// The log.
+
+/// The log of a connection. `first_dcid`: where the client's first packet went.
+fn Trace.new(wish: Option<Qlog>, role: bquic_wire.Role, first_dcid: bquic_wire.ConnectionId, now: u64) -> Trace {
+    let t = Trace { on: wish is .Some(_), over: false, text: Json { out: std.bytes.Bytes.new() }, start: now, last: now, missing: 0, told: [] }
+    let .Some(q) = wish else { return t }
+    t.start = q.start_ns ?? now
+    t.text.out.push_byte(RECORD)
+    t.text.out.push_str("{\"file_schema\":\"urn:ietf:params:qlog:file:sequential\",\"serialization_format\":\"application/qlog+json-seq\"")
+    if !q.title.is_empty() { t.text.text("title", q.title) }
+    if !q.description.is_empty() { t.text.text("description", q.description) }
+    t.text.inner("trace")
+    t.text.inner("common_fields")
+    t.text.id("group_id", first_dcid)
+    t.text.out.push_str(",\"time_format\":\"relative_to_epoch\",\"reference_time\":{\"clock_type\":\"monotonic\",\"epoch\":\"unknown\"}}")
+    t.text.inner("vantage_point")
+    t.text.word("type", if role is .Client { "client" } else { "server" })
+    t.text.out.push_str("},\"implementation\":{\"name\":\"bquic\"},\"event_schemas\":[\"urn:ietf:params:qlog:events:quic-16\",\"urn:ietf:params:qlog:events:loglevel-16\"]}}\n")
+    t
+}
+
+/// The log from the first moment of a connection on, whose own parameters are `ours` and whose packets go to `dcid`.
+@cold
+fn Trace.begun(config: TransportConfig, role: bquic_wire.Role, ours: bquic_wire.Params, dcid: bquic_wire.ConnectionId, first_dcid: bquic_wire.ConnectionId, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Trace {
+    let t = Trace.new(config.qlog, role, first_dcid, now)
+    if !t.on { return t }
+    if ours.initial_scid is .Some(mine) { t.started(local, remote, mine, dcid, now) }
+    t.params(true, ours, now)
+    t
+}
+
+priv fn Trace.head(mut t: Trace, name: str, now: u64) {
+    t.last = now
+    t.text.out.push_byte(RECORD)
+    t.text.out.push_byte('{')
+    t.text.millis("time", std.u64.saturating_sub(now, t.start))
+    t.text.word("name", name)
+    t.text.inner("data")
+}
+
+/// Begins an event, if there is room for it. `close` ends it.
+priv fn Trace.open(mut t: Trace, name: str, now: u64) -> bool {
+    if !t.on { return false }
+    if t.text.out.len() >= TRACE_MOST {
+        t.missing += 1
+        t.last = now
+        return false
+    }
+    t.head(name, now)
+    true
+}
+
+priv fn Trace.close(mut t: Trace) { t.text.out.push_str("}}\n") }
+
+/// Appends all that was logged since the last time to `out`. Whole records only.
+fn Trace.take(mut t: Trace, mut out: std.bytes.Bytes) -> u64 {
+    if t.missing > 0 {
+        t.head("loglevel:warning", t.last)
+        t.text.word("message", "${t.missing} events before this are missing: nobody fetched the log in time")
+        t.close()
+        t.missing = 0
+    }
+    let n = t.text.out.len()
+    out.push_bytes(t.text.out.view_of())
+    t.text.out.clear()
+    n
+}
+
+fn Trace.started(mut t: Trace, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, mine: bquic_wire.ConnectionId, theirs: bquic_wire.ConnectionId, now: u64) {
+    if !t.open("quic:connection_started", now) { return }
+    t.text.endpoint("local", local, .Some(mine))
+    t.text.endpoint("remote", remote, .Some(theirs))
+    t.close()
+}
+
+/// Where path `path` leads, if the log does not know that yet.
+priv fn Trace.on_way(mut t: Trace, path: u32, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) {
+    let i: u64 = 0
+    while i < t.told.len() && t.told[i].path != path { i += 1 }
+    if i < t.told.len() {
+        if t.told[i].local == local && t.told[i].remote == remote { return }
+        t.told[i].local = local
+        t.told[i].remote = remote
+    } else {
+        if i == TOLD_MOST { let _ = t.told.remove(0) ?? Told { path, local, remote } }
+        t.told.push(Told { path, local, remote })
+    }
+    if !t.open("quic:tuple_assigned", now) { return }
+    t.text.way("tuple_id", path)
+    t.text.endpoint("tuple_remote", remote, .None)
+    t.text.endpoint("tuple_local", local, .None)
+    t.close()
+}
+
+/// A packet with the frames `plain`.
+fn Trace.packet(mut t: Trace, p: Wrapped, plain: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) {
+    t.on_way(p.path, local, remote, now)
+    if !t.open(if p.sent { "quic:packet_sent" } else { "quic:packet_received" }, now) { return }
+    t.text.inner("header")
+    t.text.word("packet_type", kind_name(p.kind))
+    t.text.num("packet_number", p.pn)
+    t.text.id("dcid", p.dcid)
+    if !(p.kind is .Short) { t.text.id("scid", p.scid) }
+    t.text.num("path_id", p.path.to_u64())
+    t.text.out.push_byte('}')
+    t.text.raw("length", p.size)
+    t.text.way("tuple", p.path)
+    if p.mtu_probe { t.text.flag("is_mtu_probe_packet", true) }
+    t.text.frames(plain, p.exponent, p.tail)
+    t.close()
+}
+
+/// `late`: given up for the time it took, not for later ones that arrived.
+fn Trace.lost(mut t: Trace, kind: bquic_wire.PacketKind, path: u32, pn: u64, late: bool, now: u64) {
+    if !t.open("quic:packet_lost", now) { return }
+    t.text.inner("header")
+    t.text.word("packet_type", kind_name(kind))
+    t.text.num("packet_number", pn)
+    t.text.num("path_id", path.to_u64())
+    t.text.out.push_byte('}')
+    t.text.way("tuple", path)
+    t.text.word("trigger", if late { "time_threshold" } else { "reordering_threshold" })
+    t.close()
+}
+
+/// A probe timeout went by.
+fn Trace.timeout(mut t: Trace, space: bquic_recovery.Space, now: u64) {
+    if !t.open("quic:timer_updated", now) { return }
+    t.text.word("timer_type", "pto")
+    t.text.word("packet_number_space", match space { .Initial => "initial", .Handshake => "handshake", .App => "application_data" })
+    t.text.word("event_type", "expired")
+    t.close()
+}
+
+priv const METRICS: [str; 8] = ["min_rtt", "smoothed_rtt", "latest_rtt", "rtt_variance", "pto_count", "congestion_window", "bytes_in_flight", "pacing_rate"]
+
+/// What has changed on a path since the last time.
+fn Trace.metrics(mut t: Trace, path: u32, s: bquic_recovery.Stats, now: u64) {
+    let i: u64 = 0
+    while i < t.told.len() && t.told[i].path != path { i += 1 }
+    if i == t.told.len() { return }
+    let news = [s.least_rtt, s.smoothed_rtt, s.latest_rtt, s.rtt_variation, s.timeouts, s.window, s.in_flight, s.rate * 8]
+    let before = t.told[i].net
+    if news == before || !t.open("quic:recovery_metrics_updated", now) { return }
+    for k in 0..8u64 {
+        if news[k] == before[k] { continue }
+        if k < 4 { t.text.millis(METRICS[k], news[k]) } else { t.text.num(METRICS[k], news[k]) }
+    }
+    t.text.num("path_id", path.to_u64())
+    t.close()
+    t.told[i].net = news
+}
+
+/// The transport parameters of one side.
+@cold
+fn Trace.params(mut t: Trace, ours: bool, p: bquic_wire.Params, now: u64) {
+    if !t.open("quic:parameters_set", now) { return }
+    t.text.word("initiator", if ours { "local" } else { "remote" })
+    if p.original_dcid is .Some(c) { t.text.id("original_destination_connection_id", c) }
+    if p.initial_scid is .Some(c) { t.text.id("initial_source_connection_id", c) }
+    if p.retry_scid is .Some(c) { t.text.id("retry_source_connection_id", c) }
+    t.text.num("ack_delay_exponent", p.ack_delay_exponent)
+    t.text.num("max_ack_delay", p.max_ack_delay)
+    t.text.limits(p)
+    if p.min_ack_delay is .Some(us) { t.text.num("min_ack_delay", us) }
+    if p.address_role is .Some(r) { t.text.word("address_discovery", match r { .Sends => "send_only", .Receives => "receive_only", .Both => "both" }) }
+    if p.initial_max_path_id is .Some(max) { t.text.num("initial_max_path_id", max.to_u64()) }
+    if p.nat_traversal is .Some(n) { t.text.num("max_remote_nat_traversal_addresses", n.to_u64()) }
+    t.close()
+}
+
+/// The server's parameters that a ticket brought back.
+@cold
+fn Trace.restored(mut t: Trace, p: bquic_wire.Params, now: u64) {
+    if !t.open("quic:parameters_restored", now) { return }
+    t.text.limits(p)
+    t.close()
+}
+
+/// The parameters that both events have.
+priv fn Json.limits(mut o: Json, p: bquic_wire.Params) {
+    o.flag("disable_active_migration", p.disable_active_migration)
+    o.num("max_idle_timeout", p.max_idle_timeout)
+    o.num("max_udp_payload_size", p.max_udp_payload_size)
+    o.num("active_connection_id_limit", p.active_connection_id_limit)
+    o.num("initial_max_data", p.initial_max_data)
+    o.num("initial_max_stream_data_bidi_local", p.initial_max_stream_data_bidi_local)
+    o.num("initial_max_stream_data_bidi_remote", p.initial_max_stream_data_bidi_remote)
+    o.num("initial_max_stream_data_uni", p.initial_max_stream_data_uni)
+    o.num("initial_max_streams_bidi", p.initial_max_streams_bidi)
+    o.num("initial_max_streams_uni", p.initial_max_streams_uni)
+    o.num("max_datagram_frame_size", p.max_datagram_frame_size)
+    o.flag("grease_quic_bit", p.grease_quic_bit)
+}
+
+/// The connection is over for what `why` says.
+@cold
+fn Trace.closed(mut t: Trace, ours: bool, why: CloseInfo, now: u64) {
+    if t.over || !t.open("quic:connection_closed", now) { return }
+    t.over = true
+    t.text.word("initiator", if ours { "local" } else { "remote" })
+    if why.is_application { t.text.app_error("application_error", why.code) } else { t.text.transport_error("connection_error", why.code) }
+    if !why.reason.is_empty() { t.text.text("reason", why.reason) }
+    t.text.word("trigger", if why.is_application { "application" } else if why.code == 0 { "unspecified" } else { "error" })
+    t.close()
+}
+
+/// The connection is over without a frame that says so.
+@cold
+fn Trace.ended(mut t: Trace, ours: bool, trigger: str, why: str, now: u64) {
+    if t.over || !t.open("quic:connection_closed", now) { return }
+    t.over = true
+    t.text.word("initiator", if ours { "local" } else { "remote" })
+    t.text.word("reason", why)
+    t.text.word("trigger", trigger)
+    t.close()
+}
+
+// Where the connection calls. It asks for `trace.on` itself, before it works out what to say: that is all it costs without a log.
+
+/// Appends what the log (`TransportConfig.qlog`) has gained since the last call to `out`, and gives how much that was. To be
+/// called after each turn of reading, writing and `handle_expiry`, and once before `destroy`: 4 MiB are kept, and what does not fit
+/// any more is missing, which the log says. The pieces one after another are a file of type application/qlog+json-seq, with the
+/// ending .sqlog.
+pub fn Connection.take_qlog(mut c: Connection, mut out: std.bytes.Bytes) -> u64 { c.trace.take(mut out) }
+
+priv fn kind_of(l: u64) -> bquic_wire.PacketKind { if l == INITIAL { .Initial } else if l == HANDSHAKE { .Handshake } else { .Short } }
+
+/// What `scraps` holds for level `l` has gone out on way `w`, to `dcid` and as a packet of `size` bytes.
+@cold
+fn Connection.log_sent(mut c: Connection, w: u64, l: u64, pn: u64, dcid: bquic_wire.ConnectionId, size: u64, tail: u64, mtu_probe: bool, now: u64) {
+    let p = Wrapped { sent: true, kind: if l == APP && c.can_send_early() { .ZeroRtt } else { kind_of(l) }, path: c.ways[w].id, pn, dcid, scid: c.ways[0].mine[0].cid, size, tail, mtu_probe }
+    c.trace.packet(p, c.scraps[l].view_of(), c.sent_from, c.sent_to, now)
+}
+
+/// A packet with the frames `plain` has come on way `w`.
+@cold
+fn Connection.log_received(mut c: Connection, w: u64, pn: u64, h: bquic_wire.PacketHeader, plain: [u8], now: u64) {
+    let p = Wrapped { sent: false, kind: h.kind, path: c.ways[w].id, pn, dcid: h.dcid, scid: h.scid, size: h.end, exponent: if h.kind is .Short { c.peer.ack_delay_exponent } else { 3 } }
+    c.trace.packet(p, plain, c.here, c.there, now)
+}
+
+/// What an ACK or the timer has told about way `w`, before anybody acts on it.
+@cold
+fn Connection.log_news(mut c: Connection, w: u64, now: u64) {
+    let l: u64 = match c.news.space { .Initial => INITIAL, .Handshake => HANDSHAKE, .App => APP }
+    if c.news.probe is .Some(space) { c.trace.timeout(space, now) }
+    for pn in c.news.lost { c.trace.lost(kind_of(l), c.ways[w].id, pn, c.ways[w].net.was_late(c.news.space, pn), now) }
+    c.trace.metrics(c.ways[w].id, c.ways[w].net.stats(), now)
+}
+
+/// We end the connection.
+@cold
+fn Connection.log_bye(mut c: Connection, now: u64) { if c.trace.on && c.bye is .Some(why) { c.trace.closed(true, why, now) } }
+
+/// Nobody has answered for too long.
+@cold
+fn Connection.log_timeout(mut c: Connection, now: u64) {
+    if !c.tls_done { c.trace.ended(true, "unspecified", "the handshake took too long", now) } else if now >= c.alone_until { c.trace.ended(true, "unspecified", "no path is left", now) } else { c.trace.ended(true, "idle_timeout", "nothing came for too long", now) }
+}

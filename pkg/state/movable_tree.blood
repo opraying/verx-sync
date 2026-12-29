@@ -1,0 +1,253 @@
+/// sync_state — Cycle-Free MovableTree CRDT (Kleppmann et al., IEEE TPDS 2022) (caps: []).
+///
+/// Move operations are totally ordered by `(time, agent)`. When a move arrives out of order,
+/// later moves are undone in reverse order, the incoming move is applied with cycle detection,
+/// and the undone moves are re-applied in timestamp order. Sibling order uses fractional indices.
+namespace sync_state
+
+pub const TREE_ROOT: str = "__ROOT__"
+pub const TREE_TRASH: str = "__TRASH__"
+
+@derive(Eq, Show, std.Json)
+pub struct TreeMoveOp {
+    pub time: u64
+    pub agent: u32
+    pub node_id: str
+    pub new_parent: str
+    pub frac_pos: str
+    pub label: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TreeNode {
+    pub id: str
+    pub parent: str
+    pub frac_pos: str
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub struct TreeLogEntry {
+    pub op: TreeMoveOp
+    pub had_old: bool
+    pub old_parent: str
+    pub old_pos: str
+    pub old_label: str
+    pub was_noop: bool
+}
+
+@derive(Eq, Show)
+pub struct MovableTree {
+    pub nodes: Map<str, TreeNode>
+    pub log: Vec<TreeLogEntry>
+}
+
+pub fn MovableTree.new() -> MovableTree {
+    MovableTree {
+        nodes: Map.new<str, TreeNode>(),
+        log: Vec.new<TreeLogEntry>(),
+    }
+}
+
+priv fn tree_op_cmp(a: TreeMoveOp, b: TreeMoveOp) -> i32 {
+    if a.time < b.time { return -1i32 }
+    if a.time > b.time { return 1i32 }
+    if a.agent < b.agent { return -1i32 }
+    if a.agent > b.agent { return 1i32 }
+    0i32
+}
+
+/// Returns true if `ancestor` is an ancestor of `node` (or equal to `node`).
+pub fn MovableTree.is_ancestor(t: MovableTree, ancestor: str, node: str) -> bool {
+    let cur: str = node.clone()
+    let steps: u64 = 0u64
+    let max_steps: u64 = t.nodes.len() + 2u64
+    while steps < max_steps {
+        if cur == ancestor {
+            return true
+        }
+        if cur == TREE_ROOT || cur == TREE_TRASH {
+            return false
+        }
+        match t.nodes.lookup(cur.clone()) {
+            .Some(n) => {
+                cur = n.parent
+            }
+            .None => return false,
+        }
+        steps += 1u64
+    }
+    false
+}
+
+priv fn MovableTree.do_move(mut t: MovableTree, op: TreeMoveOp) -> TreeLogEntry {
+    // Cycle check: moving a node under itself or any of its descendants is a no-op
+    let creates_cycle: bool = op.node_id == op.new_parent || t.is_ancestor(op.node_id, op.new_parent)
+    if creates_cycle {
+        return TreeLogEntry {
+            op: op.clone(),
+            had_old: false,
+            old_parent: "",
+            old_pos: "",
+            old_label: "",
+            was_noop: true,
+        }
+    }
+    let (had_old, old_parent, old_pos, old_label): (bool, str, str, str) = match t.nodes.lookup(op.node_id.clone()) {
+        .Some(prev) => (true, prev.parent, prev.frac_pos, prev.label),
+        .None => (false, "", "", ""),
+    }
+    let final_label: str = if op.label == "" && had_old { old_label.clone() } else { op.label.clone() }
+    t.nodes.insert(op.node_id.clone(), TreeNode {
+        id: op.node_id.clone(),
+        parent: op.new_parent.clone(),
+        frac_pos: op.frac_pos.clone(),
+        label: final_label,
+    })
+    TreeLogEntry {
+        op: op.clone(),
+        had_old: had_old,
+        old_parent: old_parent,
+        old_pos: old_pos,
+        old_label: old_label,
+        was_noop: false,
+    }
+}
+
+priv fn MovableTree.undo_entry(mut t: MovableTree, entry: TreeLogEntry) {
+    if entry.was_noop {
+        return ()
+    }
+    if entry.had_old {
+        t.nodes.insert(entry.op.node_id.clone(), TreeNode {
+            id: entry.op.node_id.clone(),
+            parent: entry.old_parent.clone(),
+            frac_pos: entry.old_pos.clone(),
+            label: entry.old_label.clone(),
+        })
+    } else {
+        let _ = t.nodes.remove(entry.op.node_id.clone())
+    }
+}
+
+/// Apply a TreeMoveOp in Kleppmann total-order log semantics (undo -> apply -> redo).
+pub fn MovableTree.apply_move(mut t: MovableTree, op: TreeMoveOp) -> bool {
+    // Deduplicate by (time, agent)
+    for e in t.log {
+        if e.op.time == op.time && e.op.agent == op.agent {
+            return false
+        }
+    }
+
+    // Pop & undo all log entries strictly newer than `op`
+    let undone: Vec<TreeMoveOp> = Vec.new<TreeMoveOp>()
+    while t.log.len() > 0u64 {
+        let last_idx: u64 = t.log.len() - 1u64
+        if tree_op_cmp(t.log[last_idx].op, op) > 0i32 {
+            let entry: TreeLogEntry = t.log.pop() catch { _ => break () }
+            t.undo_entry(entry.clone())
+            undone.push(entry.op)
+        } else {
+            break ()
+        }
+    }
+
+    // Apply the incoming op
+    let applied: TreeLogEntry = t.do_move(op)
+    t.log.push(applied)
+
+    // Redo the undone ops in ascending timestamp order (reverse of `undone`)
+    let k: u64 = undone.len()
+    while k > 0u64 {
+        k -= 1u64
+        let re: TreeLogEntry = t.do_move(undone[k].clone())
+        t.log.push(re)
+    }
+    true
+}
+
+pub fn MovableTree.parent_of(t: MovableTree, node_id: str) -> Option<str> {
+    match t.nodes.lookup(node_id) {
+        .Some(n) => .Some(n.parent),
+        .None => .None,
+    }
+}
+
+pub fn MovableTree.children(t: MovableTree, parent_id: str) -> Vec<str> {
+    let matched: Vec<TreeNode> = Vec.new<TreeNode>()
+    for k in t.nodes.keys_view() {
+        match t.nodes.lookup(k) {
+            .Some(n) => {
+                if n.parent == parent_id {
+                    matched.push(n)
+                }
+            }
+            .None => (),
+        }
+    }
+    matched.sort_by { a, b =>
+        if a.frac_pos != b.frac_pos {
+            a.frac_pos.cmp(b.frac_pos)
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for n in matched {
+        out.push(n.id.clone())
+    }
+    out
+}
+
+pub fn MovableTree.pos_for_child_index(t: MovableTree, parent_id: str, index: u64, exclude_id: str) -> str {
+    let sibs: Vec<TreeNode> = Vec.new<TreeNode>()
+    for k in t.nodes.keys_view() {
+        match t.nodes.lookup(k) {
+            .Some(n) => {
+                if n.parent == parent_id && (exclude_id == "" || n.id != exclude_id) {
+                    sibs.push(n)
+                }
+            }
+            .None => (),
+        }
+    }
+    sibs.sort_by { a, b =>
+        if a.frac_pos != b.frac_pos {
+            a.frac_pos.cmp(b.frac_pos)
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+    if sibs.len() == 0u64 {
+        return mid_pos("", "")
+    }
+    if index == 0u64 {
+        return mid_pos("", sibs[0].frac_pos)
+    }
+    if index >= sibs.len() {
+        return mid_pos(sibs[sibs.len() - 1u64].frac_pos, "")
+    }
+    mid_pos(sibs[index - 1u64].frac_pos, sibs[index].frac_pos)
+}
+
+/// Verify that no node in the tree participates in a parent cycle.
+pub fn MovableTree.is_cycle_free(t: MovableTree) -> bool {
+    let max_hops: u64 = t.nodes.len() + 1u64
+    for k in t.nodes.keys_view() {
+        let cur: str = k.clone()
+        let hops: u64 = 0u64
+        while cur != TREE_ROOT && cur != TREE_TRASH {
+            match t.nodes.lookup(cur.clone()) {
+                .Some(n) => {
+                    cur = n.parent
+                    hops += 1u64
+                    if hops > max_hops {
+                        return false
+                    }
+                }
+                .None => break (),
+            }
+        }
+    }
+    true
+}

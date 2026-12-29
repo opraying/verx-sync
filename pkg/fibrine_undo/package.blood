@@ -1,0 +1,10 @@
+/// fibrine_undo — local-aware undo/redo for collaborative text.
+Package {
+    name: "fibrine_undo"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fibrine_core" }
+        Dep { name: "fibrine_text" }
+    ]
+}

@@ -1,0 +1,14 @@
+/// sync_stress — Deterministic PRNG-driven multi-peer chaos, fuzz & convergence stress suite (caps: []).
+Package {
+    name: "sync_stress"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sync_state" }
+        Dep { name: "sync_core" }
+        Dep { name: "sync_entitle" }
+        Dep { name: "sync_issuer" }
+        Dep { name: "sync_gateway" }
+        Dep { name: "fibrine_richtext" }
+    ]
+}

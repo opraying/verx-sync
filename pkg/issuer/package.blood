@@ -1,0 +1,11 @@
+/// sync_issuer — Unified 3-channel Entitlement Issuer (license code, email session,
+/// Apple StoreKit 2 JWS hook) + persisted 2-seat SeatRegistry with swap quota, cooldown,
+/// and revocation epoch bumping (caps: []).
+Package {
+    name: "sync_issuer"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "sync_entitle" }
+    ]
+}

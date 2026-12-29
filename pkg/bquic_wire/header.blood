@@ -1,0 +1,194 @@
+namespace bquic_wire
+
+/// QUIC version 1 (RFC 9000, section 15), the only one read here.
+pub const VERSION_1: u32 = 1
+
+/// A datagram with an Initial packet has at least this many bytes (RFC 9000, section 14.1).
+pub const MIN_INITIAL_DATAGRAM: u64 = 1_200
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PacketKind {
+    VersionNegotiation,
+    Initial,
+    ZeroRtt,
+    Handshake,
+    Retry,
+    /// A 1-RTT packet, the only kind with a short header.
+    Short,
+    /// A long header of a version other than 1. Only its ids are known.
+    Unknown,
+}
+
+/// What a packet says before its protection is taken off. Places count from the start of the packet.
+@derive(Eq)
+pub struct PacketHeader {
+    pub kind: PacketKind,
+    pub version: u32,
+    pub fixed_bit: bool,
+    pub dcid: ConnectionId,
+    pub scid: ConnectionId,
+    /// The token of an Initial or a Retry packet, or the versions of a Version Negotiation packet, 4 bytes each.
+    pub token_at: u64,
+    pub token_len: u64,
+    /// Where the packet number is, still masked. 0 in packets that have none.
+    pub pn_at: u64,
+    /// Where this packet ends and the next one of the datagram begins.
+    pub end: u64,
+}
+
+/// Reads the header at the start of `packet`, which goes on to the end of the datagram. `cid_len` is how long the ids
+/// are that we gave out, as a short header does not say.
+///
+/// A header whose fixed bit is 0 is read as well (RFC 9287): `fixed_bit` tells.
+pub fn parse_packet_header(packet: [u8], cid_len: u64) -> PacketHeader fails { Error } {
+    if packet.len() == 0 { fail .Truncated }
+    let first = packet[0]
+    let at: u64 = 1
+    let header = PacketHeader {
+        kind: .Short,
+        version: 0,
+        fixed_bit: first & 0x40 != 0,
+        dcid: ConnectionId.empty(),
+        scid: ConnectionId.empty(),
+        token_at: 0,
+        token_len: 0,
+        pn_at: 0,
+        end: packet.len(),
+    }
+    if first & 0x80 == 0 {
+        let id = skip(packet, mut at, cid_len)?
+        header.dcid = ConnectionId.from_bytes(packet[id..at])?
+        header.pn_at = at
+        return header
+    }
+    header.version = std.bytes.load_u32_be(packet, skip(packet, mut at, 4)?)
+    header.dcid = take_cid(packet, mut at)?
+    header.scid = take_cid(packet, mut at)?
+    if header.version != VERSION_1 {
+        header.kind = .Unknown
+        if header.version == 0 {
+            // A list that holds nothing, or a part of a version, says nothing.
+            let rest = packet.len() - at
+            if rest == 0 || rest % 4 != 0 { fail .Malformed }
+            header.kind = .VersionNegotiation
+            header.token_at = at
+            header.token_len = rest
+        }
+        return header
+    }
+    let kind = (first >> 4) & 3
+    if kind == 3 {
+        // The last 16 bytes are the integrity tag. A Retry without a token is thrown away (RFC 9000, section 17.2.5.2).
+        if packet.len() - at <= 16 { fail .Truncated }
+        header.kind = .Retry
+        header.token_at = at
+        header.token_len = packet.len() - at - 16
+        return header
+    }
+    header.kind = if kind == 0 { .Initial } else if kind == 1 { .ZeroRtt } else { .Handshake }
+    if kind == 0 {
+        header.token_len = take_varint(packet, mut at)?
+        header.token_at = skip(packet, mut at, header.token_len)?
+    }
+    let len = take_varint(packet, mut at)?
+    header.pn_at = skip(packet, mut at, len)?
+    header.end = at
+    header
+}
+
+/// An id led by its length in one byte.
+priv fn take_cid(src: [u8], mut at: u64) -> ConnectionId fails { Error } {
+    let len = src[skip(src, mut at, 1)?].to_u64()
+    let from = skip(src, mut at, len)?
+    ConnectionId.from_bytes(src[from..at])?
+}
+
+priv fn put_cid(mut out: std.bytes.Bytes, cid: ConnectionId) {
+    out.push_byte(cid.len)
+    cid.write_to(mut out)
+}
+
+/// How many bytes the packet number `pn` needs so that a peer that has acknowledged `largest_acked` reads it right
+/// (RFC 9000, appendix A.2).
+@inline
+pub fn pn_len(pn: u64, largest_acked: Option<u64>) -> u64 {
+    // Twice the distance, and one bit more. Before the first ACK the distance is counted from -1.
+    let away = if largest_acked is .Some(acked) { pn.wrapping_sub(acked) } else { pn + 1 }
+    if away <= 0x80 { 1 } else if away <= 0x8000 { 2 } else if away <= 0x80_0000 { 3 } else { 4 }
+}
+
+/// The packet number whose last `len` bytes are `cut`, when `largest` is the highest one received
+/// (RFC 9000, appendix A.3).
+@overflow(wrap)
+pub fn full_pn(cut: u64, len: u64, largest: Option<u64>) -> u64 requires len >= 1 && len <= 4 {
+    let expected: u64 = if largest is .Some(seen) { seen + 1 } else { 0 }
+    let window: u64 = 1u64 << (8 * len)
+    let half = window / 2
+    let near = (expected & ~(window - 1)) | cut
+    if near + half <= expected && near + window <= MAX_VARINT { return near + window }
+    if near > expected + half && near >= window { return near - window }
+    near
+}
+
+@inline
+priv fn put_pn(mut out: std.bytes.Bytes, pn: u64, len: u64) requires len >= 1 && len <= 4 {
+    if len == 1 {
+        out.push_byte(pn.to_u8())
+    } else if len == 2 {
+        out.push_u16_be(pn.to_u16())
+    } else if len == 3 {
+        out.push_u24_be(pn.to_u32() & 0xff_ffff)
+    } else {
+        out.push_u32_be(pn.to_u32())
+    }
+}
+
+/// Appends the header of an Initial, 0-RTT or Handshake packet of version 1. Gives the place of the length field, two
+/// bytes that `Keys.seal` fills in. `token` is for Initial packets, empty elsewhere.
+pub fn put_long_header(mut out: std.bytes.Bytes, kind: PacketKind, dcid: ConnectionId, scid: ConnectionId, token: [u8], pn: u64, pn_len: u64) -> u64
+    requires pn_len >= 1 && pn_len <= 4 && (kind is .Initial || token.len == 0 && kind is .ZeroRtt | .Handshake) {
+    let bits: u8 = if kind is .Initial { 0xc0 } else if kind is .ZeroRtt { 0xd0 } else { 0xe0 }
+    out.push_byte(bits | (pn_len - 1).to_u8())
+    out.push_u32_be(VERSION_1)
+    put_cid(mut out, dcid)
+    put_cid(mut out, scid)
+    if kind is .Initial {
+        put_varint(mut out, token.len())
+        out.push_bytes(token)
+    }
+    let len_at = out.len()
+    out.push_u16_be(0x4000)
+    put_pn(mut out, pn, pn_len)
+    len_at
+}
+
+/// The spin bit of a 1-RTT packet (RFC 9000, section 17.4).
+pub const SPIN: u8 = 0x20
+
+/// Appends the header of a 1-RTT packet. `more` is `SPIN` or 0.
+@inline
+pub fn put_short_header(mut out: std.bytes.Bytes, dcid: ConnectionId, pn: u64, pn_len: u64, phase: bool, more: u8 = 0)
+    requires pn_len >= 1 && pn_len <= 4 {
+    out.push_byte(0x40 | (more & SPIN) | (if phase { 0x04 } else { 0 }) | (pn_len - 1).to_u8())
+    dcid.write_to(mut out)
+    put_pn(mut out, pn, pn_len)
+}
+
+/// Appends a Version Negotiation packet that answers one from `scid` to `dcid`: give the two ids of the packet
+/// swapped. `random` fills the bits that mean nothing.
+pub fn put_version_negotiation(mut out: std.bytes.Bytes, dcid: ConnectionId, scid: ConnectionId, versions: [u32], random: u8) {
+    // The fixed bit is set as RFC 9000, section 17.2.1 asks of those who share a port with other protocols.
+    out.push_byte(0xc0 | random)
+    out.push_u32_be(0)
+    put_cid(mut out, dcid)
+    put_cid(mut out, scid)
+    for version in versions { out.push_u32_be(version) }
+}
+
+/// How many bytes may go to an address that has not been validated: three times what came from it, less what went there
+/// (RFC 9000, section 8.1).
+@inline
+pub fn unvalidated_room(received: u64, sent: u64) -> u64 {
+    let most = if received > MAX_VARINT / 3 { MAX_VARINT } else { received * 3 }
+    if sent >= most { 0 } else { most - sent }
+}

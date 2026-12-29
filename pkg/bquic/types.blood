@@ -1,0 +1,255 @@
+namespace bquic
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidConfig { detail: str },
+    InvalidArgument { detail: str },
+    TlsError { detail: str },
+    ProtocolError { detail: str },
+    InvalidState { detail: str },
+    StreamNotFound { id: u64 },
+    StreamLimit,
+    StreamState { detail: str },
+    FlowControl,
+    WouldBlock,
+    Closed { is_application: bool, code: u64, reason: str },
+    Draining,
+    Timeout,
+    BufferTooSmall { needed: u64 },
+    VersionNegotiation,
+    IoError { detail: str },
+    OutOfMemory,
+    InternalError { detail: str },
+}
+
+/// Congestion control algorithm: RFC 9438's, BBRv3, or the plain one of RFC 9002. CUBIC is never slower than that.
+@derive(Copy, Eq, Hash, Show)
+pub enum CongestionControl {
+    Cubic,
+    Bbr,
+    Reno,
+}
+
+/// What we tell the peer it may do, and how we send.
+pub struct TransportConfig {
+    pub max_idle_timeout_ms: u64 = 30_000,
+    pub initial_max_data: u64 = 16_777_216,
+    pub initial_max_stream_data_bidi_local: u64 = 4_194_304,
+    pub initial_max_stream_data_bidi_remote: u64 = 4_194_304,
+    pub initial_max_stream_data_uni: u64 = 1_048_576,
+    pub initial_max_streams_bidi: u64 = 128,
+    pub initial_max_streams_uni: u64 = 128,
+    pub max_udp_payload_size: u64 = 1_452,
+    /// How long our packets are at first. Where a path does not carry them, they go back to 1,200 after three timeouts.
+    pub initial_packet_size: u64 = 1_200,
+    /// Whether longer ones are tried then, up to `packet_size_most`. 0: up to `max_udp_payload_size`, which also is what we take.
+    pub packet_size_search: bool = true,
+    pub packet_size_most: u64 = 0,
+    /// So much every path is known to carry: shorter ones are never tried, not even when nothing arrives any more. From 1,200, which
+    /// is all that QUIC may rely on, to `initial_packet_size`.
+    pub packet_size_least: u64 = 1_200,
+    /// The search ends when it is this close. From 2.
+    pub packet_size_step: u64 = 20,
+    /// How long after a search the next begins, and how long after long packets stopped arriving. From 1,000.
+    pub packet_size_again_ms: u64 = 600_000,
+    pub packet_size_black_hole_ms: u64 = 600_000,
+    /// The round trip until one is measured: it says when what was sent first is sent again.
+    pub initial_rtt_ms: u64 = 333,
+    /// When a packet counts as lost: when one so many later has arrived, or after so many round trips. More is for lines that mix
+    /// packets up, and finds real losses later. From 3, and from 1 to 100.
+    pub loss_packets: u64 = 3,
+    pub loss_round_trips: f64 = 1.125,
+    /// After so many timeouts in which nothing arrived, sending begins anew with the smallest window. From 1.
+    pub persistent_timeouts: u64 = 3,
+    pub enable_datagrams: bool = false,
+    pub max_datagram_frame_size: u64 = 65_536,
+    /// How much may wait to be sent, and to be read. Each datagram counts as its length and 64 bytes.
+    pub datagram_send_buffer: u64 = 327_680,
+    pub datagram_receive_buffer: u64 = 327_680,
+    pub keep_alive_ms: u64 = 0,
+    pub handshake_timeout_ms: u64 = 10_000,
+    pub congestion_control: CongestionControl = .Cubic,
+    /// The most that the whole connection sends, over all paths, in bytes a second. Packets that only acknowledge are not counted
+    /// and do not wait, and those that ask after a timeout do not wait either. 0: as much as the line takes. Else from 1,200.
+    pub max_send_rate: u64 = 0,
+    pub grease_quic_bit: bool = true,
+    /// Streams of the same priority take turns. If not, each is sent as a whole, the one opened first before the others.
+    /// `Connection.set_stream_incremental` says otherwise for one stream.
+    pub send_fairness: bool = true,
+    /// Server: lets the client move the connection to another path (`Connection.migrate`).
+    pub allow_migration: bool = false,
+    /// Server: where it would rather be called, one address for each family (RFC 9000, section 9.6). What comes there has to reach
+    /// this connection, with that address as `local`. A client that goes there may do so from another address of its own too,
+    /// whatever `allow_migration` says.
+    pub preferred_v4: Option<std.sys.SocketAddr> = .None,
+    pub preferred_v6: Option<std.sys.SocketAddr> = .None,
+    /// Client: goes to the address that the server prefers, once it has answered there. Whoever the server is, it chooses where our
+    /// questions go then. `RemoteParams` names the addresses in any case, for `Connection.migrate`.
+    pub follow_preferred: bool = false,
+    /// How far a stream's room to receive may grow from what it starts with. It doubles as long as the peer uses it up
+    /// within two round trips, so only while it is read. What a stream may hold to send grows as far. Up to the start:
+    /// never.
+    pub max_stream_window: u64 = 0,
+    /// The same for all streams together, which start with `initial_max_data`. This is the most that a peer can make us hold.
+    pub max_connection_window: u64 = 0,
+    /// What all streams together may hold to send or sent and not acknowledged, beside the limit each has of its own. 0: no limit.
+    pub send_window: u64 = 0,
+    /// How many paths the connection may have at once (draft-ietf-quic-multipath). Up to 1: no multipath.
+    pub max_paths: u64 = 0,
+    /// A path on which nothing came for so long is given up, unless it is the last, or the last that ever worked in both directions. 0: never.
+    pub path_idle_ms: u64 = 0,
+    /// On a path on which nothing came for so long, we ask. 0: never.
+    pub path_keep_alive_ms: u64 = 0,
+    /// How many addresses of the peer we keep to look for a direct path (`Connection.reach_out`), at most 255. 0: we don't.
+    /// Needs `max_paths`.
+    pub max_peer_addresses: u64 = 0,
+    /// Tells the peer at which address we see it, if it wants to know.
+    pub send_observed: bool = false,
+    /// Wants to know from the peer.
+    pub take_observed: bool = false,
+    /// Server: gives tickets, and takes what a client that has one sends before the handshake is complete (0-RTT). Needs one
+    /// `ServerTlsCtx` for all connections. Somebody on the way can send such data a second time to another server with the
+    /// same key: until `is_handshake_completed` do nothing with it that must not happen twice (RFC 9001, section 9.2).
+    pub early_data: bool = false,
+    /// Lets whoever sees the packets pass measure the round trip (the spin bit: RFC 9000, section 17.4). One connection in eight
+    /// does not, whatever this says, so that not doing it tells nothing. Nobody gains by it but the network.
+    pub allow_spin: bool = false,
+    /// Every packet that carries more than an ACK is as long as the path takes, so that its length does not tell how much was
+    /// written. Costs what it adds. A packet that only asks whether the line lives stays short.
+    pub pad_packets: bool = false,
+    /// How much of the handshake may come out of order at each of its levels, from 4,096 bytes.
+    pub handshake_buffer: u64 = 65_536,
+    /// With it `Resets` can end this connection at the peer after we have forgotten it. Whoever knows the
+    /// key can end it too, so it is a secret, and one that stays the same over restarts. None: no reset is possible.
+    pub reset_key: Option<[u8; 32]> = .None,
+    /// How often the peer is asked to acknowledge, if it takes such wishes. None: as it likes. We always take them.
+    pub ack_frequency: Option<AckFrequency> = .None,
+    /// Client: gives itself no id, which saves 8 bytes in each packet that comes. Then the socket has to be this connection's alone, and
+    /// all that comes to it goes to `read_packet`: nothing in a packet says whose it is, and `local_scids` is empty. Not with `max_paths`.
+    pub empty_cid: bool = false,
+    /// How old an id of ours may get, on every path. Then the peer gets others, along with the next packet that has something to
+    /// say, and gives the old ones back. Nothing is sent only for that. 0: they stay.
+    pub cid_lifetime_ms: u64 = 0,
+    /// Keeps a log of the connection, for `Connection.take_qlog`. None: no log.
+    pub qlog: Option<Qlog> = .None,
+}
+
+/// How a connection ended: by QUIC itself or by the application.
+@derive(Eq, Show)
+pub struct CloseInfo {
+    pub is_application: bool,
+    pub code: u64,
+    pub frame_type: u64,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamRead {
+    pub bytes_read: u64,
+    pub fin: bool,
+}
+
+/// Which path carries what a stream sends.
+@derive(Copy, Eq, Show)
+pub enum StreamAffinity {
+    /// The one that carries everything that belongs to no path.
+    Any,
+    /// Only this one, a backup too. While it is not open and proven, nothing goes.
+    Path { id: u32 },
+    /// None.
+    Blocked,
+}
+
+@derive(Eq, Show)
+pub struct StreamState {
+    pub readable_bytes: u64,
+    pub tx_queued_bytes: u64,
+    pub tx_writable_bytes: u64,
+    pub rx_fin: bool,
+    pub tx_fin_queued: bool,
+    pub tx_fin_sent: bool,
+    pub peer_reset: Option<u64>,
+    pub peer_stop_sending: Option<u64>,
+    pub closed: bool,
+    pub priority: i32,
+    pub incremental: bool,
+    pub affinity: StreamAffinity,
+}
+
+@derive(Eq, Show)
+pub struct ConnStats {
+    pub latest_rtt_ns: u64,
+    pub min_rtt_ns: u64,
+    pub smoothed_rtt_ns: u64,
+    pub rttvar_ns: u64,
+    pub cwnd: u64,
+    pub bytes_in_flight: u64,
+    pub pkt_sent: u64,
+    pub bytes_sent: u64,
+    pub pkt_recv: u64,
+    pub bytes_recv: u64,
+    pub pkt_lost: u64,
+    pub bytes_lost: u64,
+    /// UDP datagrams that came, whatever was in them; `pkt_recv` are the packets that could be opened. `pkt_sent` are datagrams.
+    pub udp_recv: u64,
+    pub udp_bytes_recv: u64,
+    pub frames_sent: FrameStats,
+    pub frames_recv: FrameStats,
+    /// How many times BBR emptied the line to see the shortest round trip.
+    pub probe_rtts: u64,
+}
+
+/// What the peer said it takes.
+@derive(Eq, Show)
+pub struct RemoteParams {
+    pub max_idle_timeout_ns: u64,
+    pub initial_max_data: u64,
+    pub initial_max_stream_data_bidi_local: u64,
+    pub initial_max_stream_data_bidi_remote: u64,
+    pub initial_max_stream_data_uni: u64,
+    pub initial_max_streams_bidi: u64,
+    pub initial_max_streams_uni: u64,
+    pub max_udp_payload_size: u64,
+    pub max_datagram_frame_size: u64,
+    pub active_connection_id_limit: u64,
+    /// Where a server would rather be called.
+    pub preferred_v4: Option<std.sys.SocketAddr>,
+    pub preferred_v6: Option<std.sys.SocketAddr>,
+}
+
+/// What `Connection.next_event` tells.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    HandshakeCompleted,
+    /// The peer knows that it is completed, too. A server learns both at once.
+    HandshakeConfirmed,
+    StreamOpened { id: bquic_wire.StreamId },
+    /// There is something to read, or the end. Told once until `stream_read` has taken all there is.
+    StreamReadable { id: bquic_wire.StreamId, fin: bool },
+    /// A write that was cut short can go on.
+    StreamWritable { id: bquic_wire.StreamId },
+    StreamReset { id: bquic_wire.StreamId, error_code: u64 },
+    StreamStopSending { id: bquic_wire.StreamId, error_code: u64 },
+    /// The peer has acknowledged all that we wrote, and its end. Its app may not have read it yet. Never for a stream that was reset.
+    StreamDelivered { id: bquic_wire.StreamId },
+    /// Both sides are finished. What was received can still be read.
+    StreamClosed { id: bquic_wire.StreamId, error_code: u64 },
+    /// After an `open_…_stream` failed with `StreamLimit`: the peer allows more of this kind.
+    StreamsAvailable { uni: bool },
+    DatagramReceived,
+    /// After `send_datagram` failed with `WouldBlock`: there is some room again.
+    DatagramWritable,
+    ConnectionClosed { is_application: bool, code: u64 },
+    ScidsChanged,
+    /// The peer has answered on this path.
+    PathOpened { id: u32 },
+    /// One side gave the path up. The connection goes on over the others. `Connection.path_stats` still answers for a while.
+    PathClosed { id: u32, code: u64 },
+    /// The peer says whether the path is only for when no other is left.
+    PathStatus { id: u32, backup: bool },
+    /// The server may be reached here, or no longer: `Connection.reach_out` tries.
+    AddressAdded { addr: std.sys.SocketAddr },
+    AddressRemoved { addr: std.sys.SocketAddr },
+    /// The peer sees us at this address.
+    ObservedAddress { path: u32, addr: std.sys.SocketAddr },
+}

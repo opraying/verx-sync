@@ -1,0 +1,132 @@
+/// Where a stream's bytes lie between the app and the packets, and which of them are where.
+namespace bquic
+
+/// From `from` up to, not including, `to`.
+@derive(Copy, Eq, Show)
+struct Span {
+    from: u64,
+    to: u64,
+}
+
+/// Numbers in pieces that neither touch nor overlap, in order.
+struct Spans {
+    all: Vec<Span>,
+}
+
+fn Spans.new() -> Spans { Spans { all: [] } }
+
+fn Spans.is_empty(s: Spans) -> bool { s.all.is_empty() }
+
+/// The place of the first piece that ends at `at` or later.
+priv fn Spans.place(s: Spans, at: u64) -> u64 {
+    // What is new lies mostly at the end.
+    let n = s.all.len()
+    if n == 0 || s.all[n - 1].to < at { return n }
+    let (low, high): (u64, u64) = (0, n - 1)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if s.all[mid].to < at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Puts `from..to` in place of the `n` pieces from `i` on.
+priv fn Spans.swap(mut s: Spans, i: u64, n: u64, with: Span) {
+    if n == 0 {
+        s.all.insert(i, with) ?? ()
+        return
+    }
+    s.all[i] = with
+    if n > 1 { s.cut(i + 1, n - 1) }
+}
+
+priv fn Spans.cut(mut s: Spans, i: u64, n: u64) {
+    let len = s.all.len()
+    for k in i + n..len { s.all[k - n] = s.all[k] }
+    s.all.truncate(len - n)
+}
+
+fn Spans.add(mut s: Spans, from: u64, to: u64) {
+    if from >= to { return }
+    let i = s.place(from)
+    let (low, high, n) = (from, to, 0u64)
+    while i + n < s.all.len() && s.all[i + n].from <= to {
+        low = std.num.min(low, s.all[i + n].from)
+        high = std.num.max(high, s.all[i + n].to)
+        n += 1
+    }
+    s.swap(i, n, Span { from: low, to: high })
+}
+
+fn Spans.remove(mut s: Spans, from: u64, to: u64) {
+    if from >= to { return }
+    let i = s.place(from)
+    while i < s.all.len() && s.all[i].from < to {
+        let old = s.all[i]
+        if old.to <= from {
+            i += 1
+        } else if old.from < from && old.to > to {
+            s.all[i].to = from
+            s.all.insert(i + 1, Span { from: to, to: old.to }) ?? ()
+            return
+        } else if old.from < from {
+            s.all[i].to = from
+            i += 1
+        } else if old.to > to {
+            s.all[i].from = to
+            return
+        } else {
+            s.cut(i, 1)
+        }
+    }
+}
+
+/// Bytes by their offset in a stream, from `base` on. The one at offset `o` lies at `o` modulo the length of
+/// `bytes`, which is a power of two. So nothing moves when the front is done with, and a packet's piece is one slice,
+/// or two where it goes over the end.
+struct Ring {
+    bytes: Vec<u8>,
+    base: u64,
+}
+
+/// The least a ring takes when it takes anything.
+priv const RING_LEAST: u64 = 2_048
+
+fn Ring.new() -> Ring { Ring { bytes: [], base: 0 } }
+
+/// Makes room for everything below offset `to`.
+fn Ring.hold(mut r: Ring, to: u64) requires to >= r.base {
+    let have = r.bytes.len()
+    if to - r.base <= have { return }
+    let len = if have == 0 { RING_LEAST } else { have * 2 }
+    while len < to - r.base { len *= 2 }
+    let bytes = std.bytes.Bytes.zeroed(len).into_vec()
+    let old = std.mem.replace(mut r.bytes, move bytes)
+    if have > 0 {
+        let at = r.base % have
+        r.put(r.base, old.view_of()[at..have])
+        r.put(r.base + have - at, old.view_of()[0..at])
+    }
+}
+
+/// Writes `data` at offset `at`, for which `hold` has made room.
+fn Ring.put(mut r: Ring, at: u64, data: [u8]) requires at >= r.base && at - r.base + data.len <= r.bytes.len() {
+    if data.len == 0 { return }
+    let i = at % r.bytes.len()
+    let n = std.num.min(data.len, r.bytes.len() - i)
+    let _ = std.slice.copy_bytes(mut r.bytes.items.slice_mut(i, i + n), data[0..n])
+    if n < data.len { let _ = std.slice.copy_bytes(mut r.bytes.items.slice_mut(0, data.len - n), data[n..data.len]) }
+}
+
+/// The `len` bytes from offset `at` on, as far as they lie in one piece. `rest` has the others.
+fn Ring.first(r: Ring, at: u64, len: u64) -> [u8] from { r } requires len <= r.bytes.len() {
+    if len == 0 { return r.bytes.view_of()[0..0] }
+    let i = at % r.bytes.len()
+    r.bytes.view_of()[i..std.num.min(i + len, r.bytes.len())]
+}
+
+fn Ring.rest(r: Ring, at: u64, len: u64) -> [u8] from { r } requires len <= r.bytes.len() {
+    if len == 0 { return r.bytes.view_of()[0..0] }
+    let i = at % r.bytes.len()
+    r.bytes.view_of()[0..if i + len > r.bytes.len() { i + len - r.bytes.len() } else { 0 }]
+}

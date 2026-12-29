@@ -1,0 +1,185 @@
+/// sync_state — EphemeralStore (LWW + TTL) for presence, cursors, and typing indicators (caps: []).
+///
+/// Strictly separated from persisted CRDT op history / WAL so transient presence never bloats storage.
+namespace sync_state
+
+@derive(Eq, Show, std.Json)
+pub struct EphemeralEntry {
+    pub peer_id: str
+    pub key: str
+    pub value: str
+    pub clock: u64
+    pub updated_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct EphemeralStore {
+    pub entries: Vec<EphemeralEntry>
+}
+
+pub fn EphemeralStore.new() -> EphemeralStore {
+    EphemeralStore { entries: Vec.new<EphemeralEntry>() }
+}
+
+priv fn eph_wins(a: EphemeralEntry, b: EphemeralEntry) -> bool {
+    if a.clock != b.clock { return a.clock > b.clock }
+    if a.updated_at_ms != b.updated_at_ms { return a.updated_at_ms > b.updated_at_ms }
+    a.value > b.value
+}
+
+pub fn EphemeralStore.set(
+    mut s: EphemeralStore,
+    peer_id: str,
+    key: str,
+    value: str,
+    now_ms: u64,
+) -> EphemeralEntry {
+    let i: u64 = 0u64
+    while i < s.entries.len() {
+        if s.entries[i].peer_id == peer_id && s.entries[i].key == key {
+            let next_clk: u64 = s.entries[i].clock + 1u64
+            let updated: EphemeralEntry = EphemeralEntry {
+                peer_id: peer_id.clone(),
+                key: key.clone(),
+                value: value.clone(),
+                clock: next_clk,
+                updated_at_ms: now_ms,
+            }
+            s.entries[i] = updated.clone()
+            return updated
+        }
+        i += 1u64
+    }
+    let fresh: EphemeralEntry = EphemeralEntry {
+        peer_id: peer_id.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        clock: 1u64,
+        updated_at_ms: now_ms,
+    }
+    s.entries.push(fresh.clone())
+    fresh
+}
+
+pub fn EphemeralStore.merge(mut s: EphemeralStore, remote: Vec<EphemeralEntry>) -> u64 {
+    let changed: u64 = 0u64
+    for r in remote {
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < s.entries.len() {
+            if s.entries[i].peer_id == r.peer_id && s.entries[i].key == r.key {
+                found = true
+                if eph_wins(r, s.entries[i]) {
+                    s.entries[i] = r.clone()
+                    changed += 1u64
+                }
+                break ()
+            }
+            i += 1u64
+        }
+        if !found {
+            s.entries.push(r.clone())
+            changed += 1u64
+        }
+    }
+    changed
+}
+
+pub fn EphemeralStore.expire(mut s: EphemeralStore, now_ms: u64, ttl_ms: u64) -> u64 {
+    let kept: Vec<EphemeralEntry> = Vec.new<EphemeralEntry>()
+    let removed: u64 = 0u64
+    for e in s.entries {
+        let expired: bool = now_ms > e.updated_at_ms && (now_ms - e.updated_at_ms) > ttl_ms
+        if expired {
+            removed += 1u64
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    s.entries = kept
+    removed
+}
+
+pub fn EphemeralStore.get(
+    s: EphemeralStore,
+    peer_id: str,
+    key: str,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<str> {
+    for e in s.entries {
+        if e.peer_id == peer_id && e.key == key {
+            let expired: bool = now_ms > e.updated_at_ms && (now_ms - e.updated_at_ms) > ttl_ms
+            if expired {
+                return .None
+            }
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn EphemeralStore.active_peers(s: EphemeralStore, now_ms: u64, ttl_ms: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for e in s.entries {
+        let expired: bool = now_ms > e.updated_at_ms && (now_ms - e.updated_at_ms) > ttl_ms
+        if !expired {
+            let seen: bool = false
+            for p in out {
+                if p == e.peer_id { seen = true }
+            }
+            if !seen {
+                out.push(e.peer_id.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Compact binary encoding ("VERE" | v1 | count u32 | entries...).
+pub fn EphemeralStore.encode_binary(s: EphemeralStore) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x56u8) // V
+    b.push_byte(0x45u8) // E
+    b.push_byte(0x52u8) // R
+    b.push_byte(0x45u8) // E
+    b.push_byte(1u8)
+    b.push_u32_le(s.entries.len().to_u32())
+    for e in s.entries {
+        push_str_bin(mut b, e.peer_id)
+        push_str_bin(mut b, e.key)
+        push_str_bin(mut b, e.value)
+        b.push_u64_le(e.clock)
+        b.push_u64_le(e.updated_at_ms)
+    }
+    std.bytes.Bytes.into_vec(b)
+}
+
+pub fn decode_ephemeral_binary(bytes: [u8]) -> Vec<EphemeralEntry> fails { WireCodecError } {
+    if bytes.len() < 9u64 { fail WireCodecError.Truncated }
+    if bytes[0] != 0x56u8 || bytes[1] != 0x45u8 || bytes[2] != 0x52u8 || bytes[3] != 0x45u8 {
+        fail WireCodecError.BadMagic
+    }
+    if bytes[4] != 1u8 { fail WireCodecError.BadVersion }
+    let pos: u64 = 5u64
+    let count: u64 = read_u32_bin(bytes, mut pos)?.to_u64()
+    let out: Vec<EphemeralEntry> = Vec.new<EphemeralEntry>()
+    let i: u64 = 0u64
+    while i < count {
+        let peer_id: str = read_str_bin(bytes, mut pos)?
+        let key: str = read_str_bin(bytes, mut pos)?
+        let value: str = read_str_bin(bytes, mut pos)?
+        let clock: u64 = read_u64_bin(bytes, mut pos)?
+        let updated_at_ms: u64 = read_u64_bin(bytes, mut pos)?
+        out.push(EphemeralEntry {
+            peer_id: peer_id,
+            key: key,
+            value: value,
+            clock: clock,
+            updated_at_ms: updated_at_ms,
+        })
+        i += 1u64
+    }
+    out
+}

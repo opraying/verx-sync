@@ -1,0 +1,241 @@
+namespace bquic_wire
+
+/// What an endpoint does with OBSERVED_ADDRESS frames.
+@derive(Copy, Eq, Show)
+pub enum AddressRole {
+    Sends,
+    Receives,
+    Both,
+}
+
+/// Where a server would rather be reached. An address of zeros is none.
+@derive(Eq)
+pub struct PreferredAddress {
+    pub v4: std.sys.SocketAddr,
+    pub v6: std.sys.SocketAddr,
+    pub cid: ConnectionId,
+    pub reset_token: [u8; 16],
+}
+
+/// Transport parameters: what one side tells the other in the handshake (RFC 9000, section 18.2). `Params {}` is what
+/// holds when nothing is said.
+@derive(Eq)
+pub struct Params {
+    /// Only from a server, as are `retry_scid`, `reset_token` and `preferred_address`.
+    pub original_dcid: Option<ConnectionId> = .None,
+    pub initial_scid: Option<ConnectionId> = .None,
+    pub retry_scid: Option<ConnectionId> = .None,
+    pub reset_token: Option<[u8; 16]> = .None,
+    pub preferred_address: Option<PreferredAddress> = .None,
+    /// Milliseconds. 0 is for ever.
+    pub max_idle_timeout: u64 = 0,
+    pub max_udp_payload_size: u64 = 65_527,
+    pub initial_max_data: u64 = 0,
+    /// For the bidirectional streams that the one who says it opens.
+    pub initial_max_stream_data_bidi_local: u64 = 0,
+    /// For those that the other opens.
+    pub initial_max_stream_data_bidi_remote: u64 = 0,
+    pub initial_max_stream_data_uni: u64 = 0,
+    pub initial_max_streams_bidi: u64 = 0,
+    pub initial_max_streams_uni: u64 = 0,
+    pub ack_delay_exponent: u64 = 3,
+    /// Milliseconds.
+    pub max_ack_delay: u64 = 25,
+    pub disable_active_migration: bool = false,
+    pub active_connection_id_limit: u64 = 2,
+    /// RFC 9221. 0: takes no datagrams.
+    pub max_datagram_frame_size: u64 = 0,
+    /// RFC 9287: takes packets whose fixed bit is 0.
+    pub grease_quic_bit: bool = false,
+    /// draft-ietf-quic-ack-frequency, in microseconds.
+    pub min_ack_delay: Option<u64> = .None,
+    /// draft-ietf-quic-multipath. None: no multipath.
+    pub initial_max_path_id: Option<u32> = .None,
+    /// draft-seemann-quic-address-discovery.
+    pub address_role: Option<AddressRole> = .None,
+    /// iroh's NAT traversal: how many addresses of the peer's it keeps, never 0. None: does not do it.
+    pub nat_traversal: Option<u8> = .None,
+}
+
+// The numbers outside of RFC 9000, as iroh 1.7.0 uses them.
+priv const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20
+priv const INITIAL_MAX_PATH_ID: u64 = 0x3e
+priv const GREASE_QUIC_BIT: u64 = 0x2ab2
+priv const MIN_ACK_DELAY: u64 = 0xff04_de1b
+priv const ADDRESS_ROLE: u64 = 0x9f81_a176
+priv const NAT_TRAVERSAL: u64 = 0x3d7f_9112_0401
+
+/// Reads the peer's transport parameters. Skips those it does not know. `Malformed` also for a value that is not allowed,
+/// for one that comes twice, and for a client that says what only a server may.
+pub fn Params.decode(src: [u8], from_server: bool) -> Params fails { Error } {
+    let p = Params {}
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < src.len() {
+        let id = take_varint(src, mut at)?
+        let len = take_varint(src, mut at)?
+        let from = skip(src, mut at, len)?
+        let bit = known_bit(id)
+        if bit == 0 { continue }
+        if seen & bit != 0 { fail .Malformed }
+        seen = seen | bit
+        if !from_server && id is 0x00 | 0x02 | 0x0d | 0x10 { fail .Malformed }
+        p.take(id, src[from..at])?
+    }
+    if p.min_ack_delay is .Some(least) && least > p.max_ack_delay * 1_000 { fail .Malformed }
+    p
+}
+
+/// A bit of its own for each parameter that `decode` knows, and 0 for the others.
+priv fn known_bit(id: u64) -> u64 {
+    match id {
+        MAX_DATAGRAM_FRAME_SIZE => 1 << 17,
+        INITIAL_MAX_PATH_ID => 1 << 18,
+        GREASE_QUIC_BIT => 1 << 19,
+        MIN_ACK_DELAY => 1 << 20,
+        ADDRESS_ROLE => 1 << 21,
+        NAT_TRAVERSAL => 1 << 22,
+        _ => if id <= 0x10 { 1u64 << id } else { 0 },
+    }
+}
+
+priv fn Params.take(mut p: Params, id: u64, value: [u8]) fails { Error } {
+    match id {
+        0x00 => p.original_dcid = .Some(whole_cid(value)?),
+        0x01 => p.max_idle_timeout = whole_varint(value)?,
+        0x02 => p.reset_token = .Some(whole_token(value)?),
+        0x03 => p.max_udp_payload_size = whole_between(value, 1_200, MAX_VARINT)?,
+        0x04 => p.initial_max_data = whole_varint(value)?,
+        0x05 => p.initial_max_stream_data_bidi_local = whole_varint(value)?,
+        0x06 => p.initial_max_stream_data_bidi_remote = whole_varint(value)?,
+        0x07 => p.initial_max_stream_data_uni = whole_varint(value)?,
+        0x08 => p.initial_max_streams_bidi = whole_between(value, 0, MAX_STREAMS)?,
+        0x09 => p.initial_max_streams_uni = whole_between(value, 0, MAX_STREAMS)?,
+        0x0a => p.ack_delay_exponent = whole_between(value, 0, 20)?,
+        0x0b => p.max_ack_delay = whole_between(value, 0, (1 << 14) - 1)?,
+        0x0c => {
+            if value.len() != 0 { fail .Malformed }
+            p.disable_active_migration = true
+        },
+        0x0d => p.preferred_address = .Some(whole_preferred(value)?),
+        0x0e => p.active_connection_id_limit = whole_between(value, 2, MAX_VARINT)?,
+        0x0f => p.initial_scid = .Some(whole_cid(value)?),
+        0x10 => p.retry_scid = .Some(whole_cid(value)?),
+        MAX_DATAGRAM_FRAME_SIZE => p.max_datagram_frame_size = whole_varint(value)?,
+        INITIAL_MAX_PATH_ID => p.initial_max_path_id = .Some(whole_between(value, 0, 0xffff_ffff)?.to_u32()),
+        GREASE_QUIC_BIT => {
+            if value.len() != 0 { fail .Malformed }
+            p.grease_quic_bit = true
+        },
+        MIN_ACK_DELAY => p.min_ack_delay = .Some(whole_varint(value)?),
+        ADDRESS_ROLE => p.address_role = .Some(match whole_varint(value)? {
+            0 => .Sends,
+            1 => .Receives,
+            2 => .Both,
+            _ => fail .Malformed,
+        }),
+        NAT_TRAVERSAL => {
+            if value.len() != 1 || value[0] == 0 { fail .Malformed }
+            p.nat_traversal = .Some(value[0])
+        },
+        _ => {},
+    }
+}
+
+/// A number that fills all of `value`.
+priv fn whole_varint(value: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    let x = take_varint(value, mut at) catch { _ => fail .Malformed }
+    if at != value.len() { fail .Malformed }
+    x
+}
+
+priv fn whole_between(value: [u8], least: u64, most: u64) -> u64 fails { Error } {
+    let x = whole_varint(value)?
+    if x < least || x > most { fail .Malformed }
+    x
+}
+
+priv fn whole_cid(value: [u8]) -> ConnectionId fails { Error } {
+    if value.len() > MAX_CID_LEN { fail .Malformed }
+    ConnectionId.from_bytes(value)?
+}
+
+priv fn whole_token(value: [u8]) -> [u8; 16] fails { Error } {
+    if value.len() != 16 { fail .Malformed }
+    let token: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut token, value)
+    token
+}
+
+priv fn whole_preferred(value: [u8]) -> PreferredAddress fails { Error } {
+    // 6 bytes for IPv4, 18 for IPv6, 1 for the length of the id, 16 for the token.
+    if value.len() < 41 { fail .Malformed }
+    let at: u64 = 0
+    let v4 = take_addr(value, mut at, false)?
+    let v6 = take_addr(value, mut at, true)?
+    let len = value[at].to_u64()
+    if len == 0 || len > MAX_CID_LEN || value.len() != 41 + len { fail .Malformed }
+    PreferredAddress { v4, v6, cid: ConnectionId.from_bytes(value[25..25 + len])?, reset_token: whole_token(value[25 + len..value.len()])? }
+}
+
+/// Appends the parameters. Leaves out what says no more than silence does.
+pub fn Params.encode(p: Params, mut out: std.bytes.Bytes) {
+    let usual = Params {}
+    if p.original_dcid is .Some(id) { put_param_cid(mut out, 0x00, id) }
+    put_unless(mut out, 0x01, p.max_idle_timeout, usual.max_idle_timeout)
+    if p.reset_token is .Some(token) { put_param(mut out, 0x02, token) }
+    put_unless(mut out, 0x03, p.max_udp_payload_size, usual.max_udp_payload_size)
+    put_unless(mut out, 0x04, p.initial_max_data, usual.initial_max_data)
+    put_unless(mut out, 0x05, p.initial_max_stream_data_bidi_local, usual.initial_max_stream_data_bidi_local)
+    put_unless(mut out, 0x06, p.initial_max_stream_data_bidi_remote, usual.initial_max_stream_data_bidi_remote)
+    put_unless(mut out, 0x07, p.initial_max_stream_data_uni, usual.initial_max_stream_data_uni)
+    put_unless(mut out, 0x08, p.initial_max_streams_bidi, usual.initial_max_streams_bidi)
+    put_unless(mut out, 0x09, p.initial_max_streams_uni, usual.initial_max_streams_uni)
+    put_unless(mut out, 0x0a, p.ack_delay_exponent, usual.ack_delay_exponent)
+    put_unless(mut out, 0x0b, p.max_ack_delay, usual.max_ack_delay)
+    if p.disable_active_migration { put_param(mut out, 0x0c, "") }
+    if p.preferred_address is .Some(there) { put_preferred(mut out, there) }
+    put_unless(mut out, 0x0e, p.active_connection_id_limit, usual.active_connection_id_limit)
+    if p.initial_scid is .Some(id) { put_param_cid(mut out, 0x0f, id) }
+    if p.retry_scid is .Some(id) { put_param_cid(mut out, 0x10, id) }
+    put_unless(mut out, MAX_DATAGRAM_FRAME_SIZE, p.max_datagram_frame_size, usual.max_datagram_frame_size)
+    if p.grease_quic_bit { put_param(mut out, GREASE_QUIC_BIT, "") }
+    if p.min_ack_delay is .Some(least) { put_param_number(mut out, MIN_ACK_DELAY, least) }
+    if p.initial_max_path_id is .Some(max) { put_param_number(mut out, INITIAL_MAX_PATH_ID, max.to_u64()) }
+    if p.address_role is .Some(role) {
+        put_param_number(mut out, ADDRESS_ROLE, match role { .Sends => 0, .Receives => 1, .Both => 2 })
+    }
+    if p.nat_traversal is .Some(most) { put_param(mut out, NAT_TRAVERSAL, [most]) }
+}
+
+priv fn put_param(mut out: std.bytes.Bytes, id: u64, value: [u8]) {
+    put_varint(mut out, id)
+    put_varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+priv fn put_param_number(mut out: std.bytes.Bytes, id: u64, x: u64) {
+    put_varint(mut out, id)
+    put_varint(mut out, varint_len(x))
+    put_varint(mut out, x)
+}
+
+priv fn put_unless(mut out: std.bytes.Bytes, id: u64, x: u64, usual: u64) {
+    if x != usual { put_param_number(mut out, id, x) }
+}
+
+/// An id as a value has the parameter's length in front, which is just how a header has it.
+priv fn put_param_cid(mut out: std.bytes.Bytes, id: u64, cid: ConnectionId) {
+    put_varint(mut out, id)
+    put_cid(mut out, cid)
+}
+
+priv fn put_preferred(mut out: std.bytes.Bytes, there: PreferredAddress) {
+    put_varint(mut out, 0x0d)
+    put_varint(mut out, 41 + there.cid.len())
+    put_ip_port(mut out, there.v4)
+    put_ip_port(mut out, there.v6)
+    put_cid(mut out, there.cid)
+    out.push_bytes(there.reset_token)
+}

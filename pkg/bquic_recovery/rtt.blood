@@ -1,0 +1,39 @@
+namespace bquic_recovery
+
+/// The round trip before any was measured (RFC 9002, section 6.2.2).
+pub const INITIAL_RTT: u64 = 333_000_000
+const GRANULARITY: u64 = 1_000_000
+/// How many round trips after a later packet an earlier one counts as lost (RFC 9002, section 6.1.2).
+pub const TIME_THRESHOLD: f64 = 1.125
+
+/// The round trip as RFC 9002, section 5, estimates it.
+@derive(Copy)
+struct Rtt { latest: u64 = 0, smoothed: u64, variation: u64, least: u64 = NEVER, first_at: u64 = NEVER }
+
+/// `guess`: the round trip until one is measured.
+fn Rtt.new(guess: u64) -> Rtt { Rtt { smoothed: guess, variation: guess / 2 } }
+
+fn Rtt.known(r: Rtt) -> bool { r.first_at != NEVER }
+
+/// `delay`: what the peer says it waited, already held to what it may wait.
+fn Rtt.on_sample(mut r: Rtt, sample: u64, delay: u64, now: u64) {
+    r.latest = sample
+    if !r.known() {
+        r.least = sample
+        r.smoothed = sample
+        r.variation = sample / 2
+        r.first_at = now
+        return
+    }
+    r.least = std.num.min(r.least, sample)
+    let own = if sample >= std.u64.saturating_add(r.least, delay) { sample - delay } else { sample }
+    let off = if r.smoothed > own { r.smoothed - own } else { own - r.smoothed }
+    r.variation = r.variation - r.variation / 4 + off / 4
+    r.smoothed = r.smoothed - r.smoothed / 8 + own / 8
+}
+
+/// The probe timeout without the peer's delay.
+fn Rtt.pto(r: Rtt) -> u64 { r.smoothed + std.num.max(4 * r.variation, GRANULARITY) }
+
+/// How much later than another a packet may arrive before it counts as lost: `part` of a round trip.
+fn Rtt.loss_delay(r: Rtt, part: f64) -> u64 { std.num.max((std.num.max(r.latest, r.smoothed).to_f64() * part).to_u64(), GRANULARITY) }

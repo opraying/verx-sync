@@ -1,0 +1,109 @@
+namespace sync_blob_fs
+
+pub struct BlobStore {
+    pub dir: str
+}
+
+pub fn BlobStore.new(dir: str) -> BlobStore {
+    BlobStore { dir: dir.clone() }
+}
+
+priv fn BlobStore.path_for(store: BlobStore, sha256_hex: str) -> str {
+    "${store.dir}/${sha256_hex}.blob.json"
+}
+
+pub fn BlobStore.ensure_dir(store: BlobStore) needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    std.sys.Fs.make_dir_all(store.dir) catch {
+        e => fail sync_blob.BlobError.Io(std.text.show(e))
+    }
+}
+
+pub fn BlobStore.has(store: BlobStore, sha256_hex: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(store.path_for(sha256_hex)) catch {
+        _ => false
+    }
+}
+
+pub fn BlobStore.put_sealed(store: BlobStore, sealed: sync_blob.SealedBlob) needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    store.ensure_dir()?
+    let p: str = store.path_for(sealed.sha256_hex)
+    let json_text: str = std.json.encode(sealed)
+    let bytes: Vec<u8> = std.bytes.of_str(json_text)
+    let fd: std.os.Fd = std.sys.Fs.open(p, .ReadWriteCreateTrunc) catch {
+        e => fail sync_blob.BlobError.Io(std.text.show(e))
+    }
+    defer {
+        std.sys.Fs.close(move fd) catch { _ => () }
+    }
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        e => fail sync_blob.BlobError.Io(std.text.show(e))
+    }
+}
+
+pub fn BlobStore.get_sealed(store: BlobStore, sha256_hex: str) -> sync_blob.SealedBlob needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    let p: str = store.path_for(sha256_hex)
+    let text: str = std.sys.Fs.read_text(p) catch {
+        _ => fail sync_blob.BlobError.NotFound(sha256_hex.clone())
+    }
+    std.json.decode<sync_blob.SealedBlob>(text) catch {
+        _ => fail sync_blob.BlobError.OpenFailed
+    }
+}
+
+pub fn BlobStore.put(
+    store: BlobStore,
+    workspace_key: [u8; 32],
+    mime: str,
+    plaintext: [u8],
+) -> sync_blob.BlobRef needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    let (bref, sealed) = sync_blob.seal_blob(workspace_key, mime, plaintext)?
+    store.put_sealed(sealed)?
+    bref
+}
+
+pub fn BlobStore.open(
+    store: BlobStore,
+    workspace_key: [u8; 32],
+    bref: sync_blob.BlobRef,
+) -> Vec<u8> needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    let sealed: sync_blob.SealedBlob = store.get_sealed(bref.sha256_hex)?
+    sync_blob.open_blob(workspace_key, bref, sealed)?
+}
+
+pub fn sync_missing_blobs(
+    src: BlobStore,
+    dst: BlobStore,
+    refs: Vec<sync_blob.BlobRef>,
+) -> u64 needs { std.sys.Fs } fails { sync_blob.BlobError } {
+    let transferred: u64 = 0u64
+    for r in refs {
+        if !dst.has(r.sha256_hex) && src.has(r.sha256_hex) {
+            let sealed: sync_blob.SealedBlob = src.get_sealed(r.sha256_hex)?
+            dst.put_sealed(sealed)?
+            transferred += 1u64
+        }
+    }
+    transferred
+}
+
+test "blob_disk_store_and_out_of_band_sync" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("verx-blob-")?
+        defer { std.r#test.TempDir.close(move tmp) catch { _ => () } }
+        let store_a: BlobStore = BlobStore.new("${tmp.path()}/a")
+        let store_b: BlobStore = BlobStore.new("${tmp.path()}/b")
+        let key: [u8; 32] = [7u8; 32]
+        let data: Vec<u8> = std.bytes.of_str("invoice-pdf-binary-content-12345")
+        let bref: sync_blob.BlobRef = store_a.put(key, "application/pdf", data.view_of())?
+        assert(store_a.has(bref.sha256_hex))
+        assert(!store_b.has(bref.sha256_hex))
+
+        let refs: Vec<sync_blob.BlobRef> = Vec.new<sync_blob.BlobRef>()
+        refs.push(bref.clone())
+        let moved: u64 = sync_missing_blobs(store_a, store_b, refs)?
+        assert(moved == 1u64)
+        assert(store_b.has(bref.sha256_hex))
+        let got: Vec<u8> = store_b.open(key, bref)?
+        assert(got == data)
+    }
+}

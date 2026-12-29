@@ -1,0 +1,93 @@
+/// How often each end acknowledges what the other sends (draft-ietf-quic-ack-frequency). The rules for our own ACKs are in
+/// `bquic_recovery.Received`.
+namespace bquic
+
+/// What we ask of the peer's ACKs. The fewer there are, the less both have to do, and the later we learn that something was lost.
+@derive(Copy, Eq, Show)
+pub struct AckFrequency {
+    /// So many packets may come without an ACK. It follows the next one.
+    pub threshold: u64 = 1,
+    /// How long an ACK may wait. No less than the peer is able to, and no more than a round trip, or 25 ms where that is shorter. 0:
+    /// as long as the peer said by itself.
+    pub max_delay_ms: u64 = 0,
+    /// How many packets wide a gap is that is told at once. 0: none is.
+    pub reorder: u64 = 2,
+}
+
+/// Less than this we do not let anybody ask for, in microseconds.
+const LEAST_ACK_DELAY: u64 = 1_000
+/// From here on nothing is a max_ack_delay (RFC 9000, section 18.2), in microseconds.
+priv const ACK_DELAY_END: u64 = 16_384_000
+
+/// A wish of the peer. `delay` in ns.
+@derive(Copy)
+struct Wanted { seq: u64, most: u64, delay: u64, reorder: u64 }
+
+struct Rhythm {
+    /// The peer's newest wish.
+    heard: Option<Wanted> = .None,
+    /// The number of our next one.
+    next: u64 = 0,
+    /// How long the peer lets an ACK wait as far as we know, in ns. 0: as it said at first.
+    known: u64 = 0,
+    /// The delay in a wish that is under way.
+    out: Option<u64> = .None,
+    /// Whether the peer has acknowledged our last wish.
+    settled: bool = false,
+}
+
+/// The peer says how often it wants our ACKs.
+fn Connection.on_ack_frequency(mut c: Connection, seq: u64, most: u64, delay: u64, reorder: u64, now: u64) fails { Violation } {
+    if c.rhythm.heard is .Some(old) && seq <= old.seq { return }
+    if delay < LEAST_ACK_DELAY || delay >= ACK_DELAY_END { fail Violation { code: 0x0a, why: "an ACK delay that we did not offer" } }
+    c.rhythm.heard = .Some(Wanted { seq, most, delay: delay * 1_000, reorder })
+    for w in 0..c.ways.len() { c.heed(w, now) }
+}
+
+/// Way `w` goes by what the peer wants, if it has said so.
+fn Connection.heed(mut c: Connection, w: u64, now: u64) { if c.rhythm.heard is .Some(a) { c.ways[w].nums.got.heed(a.most, a.delay, a.reorder, now) } }
+
+/// Whether the peer takes ACK_FREQUENCY and IMMEDIATE_ACK. Not known before the handshake is complete, so neither goes in 0-RTT.
+fn Connection.takes_wishes(c: Connection) -> bool { c.tls_done && c.peer.min_ack_delay is .Some(_) }
+
+/// How long the peer may let an ACK wait: while a wish is under way, the longer of both.
+fn Connection.peer_delay(c: Connection) -> u64 {
+    let known = if c.rhythm.known > 0 { c.rhythm.known } else { c.peer.max_ack_delay * MS }
+    std.num.max(known, c.rhythm.out ?? 0)
+}
+
+priv fn Connection.spread_delay(mut c: Connection) {
+    let delay = c.peer_delay()
+    for w in mut c.ways { w.net.peer_ack_delay(delay) }
+}
+
+/// Asks the peer for what the application wants, at first and when the round trip has made a fifth of difference, as noq does.
+fn Connection.ask_for_acks(mut c: Connection) {
+    let .Some(want) = c.config.ack_frequency else { return }
+    if !c.takes_wishes() || c.rhythm.out is .Some(_) { return }
+    let own = if want.max_delay_ms > 0 { std.num.min(want.max_delay_ms, ACK_DELAY_END / 1_000 - 1) } else { c.peer.max_ack_delay } * MS
+    let most = std.num.max(c.ways[c.chief()].net.stats().smoothed_rtt, 25 * MS)
+    let delay = std.num.max(std.num.min(own, most), (c.peer.min_ack_delay ?? 0) * 1_000)
+    let known = c.peer_delay()
+    if c.rhythm.settled && 5 * (std.num.max(delay, known) - std.num.min(delay, known)) <= known { return }
+    c.rhythm.out = .Some(delay)
+    c.rhythm.settled = false
+    c.owe(.AckFrequency { seq: c.rhythm.next, delay })
+    c.rhythm.next += 1
+    c.spread_delay()
+}
+
+/// The peer has our wish.
+fn Connection.wish_arrived(mut c: Connection, delay: u64) {
+    c.rhythm.known = delay
+    c.rhythm.out = .None
+    c.rhythm.settled = true
+    c.spread_delay()
+}
+
+/// Or it may not have it: then it is asked anew.
+fn Connection.wish_lost(mut c: Connection, delay: u64) {
+    c.rhythm.known = std.num.max(c.peer_delay(), delay)
+    c.rhythm.out = .None
+    c.ask_for_acks()
+}

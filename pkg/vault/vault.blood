@@ -1,0 +1,613 @@
+namespace sync_vault
+
+@derive(Eq, Show)
+pub enum VaultError {
+    Io(str)
+    Decode(str)
+    Crypto(str)
+    License(sync_license.LicenseError)
+    Blob(sync_blob.BlobError)
+    Transport(sync_transport.TransportError)
+    Gateway(sync_gateway.GatewayError)
+    Issuer(sync_issuer.IssueError)
+    Projection(sync_projection.ProjectionError)
+    Assert(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VaultEnvelope {
+    pub workspace_id: str
+    pub doc_id: str
+    pub key_epoch: u64
+    pub author_agent: u32
+    pub from_seq: u64
+    pub to_seq: u64
+    pub op_count: u64
+    pub nonce_hex: str
+    pub ciphertext_hex: str
+}
+
+/// Epoch-wrapped workspace root key for a single active device seat.
+@derive(Eq, Show, std.Json)
+pub struct WrappedEpochKey {
+    pub epoch: u64
+    pub recipient_pubkey_hex: str
+    pub nonce_hex: str
+    pub wrapped_key_hex: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DocIndex {
+    pub doc_ids: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VaultSyncBundle {
+    pub batches: Vec<sync_state.StateOpBatch>
+}
+
+/// Derive a dedicated 256-bit E2EE key for `(workspace_id, doc_id, key_epoch)`.
+pub fn derive_doc_key_epoch(root_key: [u8; 32], workspace_id: str, doc_id: str, key_epoch: u64) -> [u8; 32] {
+    let info: Vec<u8> = std.bytes.of_str("verx-doc-key-v2|${workspace_id}|${doc_id}|ep:${key_epoch}")
+    std.crypto.hmac_sha256(root_key[..], info.view_of())
+}
+
+/// Epoch-1 helper kept for backwards compatibility.
+pub fn derive_doc_key(root_key: [u8; 32], workspace_id: str, doc_id: str) -> [u8; 32] {
+    derive_doc_key_epoch(root_key, workspace_id, doc_id, 1u64)
+}
+
+priv fn doc_nonce(doc_id: str, key_epoch: u64, author_agent: u32, from_seq: u64, to_seq: u64) -> [u8; 12] {
+    let info: Vec<u8> = std.bytes.of_str("verx-doc-nonce-v2|${doc_id}|ep:${key_epoch}|${author_agent}|${from_seq}|${to_seq}")
+    let h: [u8; 32] = std.crypto.sha256(info.view_of())
+    let n: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        n[i] = h[i]
+        i += 1u64
+    }
+    n
+}
+
+/// Derive a per-device KEK for wrapping a rotated epoch root key to an active seat.
+priv fn derive_device_wrap_kek(workspace_id: str, device_pubkey_hex: str, epoch: u64) -> [u8; 32] {
+    let seed: Vec<u8> = std.bytes.of_str("verx-seat-kek-v1|${workspace_id}|${device_pubkey_hex}|ep:${epoch}")
+    std.crypto.sha256(seed.view_of())
+}
+
+priv fn wrap_nonce(workspace_id: str, device_pubkey_hex: str, epoch: u64) -> [u8; 12] {
+    let info: Vec<u8> = std.bytes.of_str("verx-wrap-nonce-v1|${workspace_id}|${device_pubkey_hex}|ep:${epoch}")
+    let h: [u8; 32] = std.crypto.sha256(info.view_of())
+    let n: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        n[i] = h[i]
+        i += 1u64
+    }
+    n
+}
+
+/// Rotate the workspace root key to `new_epoch` after device revocation, and wrap the new
+/// 256-bit epoch root key ONLY for `remaining_seat_pubkeys` (revoked devices are excluded).
+pub fn rotate_workspace_key(
+    prev_root_key: [u8; 32],
+    workspace_id: str,
+    new_epoch: u64,
+    remaining_seat_pubkeys: Vec<str>,
+) -> ([u8; 32], Vec<WrappedEpochKey>) fails { VaultError } {
+    let rot_info: Vec<u8> = std.bytes.of_str("verx-ws-rotate-v1|${workspace_id}|ep:${new_epoch}")
+    let new_root_key: [u8; 32] = std.crypto.hmac_sha256(prev_root_key[..], rot_info.view_of())
+    let wrapped: Vec<WrappedEpochKey> = Vec.new<WrappedEpochKey>()
+    for pk in remaining_seat_pubkeys {
+        let kek: [u8; 32] = derive_device_wrap_kek(workspace_id.clone(), pk.clone(), new_epoch)
+        let nonce: [u8; 12] = wrap_nonce(workspace_id.clone(), pk.clone(), new_epoch)
+        let aad: Vec<u8> = std.bytes.of_str("${workspace_id}|${pk}|ep:${new_epoch}")
+        let ct: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.crypto.chacha20_poly1305_seal(kek, nonce, aad.view_of(), new_root_key[..], mut ct) catch {
+            _ => fail VaultError.Crypto("wrap epoch key failed")
+        }
+        wrapped.push(WrappedEpochKey {
+            epoch: new_epoch,
+            recipient_pubkey_hex: pk.clone(),
+            nonce_hex: std.enc.hex_str(nonce[..]),
+            wrapped_key_hex: std.enc.hex_str(ct.view_of()),
+        })
+    }
+    (new_root_key, wrapped)
+}
+
+/// Unwrap an epoch root key for `my_device_pubkey_hex`. Fails for revoked/excluded devices.
+pub fn unwrap_epoch_key(
+    wrapped_list: Vec<WrappedEpochKey>,
+    workspace_id: str,
+    my_device_pubkey_hex: str,
+) -> [u8; 32] fails { VaultError } {
+    for w in wrapped_list {
+        if w.recipient_pubkey_hex == my_device_pubkey_hex {
+            let kek: [u8; 32] = derive_device_wrap_kek(workspace_id.clone(), my_device_pubkey_hex.clone(), w.epoch)
+            let nvec: Vec<u8> = std.enc.hex_decode_vec(w.nonce_hex) catch {
+                _ => fail VaultError.Crypto("bad wrap nonce hex")
+            }
+            if nvec.len() != 12u64 { fail VaultError.Crypto("bad wrap nonce len") }
+            let nonce: [u8; 12] = [0u8; 12]
+            let i: u64 = 0u64
+            while i < 12u64 {
+                nonce[i] = nvec[i]
+                i += 1u64
+            }
+            let ct: Vec<u8> = std.enc.hex_decode_vec(w.wrapped_key_hex) catch {
+                _ => fail VaultError.Crypto("bad wrapped key hex")
+            }
+            let aad: Vec<u8> = std.bytes.of_str("${workspace_id}|${my_device_pubkey_hex}|ep:${w.epoch}")
+            let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+            std.crypto.chacha20_poly1305_open(kek, nonce, aad.view_of(), ct.view_of(), mut plain) catch {
+                _ => fail VaultError.Crypto("unwrap epoch key auth failed")
+            }
+            let pvec: Vec<u8> = std.bytes.Bytes.into_vec(plain)
+            if pvec.len() != 32u64 { fail VaultError.Crypto("bad unwrapped key len") }
+            let out: [u8; 32] = [0u8; 32]
+            let j: u64 = 0u64
+            while j < 32u64 {
+                out[j] = pvec[j]
+                j += 1u64
+            }
+            return out
+        }
+    }
+    fail VaultError.Crypto("no wrapped epoch key for device ${my_device_pubkey_hex}")
+}
+
+/// Seal a doc's ops using compact binary "FIBW" wire framing + epoch-tagged ChaCha20-Poly1305 AEAD.
+pub fn seal_doc_ops_epoch(
+    root_key: [u8; 32],
+    workspace_id: str,
+    doc_id: str,
+    key_epoch: u64,
+    author_agent: u32,
+    ops: Vec<sync_state.StateOp>,
+) -> VaultEnvelope fails { VaultError } {
+    let from_seq: u64 = 0u64
+    let to_seq: u64 = 0u64
+    let sv: sync_core.StateVector = sync_core.StateVector.new()
+    for op in ops {
+        sv.observe(op.agent_id, op.seq)
+        if from_seq == 0u64 || op.seq < from_seq { from_seq = op.seq }
+        if op.seq > to_seq { to_seq = op.seq }
+    }
+    let key: [u8; 32] = derive_doc_key_epoch(root_key, workspace_id, doc_id, key_epoch)
+    let nonce: [u8; 12] = doc_nonce(doc_id, key_epoch, author_agent, from_seq, to_seq)
+    let plain: Vec<u8> = sync_state.encode_state_batch_binary(doc_id.clone(), sv, ops.clone())
+    let aad: Vec<u8> = std.bytes.of_str("${workspace_id}|${doc_id}|ep:${key_epoch}")
+    let ct: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), plain.view_of(), mut ct) catch {
+        _ => fail VaultError.Crypto("seal_doc_ops_epoch failed")
+    }
+    VaultEnvelope {
+        workspace_id: workspace_id.clone(),
+        doc_id: doc_id.clone(),
+        key_epoch: key_epoch,
+        author_agent: author_agent,
+        from_seq: from_seq,
+        to_seq: to_seq,
+        op_count: ops.len(),
+        nonce_hex: std.enc.hex_str(nonce[..]),
+        ciphertext_hex: std.enc.hex_str(ct.view_of()),
+    }
+}
+
+pub fn seal_doc_ops(
+    root_key: [u8; 32],
+    workspace_id: str,
+    doc_id: str,
+    author_agent: u32,
+    ops: Vec<sync_state.StateOp>,
+) -> VaultEnvelope fails { VaultError } {
+    seal_doc_ops_epoch(root_key, workspace_id, doc_id, 1u64, author_agent, ops)?
+}
+
+/// Open an epoch-tagged binary "FIBW" VaultEnvelope.
+pub fn open_doc_ops_epoch(
+    root_key: [u8; 32],
+    env: VaultEnvelope,
+) -> Vec<sync_state.StateOp> fails { VaultError } {
+    let key: [u8; 32] = derive_doc_key_epoch(root_key, env.workspace_id, env.doc_id, env.key_epoch)
+    let nvec: Vec<u8> = std.enc.hex_decode_vec(env.nonce_hex) catch {
+        _ => fail VaultError.Crypto("bad nonce hex")
+    }
+    if nvec.len() != 12u64 {
+        fail VaultError.Crypto("bad nonce len")
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce[i] = nvec[i]
+        i += 1u64
+    }
+    let ct: Vec<u8> = std.enc.hex_decode_vec(env.ciphertext_hex) catch {
+        _ => fail VaultError.Crypto("bad ct hex")
+    }
+    let aad: Vec<u8> = std.bytes.of_str("${env.workspace_id}|${env.doc_id}|ep:${env.key_epoch}")
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, aad.view_of(), ct.view_of(), mut plain) catch {
+        _ => fail VaultError.Crypto("open_doc_ops_epoch auth failed")
+    }
+    let (_did, _sv, ops) = sync_state.decode_state_batch_binary(plain.view_of()) catch {
+        _ => fail VaultError.Decode("bad binary StateOpBatch")
+    }
+    ops
+}
+
+pub fn open_doc_ops(
+    root_key: [u8; 32],
+    env: VaultEnvelope,
+) -> Vec<sync_state.StateOp> fails { VaultError } {
+    open_doc_ops_epoch(root_key, env)?
+}
+
+/// Compact binary multi-doc sync bundle: "VXVB" | v1 | count u32 | (len u32 | "VXSW"/"FIBW" bytes)...
+pub fn encode_vault_bundle_binary(bundle: VaultSyncBundle) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x56u8) // V
+    out.push_byte(0x58u8) // X
+    out.push_byte(0x56u8) // V
+    out.push_byte(0x42u8) // B
+    out.push_byte(1u8)
+    out.push_u32_le(bundle.batches.len().to_u32())
+    for batch in bundle.batches {
+        let sv: sync_core.StateVector = sync_core.StateVector.new()
+        for op in batch.ops { sv.observe(op.agent_id, op.seq) }
+        let frame: Vec<u8> = sync_state.encode_state_batch_binary(batch.doc_id, sv, batch.ops)
+        out.push_u32_le(frame.len().to_u32())
+        out.push_bytes(frame)
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+pub fn decode_vault_bundle_binary(bytes: [u8]) -> VaultSyncBundle fails { VaultError } {
+    if bytes.len() < 9u64 { fail VaultError.Decode("truncated VXVB bundle") }
+    if bytes[0] != 0x56u8 || bytes[1] != 0x58u8 || bytes[2] != 0x56u8 || bytes[3] != 0x42u8 || bytes[4] != 1u8 {
+        fail VaultError.Decode("bad VXVB magic/version")
+    }
+    let pos: u64 = 5u64
+    let count: u64 = (sync_state.read_u32_bin(bytes, mut pos) catch { _ => fail VaultError.Decode("bad count") }).to_u64()
+    let batches: Vec<sync_state.StateOpBatch> = Vec.new<sync_state.StateOpBatch>()
+    let i: u64 = 0u64
+    while i < count {
+        let flen: u64 = (sync_state.read_u32_bin(bytes, mut pos) catch { _ => fail VaultError.Decode("bad flen") }).to_u64()
+        if pos + flen > bytes.len() { fail VaultError.Decode("truncated VXVB frame") }
+        let (doc_id, _sv, ops) = sync_state.decode_state_batch_binary(bytes[pos..(pos + flen)]) catch {
+            _ => fail VaultError.Decode("bad VXSW frame inside VXVB")
+        }
+        pos += flen
+        batches.push(sync_state.StateOpBatch { doc_id: doc_id, ops: ops })
+        i += 1u64
+    }
+    VaultSyncBundle { batches: batches }
+}
+
+priv fn safe_doc_filename(doc_id: str) -> str {
+    std.enc.hex_str(std.bytes.of_str(doc_id).view_of())
+}
+
+priv fn write_file_text(path: str, content: str) needs { std.sys.Fs } fails { VaultError } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch {
+        e => fail VaultError.Io(std.text.show(e))
+    }
+    defer {
+        std.sys.Fs.close(move fd) catch { _ => () }
+    }
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        e => fail VaultError.Io(std.text.show(e))
+    }
+}
+
+/// Multi-doc local-first vault managing independent CRDT docs, epoch-tagged per-doc E2EE keys,
+/// WAL + shallow snapshot compaction, restart reload, and out-of-band E2EE BlobStore.
+pub struct DocVault {
+    pub dir: str
+    pub workspace_id: str
+    pub root_key: [u8; 32]
+    pub key_epoch: u64
+    pub identity: sync_license.DeviceIdentity
+    pub seats: sync_license.SeatGuard
+    pub blobs: sync_blob_fs.BlobStore
+    pub docs: Map<str, sync_state.StateDoc>
+}
+
+pub fn DocVault.open(
+    dir: str,
+    workspace_id: str,
+    root_key: [u8; 32],
+    move identity: sync_license.DeviceIdentity,
+    cert: sync_license.LicenseCert,
+    trusted_issuer_pubkey: [u8; 32],
+    now_ms: u64,
+) -> DocVault needs { std.sys.Fs } fails { VaultError } {
+    let seats: sync_license.SeatGuard = sync_license.SeatGuard.new(cert, trusted_issuer_pubkey)
+    seats.admit(identity.pubkey_hex, now_ms) catch { e => fail VaultError.License(e) }
+
+    std.sys.Fs.make_dir_all("${dir}/docs") catch { e => fail VaultError.Io(std.text.show(e)) }
+    std.sys.Fs.make_dir_all("${dir}/blobs") catch { e => fail VaultError.Io(std.text.show(e)) }
+
+    let agent_id: u32 = identity.agent_id
+    let docs: Map<str, sync_state.StateDoc> = Map.new<str, sync_state.StateDoc>()
+    let idx_path: str = "${dir}/docs/index.json"
+    let has_idx: bool = std.sys.Fs.exists(idx_path) catch { _ => false }
+    if has_idx {
+        let idx_text: str = std.sys.Fs.read_text(idx_path) catch { _ => fail VaultError.Io("failed to read index.json") }
+        let idx: DocIndex = std.json.decode<DocIndex>(idx_text) catch { _ => fail VaultError.Decode("bad index.json") }
+        for did in idx.doc_ids {
+            let safe: str = safe_doc_filename(did)
+            let shallow_path: str = "${dir}/docs/${safe}.shallow.json"
+            let snap_path: str = "${dir}/docs/${safe}.snap.json"
+            let wal_path: str = "${dir}/docs/${safe}.wal.jsonl"
+            let doc: sync_state.StateDoc = if (std.sys.Fs.exists(shallow_path) catch { _ => false }) {
+                let stxt: str = std.sys.Fs.read_text(shallow_path) catch { _ => fail VaultError.Io("failed to read shallow snapshot") }
+                let sh: sync_state.ShallowSnapshot = std.json.decode<sync_state.ShallowSnapshot>(stxt) catch {
+                    _ => fail VaultError.Decode("bad shallow snap for ${did}")
+                }
+                sync_state.StateDoc.from_shallow_snapshot(sh, agent_id)
+            } else if (std.sys.Fs.exists(snap_path) catch { _ => false }) {
+                let stxt: str = std.sys.Fs.read_text(snap_path) catch { _ => fail VaultError.Io("failed to read snapshot") }
+                let snap: sync_state.StateSnapshot = std.json.decode<sync_state.StateSnapshot>(stxt) catch {
+                    _ => fail VaultError.Decode("bad snap for ${did}")
+                }
+                sync_state.StateDoc.from_snapshot(snap, agent_id)
+            } else {
+                sync_state.StateDoc.new(did.clone(), agent_id)
+            }
+            if (std.sys.Fs.exists(wal_path) catch { _ => false }) {
+                let wtxt: str = std.sys.Fs.read_text(wal_path) catch { _ => fail VaultError.Io("failed to read wal") }
+                let wal_ops: Vec<sync_state.StateOp> = Vec.new<sync_state.StateOp>()
+                for line in wtxt.lines() {
+                    let trimmed: str = line.trim()
+                    if trimmed != "" {
+                        let op: sync_state.StateOp = std.json.decode<sync_state.StateOp>(trimmed) catch {
+                            _ => fail VaultError.Decode("bad wal line for ${did}")
+                        }
+                        wal_ops.push(move op)
+                    }
+                }
+                let _ = doc.apply_remote_ops(wal_ops)
+                doc.next_seq = doc.sv.get(agent_id)
+                doc.events.clear()
+            }
+            docs.insert(did.clone(), move doc)
+        }
+    }
+
+    DocVault {
+        dir: dir.clone(),
+        workspace_id: workspace_id.clone(),
+        root_key: root_key,
+        key_epoch: 1u64,
+        identity: move identity,
+        seats: move seats,
+        blobs: sync_blob_fs.BlobStore.new("${dir}/blobs"),
+        docs: move docs,
+    }
+}
+
+pub fn DocVault.get_or_create(mut v: DocVault, doc_id: str) -> sync_state.StateDoc {
+    match v.docs.lookup(doc_id.clone()) {
+        .Some(d) => d,
+        .None => {
+            let fresh: sync_state.StateDoc = sync_state.StateDoc.new(doc_id.clone(), v.identity.agent_id)
+            v.docs.insert(doc_id.clone(), fresh.clone())
+            fresh
+        }
+    }
+}
+
+pub fn DocVault.put_doc(mut v: DocVault, move doc: sync_state.StateDoc) {
+    let id: str = doc.doc_id.clone()
+    v.docs.insert(move id, move doc)
+}
+
+pub fn DocVault.doc_ids(v: DocVault) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for k in v.docs.keys_view() {
+        out.push(k.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn DocVault.save_index(v: DocVault) needs { std.sys.Fs } fails { VaultError } {
+    let ids: Vec<str> = v.doc_ids()
+    let txt: str = std.json.encode(DocIndex { doc_ids: ids })
+    write_file_text("${v.dir}/docs/index.json", txt)?
+}
+
+pub fn DocVault.save_doc(v: DocVault, doc_id: str) needs { std.sys.Fs } fails { VaultError } {
+    match v.docs.lookup(doc_id.clone()) {
+        .Some(d) => {
+            let safe: str = safe_doc_filename(doc_id)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for op in d.ops {
+                buf.push_str(std.json.encode(op))
+                buf.push_byte(10u8)
+            }
+            let fd: std.os.Fd = std.sys.Fs.open("${v.dir}/docs/${safe}.wal.jsonl", .ReadWriteCreateTrunc) catch {
+                e => fail VaultError.Io(std.text.show(e))
+            }
+            defer {
+                std.sys.Fs.close(move fd) catch { _ => () }
+            }
+            std.sys.Fs.write_all(fd, buf.view_of()) catch {
+                e => fail VaultError.Io(std.text.show(e))
+            }
+            v.save_index()?
+        }
+        .None => (),
+    }
+}
+
+/// Compact a doc into a full snapshot file and truncate its WAL.
+pub fn DocVault.compact_doc(v: DocVault, doc_id: str) needs { std.sys.Fs } fails { VaultError } {
+    match v.docs.lookup(doc_id.clone()) {
+        .Some(d) => {
+            let safe: str = safe_doc_filename(doc_id)
+            let snap_txt: str = std.json.encode(d.snapshot())
+            write_file_text("${v.dir}/docs/${safe}.snap.json", snap_txt)?
+            write_file_text("${v.dir}/docs/${safe}.wal.jsonl", "")?
+            v.save_index()?
+        }
+        .None => (),
+    }
+}
+
+/// State-based shallow snapshot compaction (Loro-style boundary header):
+/// persists minimal checkpoint + `shallow_since_sv` + `frontier`, truncates WAL, and survives full restart reload.
+pub fn DocVault.compact_doc_shallow(mut v: DocVault, doc_id: str) -> sync_state.ShallowSnapshot needs { std.sys.Fs } fails { VaultError } {
+    match v.docs.lookup(doc_id.clone()) {
+        .Some(d) => {
+            let sh: sync_state.ShallowSnapshot = d.compact_shallow()
+            let safe: str = safe_doc_filename(doc_id.clone())
+            write_file_text("${v.dir}/docs/${safe}.shallow.json", std.json.encode(sh.clone()))?
+            write_file_text("${v.dir}/docs/${safe}.wal.jsonl", "")?
+            // Update in-memory doc to reflect compacted shallow boundary
+            let compacted_doc: sync_state.StateDoc = sync_state.StateDoc.from_shallow_snapshot(sh.clone(), v.identity.agent_id)
+            v.docs.insert(doc_id.clone(), move compacted_doc)
+            v.save_index()?
+            sh
+        }
+        .None => fail VaultError.Assert("compact_doc_shallow: unknown doc ${doc_id}"),
+    }
+}
+
+pub fn DocVault.save_all(v: DocVault) needs { std.sys.Fs } fails { VaultError } {
+    for did in v.doc_ids() {
+        v.save_doc(did)?
+    }
+}
+
+pub fn DocVault.all_blob_refs(v: DocVault) -> Vec<sync_blob.BlobRef> {
+    let out: Vec<sync_blob.BlobRef> = Vec.new<sync_blob.BlobRef>()
+    for did in v.doc_ids() {
+        match v.docs.lookup(did) {
+            .Some(d) => {
+                for b in d.blobs {
+                    out.push(b.clone())
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn DocVault.export_bundle(v: DocVault) -> VaultSyncBundle {
+    let batches: Vec<sync_state.StateOpBatch> = Vec.new<sync_state.StateOpBatch>()
+    for did in v.doc_ids() {
+        match v.docs.lookup(did.clone()) {
+            .Some(d) => {
+                batches.push(sync_state.StateOpBatch {
+                    doc_id: did.clone(),
+                    ops: d.ops.clone(),
+                })
+            }
+            .None => (),
+        }
+    }
+    VaultSyncBundle { batches: batches }
+}
+
+pub fn DocVault.apply_bundle(mut v: DocVault, bundle: VaultSyncBundle) -> u64 {
+    let total: u64 = 0u64
+    for batch in bundle.batches {
+        let d: sync_state.StateDoc = v.get_or_create(batch.doc_id.clone())
+        let applied: u64 = d.apply_remote_ops(batch.ops)
+        total += applied
+        v.put_doc(move d)
+    }
+    total
+}
+
+/// Blind cloud store for multi-doc encrypted envelopes + offline seat enforcement.
+pub struct BlindVaultCloud {
+    pub workspace_id: str
+    pub seats: sync_license.SeatGuard
+    pub envelopes: Vec<VaultEnvelope>
+}
+
+pub fn BlindVaultCloud.new(
+    workspace_id: str,
+    cert: sync_license.LicenseCert,
+    trusted_issuer_pubkey: [u8; 32],
+) -> BlindVaultCloud {
+    BlindVaultCloud {
+        workspace_id: workspace_id.clone(),
+        seats: sync_license.SeatGuard.new(cert, trusted_issuer_pubkey),
+        envelopes: Vec.new<VaultEnvelope>(),
+    }
+}
+
+pub fn BlindVaultCloud.push(
+    mut cloud: BlindVaultCloud,
+    device_pubkey_hex: str,
+    now_ms: u64,
+    env: VaultEnvelope,
+) fails { VaultError } {
+    cloud.seats.admit(device_pubkey_hex, now_ms) catch { e => fail VaultError.License(e) }
+    cloud.envelopes.push(env.clone())
+}
+
+pub fn BlindVaultCloud.pull(
+    mut cloud: BlindVaultCloud,
+    device_pubkey_hex: str,
+    now_ms: u64,
+) -> Vec<VaultEnvelope> fails { VaultError } {
+    cloud.seats.admit(device_pubkey_hex, now_ms) catch { e => fail VaultError.License(e) }
+    cloud.envelopes.clone()
+}
+
+/// Host-delegated bidirectional multi-doc binary sync over `sync_transport.Link` (zero direct bquic/UDP calls!).
+/// Works identically over `Link.Memory`, `sync_transport_bquic.QuicBquic`, or any Apple/Android/Web host layer.
+pub fn sync_vaults_over_link(
+    mut vault_a: DocVault,
+    mut vault_b: DocVault,
+    target: sync_transport.Target,
+) -> (str, u64, u64, u64) needs { sync_transport.Link, std.sys.Fs } fails { VaultError } {
+    let cli: sync_transport.ConnId = sync_transport.Link.dial(target) catch { e => fail VaultError.Transport(e) }
+    let srv: sync_transport.ConnId = sync_transport.Link.accept() catch { e => fail VaultError.Transport(e) }
+    let peer_pk: str = sync_transport.Link.peer_key(cli) catch { e => fail VaultError.Transport(e) }
+
+    // A -> B (compact binary VXVB/FIBW wire frame)
+    let req_bin: Vec<u8> = encode_vault_bundle_binary(vault_a.export_bundle())
+    sync_transport.Link.send(cli, req_bin) catch { e => fail VaultError.Transport(e) }
+    let got_req: Vec<u8> = sync_transport.Link.recv(srv) catch { e => fail VaultError.Transport(e) }
+    let in_bundle: VaultSyncBundle = decode_vault_bundle_binary(got_req.view_of())?
+    let b_applied: u64 = vault_b.apply_bundle(in_bundle)
+
+    // B -> A (compact binary VXVB/FIBW wire frame)
+    let resp_bin: Vec<u8> = encode_vault_bundle_binary(vault_b.export_bundle())
+    sync_transport.Link.send(srv, resp_bin) catch { e => fail VaultError.Transport(e) }
+    let got_resp: Vec<u8> = sync_transport.Link.recv(cli) catch { e => fail VaultError.Transport(e) }
+    let resp_bundle: VaultSyncBundle = decode_vault_bundle_binary(got_resp.view_of())?
+    let a_applied: u64 = vault_a.apply_bundle(resp_bundle)
+
+    sync_transport.Link.close(cli)
+    sync_transport.Link.close(srv)
+
+    // Out-of-band E2EE BlobStore sync for all referenced attachments
+    let refs_a: Vec<sync_blob.BlobRef> = vault_a.all_blob_refs()
+    let refs_b: Vec<sync_blob.BlobRef> = vault_b.all_blob_refs()
+    let m1: u64 = sync_blob_fs.sync_missing_blobs(vault_a.blobs, vault_b.blobs, refs_a) catch { e => fail VaultError.Blob(e) }
+    let m2: u64 = sync_blob_fs.sync_missing_blobs(vault_b.blobs, vault_a.blobs, refs_b) catch { e => fail VaultError.Blob(e) }
+    (peer_pk, b_applied, a_applied, m1 + m2)
+}
+
+/// Thin wrapper running `sync_vaults_over_link` over REAL bquic QUIC v1 + OpenSSL TLS 1.3 RFC 7250 Ed25519 UDP.
+pub fn sync_vaults_over_bquic_udp(
+    mut vault_a: DocVault,
+    mut vault_b: DocVault,
+) -> (str, u64, u64, u64) needs { bquic_native.Native, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { VaultError } {
+    let seed_a: [u8; 32] = vault_a.identity.seed
+    let seed_b: [u8; 32] = vault_b.identity.seed
+    provide { sync_transport_bquic.QuicBquic(seed_a, seed_b, "verx-vault/2") } {
+        let (_pk, b_app, a_app, blobs) = sync_vaults_over_link(mut vault_a, mut vault_b, .Direct("127.0.0.1:0"))?
+        ("verx-vault/2", b_app, a_app, blobs)
+    }
+}

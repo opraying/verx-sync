@@ -1,0 +1,503 @@
+/// sync_issuer — Unified Entitlement Issuer & 2-seat SeatRegistry (caps: []).
+namespace sync_issuer
+
+pub const THIRTY_DAYS_MS: u64 = 2_592_000_000u64
+pub const ONE_DAY_MS: u64 = 86_400_000u64
+pub const SEVEN_DAYS_MS: u64 = 604_800_000u64
+
+@derive(Eq, Show, std.Json)
+pub struct SeatRecord {
+    pub device_pubkey: str
+    pub device_name: str
+    pub device_key_alg: sync_entitle.DeviceKeyAlg
+    pub registered_at_ms: u64
+    pub last_seen_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwapEvent {
+    pub at_ms: u64
+    pub removed_device: str
+    pub added_device: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoreKit2Claims {
+    pub account_id: str
+    pub product_id: str
+    pub original_transaction_id: str
+    pub expires_date_ms: u64
+    pub environment: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IssueError {
+    InvalidLicenseCode(str)
+    InvalidSession(str)
+    InvalidStoreKitJws(str)
+    AccountNotFound(str)
+    SeatLimit { max_seats: u64, active_seats: Vec<SeatRecord> }
+    SeatNotFound(str)
+    DeviceRevoked(str)
+    SwapCooldown { next_allowed_ms: u64 }
+    SwapQuotaExceeded { max_swaps: u64, window_ms: u64 }
+    DecodeError(str)
+}
+
+/// Persisted per-account seat registry enforcing `max_seats` on registered device pubkeys.
+@derive(Eq, Show, std.Json)
+pub struct SeatRegistry {
+    pub account_id: str
+    pub workspace_id: str
+    pub plan: str
+    pub features: Vec<str>
+    pub max_seats: u64
+    pub seat_epoch: u64
+    pub seats: Vec<SeatRecord>
+    pub revoked_devices: Vec<str>
+    pub swap_history: Vec<SwapEvent>
+    pub max_swaps_per_window: u64
+    pub swap_window_ms: u64
+    pub swap_cooldown_ms: u64
+}
+
+pub fn SeatRegistry.new(
+    account_id: str,
+    workspace_id: str,
+    plan: str,
+    features: Vec<str>,
+    max_seats: u64,
+) -> SeatRegistry {
+    SeatRegistry {
+        account_id: account_id.clone(),
+        workspace_id: workspace_id.clone(),
+        plan: plan.clone(),
+        features: features.clone(),
+        max_seats: max_seats,
+        seat_epoch: 1u64,
+        seats: Vec.new<SeatRecord>(),
+        revoked_devices: Vec.new<str>(),
+        swap_history: Vec.new<SwapEvent>(),
+        max_swaps_per_window: 2u64,
+        swap_window_ms: THIRTY_DAYS_MS,
+        swap_cooldown_ms: ONE_DAY_MS,
+    }
+}
+
+pub fn SeatRegistry.to_json(r: SeatRegistry) -> str {
+    std.json.encode(r)
+}
+
+pub fn SeatRegistry.from_json(raw: str) -> SeatRegistry fails { IssueError } {
+    std.json.decode<SeatRegistry>(raw) catch {
+        _ => fail IssueError.DecodeError("invalid SeatRegistry JSON")
+    }
+}
+
+pub fn SeatRegistry.is_revoked(r: SeatRegistry, device_pubkey: str) -> bool {
+    for d in r.revoked_devices {
+        if d == device_pubkey { return true }
+    }
+    false
+}
+
+pub fn SeatRegistry.is_seated(r: SeatRegistry, device_pubkey: str) -> bool {
+    for s in r.seats {
+        if s.device_pubkey == device_pubkey { return true }
+    }
+    false
+}
+
+pub fn SeatRegistry.active_pubkeys(r: SeatRegistry) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for s in r.seats {
+        out.push(s.device_pubkey.clone())
+    }
+    out
+}
+
+/// Register a device seat or refresh an already-seated device's `last_seen_ms`.
+/// Rejects revoked devices and rejects device #3 with `IssueError.SeatLimit` + active seat list.
+pub fn SeatRegistry.admit_device(
+    mut r: SeatRegistry,
+    device_pubkey: str,
+    device_name: str,
+    alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> u64 fails { IssueError } {
+    if r.is_revoked(device_pubkey.clone()) {
+        fail IssueError.DeviceRevoked(device_pubkey.clone())
+    }
+    let i: u64 = 0u64
+    while i < r.seats.len() {
+        if r.seats[i].device_pubkey == device_pubkey {
+            r.seats[i].last_seen_ms = now_ms
+            return r.seat_epoch
+        }
+        i += 1u64
+    }
+    if r.seats.len() >= r.max_seats {
+        fail IssueError.SeatLimit {
+            max_seats: r.max_seats,
+            active_seats: r.seats.clone(),
+        }
+    }
+    r.seats.push(SeatRecord {
+        device_pubkey: device_pubkey.clone(),
+        device_name: device_name.clone(),
+        device_key_alg: alg,
+        registered_at_ms: now_ms,
+        last_seen_ms: now_ms,
+    })
+    r.seat_epoch
+}
+
+/// Revoke an active device seat and bump `seat_epoch` (triggers workspace key rotation).
+pub fn SeatRegistry.revoke_seat(
+    mut r: SeatRegistry,
+    device_pubkey: str,
+) -> u64 fails { IssueError } {
+    let kept: Vec<SeatRecord> = Vec.new<SeatRecord>()
+    let found: bool = false
+    for s in r.seats {
+        if s.device_pubkey == device_pubkey {
+            found = true
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    if !found {
+        fail IssueError.SeatNotFound(device_pubkey.clone())
+    }
+    r.seats = kept
+    if !r.is_revoked(device_pubkey.clone()) {
+        r.revoked_devices.push(device_pubkey.clone())
+    }
+    r.seat_epoch += 1u64
+    r.seat_epoch
+}
+
+/// Self-service seat swap: enforces cooldown + rolling-window quota, revokes old device,
+/// bumps `seat_epoch`, and admits the replacement device.
+pub fn SeatRegistry.swap_seat(
+    mut r: SeatRegistry,
+    remove_device_pubkey: str,
+    new_device_pubkey: str,
+    new_device_name: str,
+    new_alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> u64 fails { IssueError } {
+    if r.is_revoked(new_device_pubkey.clone()) {
+        fail IssueError.DeviceRevoked(new_device_pubkey.clone())
+    }
+    // Check cooldown against most recent swap
+    if r.swap_history.len() > 0u64 {
+        let last: SwapEvent = r.swap_history[r.swap_history.len() - 1u64].clone()
+        if now_ms < last.at_ms + r.swap_cooldown_ms {
+            fail IssueError.SwapCooldown { next_allowed_ms: last.at_ms + r.swap_cooldown_ms }
+        }
+    }
+    // Check rolling-window swap quota
+    let recent: u64 = 0u64
+    for ev in r.swap_history {
+        if now_ms <= ev.at_ms + r.swap_window_ms {
+            recent += 1u64
+        }
+    }
+    if recent >= r.max_swaps_per_window {
+        fail IssueError.SwapQuotaExceeded {
+            max_swaps: r.max_swaps_per_window,
+            window_ms: r.swap_window_ms,
+        }
+    }
+
+    let _ = r.revoke_seat(remove_device_pubkey.clone())?
+    let epoch: u64 = r.admit_device(new_device_pubkey.clone(), new_device_name, new_alg, now_ms)?
+    r.swap_history.push(SwapEvent {
+        at_ms: now_ms,
+        removed_device: remove_device_pubkey.clone(),
+        added_device: new_device_pubkey.clone(),
+    })
+    epoch
+}
+
+/// Unified 3-channel Entitlement Issuer.
+pub struct EntitlementIssuer {
+    pub issuer_seed: [u8; 32]
+    pub issuer_kid: str
+    pub next_lease_num: u64
+    pub license_codes: Map<str, str>
+    pub email_sessions: Map<str, str>
+    pub registries: Map<str, SeatRegistry>
+}
+
+pub fn EntitlementIssuer.new(issuer_seed: [u8; 32], issuer_kid: str) -> EntitlementIssuer {
+    EntitlementIssuer {
+        issuer_seed: issuer_seed,
+        issuer_kid: issuer_kid.clone(),
+        next_lease_num: 1u64,
+        license_codes: Map.new<str, str>(),
+        email_sessions: Map.new<str, str>(),
+        registries: Map.new<str, SeatRegistry>(),
+    }
+}
+
+pub fn EntitlementIssuer.pubkey(iss: EntitlementIssuer) -> [u8; 32] {
+    std.crypto.ed25519_public(iss.issuer_seed)
+}
+
+pub fn EntitlementIssuer.register_account(mut iss: EntitlementIssuer, reg: SeatRegistry) {
+    iss.registries.insert(reg.account_id.clone(), reg.clone())
+}
+
+pub fn EntitlementIssuer.register_license_code(mut iss: EntitlementIssuer, code: str, account_id: str) {
+    iss.license_codes.insert(code.clone(), account_id.clone())
+}
+
+pub fn EntitlementIssuer.register_email_session(mut iss: EntitlementIssuer, email: str, session_token: str, account_id: str) {
+    iss.email_sessions.insert("${email}|${session_token}", account_id.clone())
+}
+
+pub fn EntitlementIssuer.get_registry(iss: EntitlementIssuer, account_id: str) -> Option<SeatRegistry> {
+    iss.registries.lookup(account_id)
+}
+
+priv fn EntitlementIssuer.mint_lease_for_account(
+    mut iss: EntitlementIssuer,
+    account_id: str,
+    device_pubkey: str,
+    device_name: str,
+    alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> sync_entitle.Lease fails { IssueError } {
+    let reg: SeatRegistry = match iss.registries.lookup(account_id.clone()) {
+        .Some(r) => r,
+        .None => fail IssueError.AccountNotFound(account_id.clone()),
+    }
+    let epoch: u64 = reg.admit_device(device_pubkey.clone(), device_name, alg, now_ms)?
+    let lease_num: u64 = iss.next_lease_num
+    iss.next_lease_num += 1u64
+    let raw: sync_entitle.Lease = sync_entitle.Lease {
+        v: 1u32,
+        lease_id: "lease-${lease_num}",
+        account_id: reg.account_id.clone(),
+        workspace_id: reg.workspace_id.clone(),
+        plan: reg.plan.clone(),
+        features: reg.features.clone(),
+        max_seats: reg.max_seats,
+        device_key_alg: alg,
+        device_pubkey: device_pubkey.clone(),
+        seat_epoch: epoch,
+        issued_at: now_ms,
+        refresh_after: now_ms + SEVEN_DAYS_MS,
+        expires_at: now_ms + (SEVEN_DAYS_MS * 2u64),
+        grace_until: now_ms + THIRTY_DAYS_MS,
+        issuer_kid: iss.issuer_kid.clone(),
+        signature_hex: "",
+    }
+    iss.registries.insert(account_id.clone(), move reg)
+    sync_entitle.sign_lease(iss.issuer_seed, iss.issuer_kid, raw)
+}
+
+/// Channel 1: Direct license code redemption.
+pub fn EntitlementIssuer.redeem_license_code(
+    mut iss: EntitlementIssuer,
+    code: str,
+    device_pubkey: str,
+    device_name: str,
+    alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> sync_entitle.Lease fails { IssueError } {
+    let acct: str = match iss.license_codes.lookup(code.clone()) {
+        .Some(a) => a,
+        .None => fail IssueError.InvalidLicenseCode(code.clone()),
+    }
+    iss.mint_lease_for_account(acct, device_pubkey, device_name, alg, now_ms)?
+}
+
+/// Channel 2: Email login session lookup (matches host `server/sign_in` + `server/sessions`).
+pub fn EntitlementIssuer.issue_from_email_session(
+    mut iss: EntitlementIssuer,
+    email: str,
+    session_token: str,
+    device_pubkey: str,
+    device_name: str,
+    alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> sync_entitle.Lease fails { IssueError } {
+    let key: str = "${email}|${session_token}"
+    let acct: str = match iss.email_sessions.lookup(key) {
+        .Some(a) => a,
+        .None => fail IssueError.InvalidSession(email.clone()),
+    }
+    iss.mint_lease_for_account(acct, device_pubkey, device_name, alg, now_ms)?
+}
+
+/// Verifiable stub for Apple StoreKit 2 JWS compact tokens (`header.payload.sig`) ready to wire `vendor/auth/jose`.
+/// Accepts compact JWS strings whose payload segment is JSON-encoded `StoreKit2Claims` and whose
+/// signature segment matches HMAC-SHA256 over `header.payload` with a test/Apple verification key.
+pub fn verify_storekit2_jws_stub(jws_compact: str, verify_key: [u8; 32]) -> Option<StoreKit2Claims> {
+    let parts: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let raw: Vec<u8> = std.bytes.of_str(jws_compact)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 46u8 { // '.'
+            let seg: str = std.bytes.to_str(raw[start..i]) catch { _ => return .None }
+            parts.push(seg)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let last_seg: str = std.bytes.to_str(raw[start..]) catch { _ => return .None }
+    parts.push(last_seg)
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let signing_input: Vec<u8> = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    let expected_sig: [u8; 32] = std.crypto.hmac_sha256(verify_key[..], signing_input.view_of())
+    if parts[2] != std.enc.hex_32(expected_sig) {
+        return .None
+    }
+    let payload_bytes: Vec<u8> = std.enc.hex_decode_vec(parts[1]) catch { _ => return .None }
+    let claims: StoreKit2Claims = std.json.decode_bytes<StoreKit2Claims>(payload_bytes.view_of()) catch {
+        _ => return .None
+    }
+    .Some(claims)
+}
+
+pub fn make_test_storekit2_jws(claims: StoreKit2Claims, verify_key: [u8; 32]) -> str {
+    let hdr_hex: str = std.enc.hex_str(std.bytes.of_str("{\"alg\":\"ES256\",\"typ\":\"JWT\"}").view_of())
+    let pay_hex: str = std.enc.hex_str(std.bytes.of_str(std.json.encode(claims)).view_of())
+    let signing_input: Vec<u8> = std.bytes.of_str("${hdr_hex}.${pay_hex}")
+    let sig: [u8; 32] = std.crypto.hmac_sha256(verify_key[..], signing_input.view_of())
+    "${hdr_hex}.${pay_hex}.${std.enc.hex_32(sig)}"
+}
+
+/// Channel 3: Apple StoreKit 2 JWS verification hook (takes a pluggable verifier closure for `jose`).
+pub fn EntitlementIssuer.issue_from_storekit2_jws(
+    mut iss: EntitlementIssuer,
+    jws_compact: str,
+    verify_jws: (str) -> Option<StoreKit2Claims>,
+    device_pubkey: str,
+    device_name: str,
+    alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> sync_entitle.Lease fails { IssueError } {
+    let claims: StoreKit2Claims = match verify_jws(jws_compact.clone()) {
+        .Some(c) => c,
+        .None => fail IssueError.InvalidStoreKitJws("JWS verification failed"),
+    }
+    if now_ms > claims.expires_date_ms {
+        fail IssueError.InvalidStoreKitJws("StoreKit 2 receipt expired")
+    }
+    iss.mint_lease_for_account(claims.account_id, device_pubkey, device_name, alg, now_ms)?
+}
+
+/// Self-service swap via issuer: updates persisted SeatRegistry and returns a fresh Lease at the new `seat_epoch`.
+pub fn EntitlementIssuer.swap_device_seat(
+    mut iss: EntitlementIssuer,
+    account_id: str,
+    remove_device_pubkey: str,
+    new_device_pubkey: str,
+    new_device_name: str,
+    new_alg: sync_entitle.DeviceKeyAlg,
+    now_ms: u64,
+) -> sync_entitle.Lease fails { IssueError } {
+    let reg: SeatRegistry = match iss.registries.lookup(account_id.clone()) {
+        .Some(r) => r,
+        .None => fail IssueError.AccountNotFound(account_id.clone()),
+    }
+    let _ = reg.swap_seat(remove_device_pubkey, new_device_pubkey.clone(), new_device_name.clone(), new_alg, now_ms)?
+    iss.registries.insert(account_id.clone(), move reg)
+    iss.mint_lease_for_account(account_id, new_device_pubkey, new_device_name, new_alg, now_ms)?
+}
+
+test "issuer_three_channels_2seat_limit_swap_quota_and_epoch_bump" {
+    let seed: [u8; 32] = [0x55u8; 32]
+    let iss: EntitlementIssuer = EntitlementIssuer.new(seed, "kid-2026")
+    let reg: SeatRegistry = SeatRegistry.new(
+        "acct-ray",
+        "ws-studio",
+        "pro-2seat",
+        ["cloud_sync", "relay", "e2ee_blobs"],
+        2u64,
+    )
+    iss.register_account(reg)
+    iss.register_license_code("VERX-PRO-2026", "acct-ray")
+    iss.register_email_session("ray@verx.dev", "sess-abc", "acct-ray")
+
+    let t0: u64 = 1_766_900_000_000u64
+
+    // Channel 1: Device #1 via license code
+    let l1: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", "pk-mac-1", "MacBook Pro", .Ed25519, t0)?
+    assert(l1.seat_epoch == 1u64)
+    assert(l1.max_seats == 2u64)
+
+    // Channel 2: Device #2 via email session
+    let l2: sync_entitle.Lease = iss.issue_from_email_session("ray@verx.dev", "sess-abc", "pk-ipad-2", "iPad Pro", .P256, t0 + 1000u64)?
+    assert(l2.seat_epoch == 1u64)
+    assert(l2.device_key_alg == .P256)
+
+    // Channel 3: Device #3 via StoreKit 2 JWS -> REJECTED with SeatLimit + active seat list!
+    let sk_key: [u8; 32] = [0x77u8; 32]
+    let jws: str = make_test_storekit2_jws(StoreKit2Claims {
+        account_id: "acct-ray",
+        product_id: "com.verx.pro.2seat",
+        original_transaction_id: "tx-999",
+        expires_date_ms: t0 + THIRTY_DAYS_MS,
+        environment: "Production",
+    }, sk_key)
+
+    let seat_limit_count: u64 = try {
+        let _ = iss.issue_from_storekit2_jws(
+            jws.clone(),
+            { tok => verify_storekit2_jws_stub(tok, sk_key) },
+            "pk-iphone-3",
+            "iPhone 17",
+            .P256,
+            t0 + 2000u64,
+        )?
+        0u64
+    } catch {
+        IssueError.SeatLimit { active_seats, .. } => active_seats.len()
+        _ => 0u64
+    }
+    assert(seat_limit_count == 2u64)
+
+    // Self-service swap: remove pk-ipad-2, add pk-iphone-3 -> bumps seat_epoch to 2!
+    let l3: sync_entitle.Lease = iss.swap_device_seat("acct-ray", "pk-ipad-2", "pk-iphone-3", "iPhone 17", .P256, t0 + 3000u64)?
+    assert(l3.seat_epoch == 2u64)
+
+    // Immediate second swap within 24h cooldown -> rejected with SwapCooldown
+    let hit_cooldown: bool = try {
+        let _ = iss.swap_device_seat("acct-ray", "pk-mac-1", "pk-linux-4", "Linux Box", .Ed25519, t0 + 4000u64)?
+        false
+    } catch {
+        IssueError.SwapCooldown { .. } => true
+        _ => false
+    }
+    assert(hit_cooldown)
+
+    // After cooldown: 2nd swap succeeds (epoch 3), 3rd swap within 30 days hits SwapQuotaExceeded!
+    let l4: sync_entitle.Lease = iss.swap_device_seat("acct-ray", "pk-mac-1", "pk-linux-4", "Linux Box", .Ed25519, t0 + ONE_DAY_MS + 5000u64)?
+    assert(l4.seat_epoch == 3u64)
+
+    let hit_quota: bool = try {
+        let _ = iss.swap_device_seat("acct-ray", "pk-iphone-3", "pk-win-5", "Win Box", .Ed25519, t0 + (ONE_DAY_MS * 3u64))?
+        false
+    } catch {
+        IssueError.SwapQuotaExceeded { .. } => true
+        _ => false
+    }
+    assert(hit_quota)
+
+    // Persisted JSON roundtrip
+    match iss.get_registry("acct-ray") {
+        .Some(r) => {
+            let roundtrip: SeatRegistry = SeatRegistry.from_json(r.to_json())?
+            assert(roundtrip == r)
+        }
+        .None => assert(false),
+    }
+}

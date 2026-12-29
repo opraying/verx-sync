@@ -1,0 +1,503 @@
+namespace bquic_wire
+
+/// How many packets arrived with which ECN mark (RFC 9000, section 19.3.2).
+@derive(Copy, Eq, Show)
+pub struct Ecn {
+    pub ect0: u64,
+    pub ect1: u64,
+    pub ce: u64,
+}
+
+/// An ACK or a PATH_ACK. `take_ack_ranges` reads what it acknowledges.
+@derive(Copy, Eq)
+pub struct AckFrame {
+    /// The path of a PATH_ACK. None in an ACK, which is about path 0.
+    pub path: Option<u32>,
+    pub largest: u64,
+    /// As it was sent: to be shifted left by the peer's ack_delay_exponent, then microseconds.
+    pub delay: u64,
+    pub ecn: Option<Ecn>,
+    /// Where the ranges are: first how many follow the first one, then all of them.
+    pub at: u64,
+}
+
+/// A frame. One that carries data says where: `len` bytes at `at` of what `next_frame` read.
+@derive(Copy, Eq)
+pub enum Frame {
+    /// That many PADDING frames in a row.
+    Padding { count: u64 },
+    Ping,
+    Ack(AckFrame),
+    ResetStream { id: StreamId, code: u64, final_size: u64 },
+    StopSending { id: StreamId, code: u64 },
+    Crypto { offset: u64, at: u64, len: u64 },
+    NewToken { at: u64, len: u64 },
+    Stream { id: StreamId, offset: u64, fin: bool, at: u64, len: u64 },
+    MaxData { max: u64 },
+    MaxStreamData { id: StreamId, max: u64 },
+    MaxStreams { dir: StreamDir, max: u64 },
+    DataBlocked { limit: u64 },
+    StreamDataBlocked { id: StreamId, limit: u64 },
+    StreamsBlocked { dir: StreamDir, limit: u64 },
+    /// With a path it is PATH_NEW_CONNECTION_ID.
+    NewConnectionId { path: Option<u32>, seq: u64, retire_prior_to: u64, cid: ConnectionId, reset_token: [u8; 16] },
+    /// With a path it is PATH_RETIRE_CONNECTION_ID.
+    RetireConnectionId { path: Option<u32>, seq: u64 },
+    PathChallenge { data: u64 },
+    PathResponse { data: u64 },
+    /// CONNECTION_CLOSE by QUIC itself. `frame` is the type of the frame that was at fault, 0 when none is named.
+    Close { code: u64, frame: u64, at: u64, len: u64 },
+    /// CONNECTION_CLOSE by the application.
+    CloseByApp { code: u64, at: u64, len: u64 },
+    HandshakeDone,
+    /// RFC 9221.
+    Datagram { at: u64, len: u64 },
+
+    // draft-ietf-quic-multipath.
+    PathAbandon { path: u32, code: u64 },
+    PathStatusBackup { path: u32, seq: u64 },
+    PathStatusAvailable { path: u32, seq: u64 },
+    MaxPathId { max: u32 },
+    PathsBlocked { max: u32 },
+    PathCidsBlocked { path: u32, next_seq: u64 },
+
+    // draft-ietf-quic-ack-frequency. An ACK is wanted after more than `most` packets, after `delay` microseconds, and when a gap
+    // is `reorder` wide.
+    AckFrequency { seq: u64, most: u64, delay: u64, reorder: u64 },
+    ImmediateAck,
+
+    // draft-seemann-quic-address-discovery.
+    ObservedAddress { seq: u64, addr: std.sys.SocketAddr },
+
+    // iroh's NAT traversal.
+    AddAddress { seq: u64, addr: std.sys.SocketAddr },
+    ReachOut { round: u64, addr: std.sys.SocketAddr },
+    RemoveAddress { seq: u64 },
+}
+
+// The types that are not in RFC 9000 or 9221, as iroh 1.7.0 puts them on the wire.
+priv const ACK_FREQUENCY: u64 = 0xaf
+priv const PATH_ACK: u64 = 0x3e
+priv const PATH_ACK_ECN: u64 = 0x3f
+priv const PATH_ABANDON: u64 = 0x3e75
+priv const PATH_STATUS_BACKUP: u64 = 0x3e76
+priv const PATH_STATUS_AVAILABLE: u64 = 0x3e77
+priv const PATH_NEW_CONNECTION_ID: u64 = 0x3e78
+priv const PATH_RETIRE_CONNECTION_ID: u64 = 0x3e79
+priv const MAX_PATH_ID: u64 = 0x3e7a
+priv const PATHS_BLOCKED: u64 = 0x3e7b
+priv const PATH_CIDS_BLOCKED: u64 = 0x3e7c
+priv const OBSERVED_ADDRESS: u64 = 0x9f81a6
+priv const ADD_ADDRESS: u64 = 0x3d7f90
+priv const REACH_OUT: u64 = 0x3d7f92
+priv const REMOVE_ADDRESS: u64 = 0x3d7f94
+
+/// More streams than this cannot be counted, as their ids would not fit (RFC 9000, section 4.6).
+pub const MAX_STREAMS: u64 = 1u64 << 60
+
+/// Reads the frame at `at` of an opened packet and moves `at` behind it; none at the end. When it fails `at` stays, so
+/// that `frame_type` can tell which frame it was.
+///
+/// A packet without a frame is an error too (RFC 9000, section 12.4), which the caller sees before the first call.
+pub fn next_frame(plain: [u8], mut at: u64) -> Option<Frame> fails { Error } {
+    if at >= plain.len() { return .None }
+    let pos = at
+    let frame = read_frame(plain, mut pos)?
+    at = pos
+    .Some(frame)
+}
+
+/// The type of the frame at `at`, or 0 where there is none.
+pub fn frame_type(plain: [u8], at: u64) -> u64 {
+    let pos = at
+    take_varint(plain, mut pos) ?? 0
+}
+
+priv fn read_frame(src: [u8], mut at: u64) -> Frame fails { Error } {
+    let kind = take_varint(src, mut at)?
+    if kind >= 0x08 && kind <= 0x0f {
+        let id = take_stream_id(src, mut at)?
+        let offset: u64 = if kind & 4 != 0 { take_varint(src, mut at)? } else { 0 }
+        let len = if kind & 2 != 0 { take_varint(src, mut at)? } else { src.len() - at }
+        let from = skip(src, mut at, len)?
+        if len > MAX_VARINT - offset { fail .Malformed }
+        return .Stream { id, offset, fin: kind & 1 != 0, at: from, len }
+    }
+    match kind {
+        0x00 => {
+            let from = at
+            while at < src.len() && src[at] == 0 { at += 1 }
+            .Padding { count: at - from + 1 }
+        },
+        0x01 => .Ping,
+        0x02 | 0x03 => .Ack(take_ack(src, mut at, .None, kind == 0x03)?),
+        PATH_ACK | PATH_ACK_ECN => {
+            let path = take_path(src, mut at)?
+            .Ack(take_ack(src, mut at, .Some(path), kind == PATH_ACK_ECN)?)
+        },
+        0x04 => .ResetStream { id: take_stream_id(src, mut at)?, code: take_varint(src, mut at)?, final_size: take_varint(src, mut at)? },
+        0x05 => .StopSending { id: take_stream_id(src, mut at)?, code: take_varint(src, mut at)? },
+        0x06 => {
+            let offset = take_varint(src, mut at)?
+            let len = take_varint(src, mut at)?
+            let from = skip(src, mut at, len)?
+            if len > MAX_VARINT - offset { fail .Malformed }
+            .Crypto { offset, at: from, len }
+        },
+        0x07 => {
+            let len = take_varint(src, mut at)?
+            if len == 0 { fail .Malformed }
+            .NewToken { at: skip(src, mut at, len)?, len }
+        },
+        0x10 => .MaxData { max: take_varint(src, mut at)? },
+        0x11 => .MaxStreamData { id: take_stream_id(src, mut at)?, max: take_varint(src, mut at)? },
+        0x12 => .MaxStreams { dir: .Bidi, max: take_stream_count(src, mut at)? },
+        0x13 => .MaxStreams { dir: .Uni, max: take_stream_count(src, mut at)? },
+        0x14 => .DataBlocked { limit: take_varint(src, mut at)? },
+        0x15 => .StreamDataBlocked { id: take_stream_id(src, mut at)?, limit: take_varint(src, mut at)? },
+        0x16 => .StreamsBlocked { dir: .Bidi, limit: take_stream_count(src, mut at)? },
+        0x17 => .StreamsBlocked { dir: .Uni, limit: take_stream_count(src, mut at)? },
+        0x18 => take_new_cid(src, mut at, .None)?,
+        PATH_NEW_CONNECTION_ID => {
+            let path = take_path(src, mut at)?
+            take_new_cid(src, mut at, .Some(path))?
+        },
+        0x19 => .RetireConnectionId { path: .None, seq: take_varint(src, mut at)? },
+        PATH_RETIRE_CONNECTION_ID => .RetireConnectionId { path: .Some(take_path(src, mut at)?), seq: take_varint(src, mut at)? },
+        0x1a => .PathChallenge { data: std.bytes.load_u64_be(src, skip(src, mut at, 8)?) },
+        0x1b => .PathResponse { data: std.bytes.load_u64_be(src, skip(src, mut at, 8)?) },
+        0x1c => {
+            let code = take_varint(src, mut at)?
+            let frame = take_varint(src, mut at)?
+            let len = take_varint(src, mut at)?
+            .Close { code, frame, at: skip(src, mut at, len)?, len }
+        },
+        0x1d => {
+            let code = take_varint(src, mut at)?
+            let len = take_varint(src, mut at)?
+            .CloseByApp { code, at: skip(src, mut at, len)?, len }
+        },
+        0x1e => .HandshakeDone,
+        0x1f => .ImmediateAck,
+        ACK_FREQUENCY => .AckFrequency { seq: take_varint(src, mut at)?, most: take_varint(src, mut at)?, delay: take_varint(src, mut at)?, reorder: take_varint(src, mut at)? },
+        0x30 => {
+            let len = src.len() - at
+            .Datagram { at: skip(src, mut at, len)?, len }
+        },
+        0x31 => {
+            let len = take_varint(src, mut at)?
+            .Datagram { at: skip(src, mut at, len)?, len }
+        },
+        PATH_ABANDON => .PathAbandon { path: take_path(src, mut at)?, code: take_varint(src, mut at)? },
+        PATH_STATUS_BACKUP => .PathStatusBackup { path: take_path(src, mut at)?, seq: take_varint(src, mut at)? },
+        PATH_STATUS_AVAILABLE => .PathStatusAvailable { path: take_path(src, mut at)?, seq: take_varint(src, mut at)? },
+        MAX_PATH_ID => .MaxPathId { max: take_path(src, mut at)? },
+        PATHS_BLOCKED => .PathsBlocked { max: take_path(src, mut at)? },
+        PATH_CIDS_BLOCKED => .PathCidsBlocked { path: take_path(src, mut at)?, next_seq: take_varint(src, mut at)? },
+        0x9f81a6 | 0x9f81a7 => .ObservedAddress { seq: take_varint(src, mut at)?, addr: take_addr(src, mut at, kind & 1 != 0)? },
+        0x3d7f90 | 0x3d7f91 => .AddAddress { seq: take_varint(src, mut at)?, addr: take_addr(src, mut at, kind & 1 != 0)? },
+        0x3d7f92 | 0x3d7f93 => .ReachOut { round: take_varint(src, mut at)?, addr: take_addr(src, mut at, kind & 1 != 0)? },
+        REMOVE_ADDRESS => .RemoveAddress { seq: take_varint(src, mut at)? },
+        _ => fail .Malformed,
+    }
+}
+
+@inline
+priv fn take_stream_id(src: [u8], mut at: u64) -> StreamId fails { Error } { StreamId { raw: take_varint(src, mut at)? } }
+
+/// A path's number has 32 bits (draft-ietf-quic-multipath-21, section 2.1).
+priv fn take_path(src: [u8], mut at: u64) -> u32 fails { Error } {
+    let path = take_varint(src, mut at)?
+    if path > 0xffff_ffff { fail .Malformed }
+    path.to_u32()
+}
+
+priv fn take_stream_count(src: [u8], mut at: u64) -> u64 fails { Error } {
+    let count = take_varint(src, mut at)?
+    if count > MAX_STREAMS { fail .Malformed }
+    count
+}
+
+priv fn take_new_cid(src: [u8], mut at: u64, path: Option<u32>) -> Frame fails { Error } {
+    let seq = take_varint(src, mut at)?
+    let retire_prior_to = take_varint(src, mut at)?
+    if retire_prior_to > seq { fail .Malformed }
+    let len = src[skip(src, mut at, 1)?].to_u64()
+    if len == 0 || len > MAX_CID_LEN { fail .Malformed }
+    let from = skip(src, mut at, len)?
+    let cid = ConnectionId.from_bytes(src[from..from + len])?
+    let token = skip(src, mut at, 16)?
+    let reset_token: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut reset_token, src[token..token + 16])
+    .NewConnectionId { path, seq, retire_prior_to, cid, reset_token }
+}
+
+priv fn take_addr(src: [u8], mut at: u64, v6: bool) -> std.sys.SocketAddr fails { Error } {
+    if v6 {
+        let from = skip(src, mut at, 18)?
+        let ip: [u8; 16] = [0; 16]
+        let _ = std.slice.copy_bytes(mut ip, src[from..from + 16])
+        return .V6 { ip: std.sys.Ipv6Addr.from_octets(ip), port: std.bytes.load_u16_be(src, from + 16) }
+    }
+    let from = skip(src, mut at, 6)?
+    .V4 { ip: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(src, from)), port: std.bytes.load_u16_be(src, from + 4) }
+}
+
+/// Reads an ACK behind its type and path, and walks its ranges, so that those who read them later find them right.
+priv fn take_ack(src: [u8], mut at: u64, path: Option<u32>, with_ecn: bool) -> AckFrame fails { Error } {
+    let largest = take_varint(src, mut at)?
+    let delay = take_varint(src, mut at)?
+    let ranges_at = at
+    let more = take_varint(src, mut at)?
+    let low = take_first_range(src, mut at, largest)?
+    for _ in 0..more {
+        let (_, next_low) = take_range(src, mut at, low)?
+        low = next_low
+    }
+    let ecn: Option<Ecn> = if with_ecn {
+        .Some(Ecn { ect0: take_varint(src, mut at)?, ect1: take_varint(src, mut at)?, ce: take_varint(src, mut at)? })
+    } else {
+        .None
+    }
+    AckFrame { path, largest, delay, ecn, at: ranges_at }
+}
+
+/// The lowest number of the first range.
+@inline
+priv fn take_first_range(src: [u8], mut at: u64, largest: u64) -> u64 fails { Error } {
+    let len = take_varint(src, mut at)?
+    if len > largest { fail .Malformed }
+    largest - len
+}
+
+/// The next range below the one that ends at `low`: highest and lowest number.
+@inline
+priv fn take_range(src: [u8], mut at: u64, low: u64) -> (u64, u64) fails { Error } {
+    let gap = take_varint(src, mut at)?
+    let len = take_varint(src, mut at)?
+    if gap + 2 > low { fail .Malformed }
+    let high = low - gap - 2
+    if len > high { fail .Malformed }
+    (high, high - len)
+}
+
+/// Empties `ranges` and puts in what `ack` acknowledges: high, low, high, low, ... from the largest down, both
+/// inclusive. `plain` is what `next_frame` read `ack` from.
+pub fn take_ack_ranges(plain: [u8], ack: AckFrame, mut ranges: Vec<u64>) fails { Error } {
+    ranges.clear()
+    let at = ack.at
+    let more = take_varint(plain, mut at)?
+    let low = take_first_range(plain, mut at, ack.largest)?
+    ranges.push(ack.largest)
+    ranges.push(low)
+    for _ in 0..more {
+        let (high, next_low) = take_range(plain, mut at, low)?
+        ranges.push(high)
+        ranges.push(next_low)
+        low = next_low
+    }
+}
+
+/// Appends an ACK, or with a `path` a PATH_ACK, of at most `room` bytes: as many of `ranges` as fit, from the largest
+/// down. They are high, low, high, low, ..., both inclusive, with at least one number missing between two ranges.
+/// False, and nothing appended, when not even the first fits.
+pub fn put_ack(mut out: std.bytes.Bytes, path: Option<u32>, ranges: [u64], delay: u64, ecn: Option<Ecn>, room: u64) -> bool
+    requires ranges.len() >= 2 && ranges.len() % 2 == 0 {
+    let largest = ranges[0]
+    let head = varint_len(largest) + varint_len(delay) + varint_len(largest - ranges[1])
+        + (if path is .Some(p) { 1 + varint_len(p.to_u64()) } else { 1 })
+        + (if ecn is .Some(e) { varint_len(e.ect0) + varint_len(e.ect1) + varint_len(e.ce) } else { 0 })
+    let used = head + varint_len(ranges.len() / 2 - 1)
+    if used > room { return false }
+    let end: u64 = 2
+    while end < ranges.len() {
+        let len = varint_len(ranges[end - 1] - ranges[end] - 2) + varint_len(ranges[end] - ranges[end + 1])
+        if len > room - used { break }
+        used += len
+        end += 2
+    }
+    let ecn_bit: u64 = if ecn is .Some(_) { 1 } else { 0 }
+    if path is .Some(p) {
+        put_varint(mut out, PATH_ACK | ecn_bit)
+        put_varint(mut out, p.to_u64())
+    } else {
+        out.push_byte((2 | ecn_bit).to_u8())
+    }
+    put_varint(mut out, largest)
+    put_varint(mut out, delay)
+    put_varint(mut out, end / 2 - 1)
+    put_varint(mut out, largest - ranges[1])
+    let i: u64 = 2
+    while i < end {
+        put_varint(mut out, ranges[i - 1] - ranges[i] - 2)
+        put_varint(mut out, ranges[i] - ranges[i + 1])
+        i += 2
+    }
+    if ecn is .Some(e) {
+        put_varint(mut out, e.ect0)
+        put_varint(mut out, e.ect1)
+        put_varint(mut out, e.ce)
+    }
+    true
+}
+
+/// Appends the head of a STREAM frame. Its data comes next: `len` bytes, or with `.None` all to the end of the packet.
+@inline
+pub fn put_stream_head(mut out: std.bytes.Bytes, id: StreamId, offset: u64, len: Option<u64>, fin: bool) {
+    out.push_byte(0x08 | (if offset > 0 { 4 } else { 0 }) | (if len is .Some(_) { 2 } else { 0 }) | (if fin { 1 } else { 0 }))
+    put_varint(mut out, id.raw)
+    if offset > 0 { put_varint(mut out, offset) }
+    if len is .Some(n) { put_varint(mut out, n) }
+}
+
+/// How many bytes `put_stream_head` appends.
+@inline
+pub fn stream_head_len(id: StreamId, offset: u64, len: Option<u64>) -> u64 {
+    1 + varint_len(id.raw) + (if offset > 0 { varint_len(offset) } else { 0 }) + (if len is .Some(n) { varint_len(n) } else { 0 })
+}
+
+pub fn put_crypto(mut out: std.bytes.Bytes, offset: u64, data: [u8]) {
+    out.push_byte(0x06)
+    put_varint(mut out, offset)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Appends a DATAGRAM with its length, so that other frames may follow.
+pub fn put_datagram(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(0x31)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn put_new_token(mut out: std.bytes.Bytes, token: [u8]) requires token.len() > 0 {
+    out.push_byte(0x07)
+    put_varint(mut out, token.len())
+    out.push_bytes(token)
+}
+
+/// Appends a CONNECTION_CLOSE of QUIC itself. `frame` is the type of the frame at fault, 0 for none.
+pub fn put_close(mut out: std.bytes.Bytes, code: u64, frame: u64, reason: [u8]) {
+    out.push_byte(0x1c)
+    put_varint(mut out, code)
+    put_varint(mut out, frame)
+    put_varint(mut out, reason.len())
+    out.push_bytes(reason)
+}
+
+/// Appends a CONNECTION_CLOSE of the application, which only 0-RTT and 1-RTT packets may carry.
+pub fn put_close_by_app(mut out: std.bytes.Bytes, code: u64, reason: [u8]) {
+    out.push_byte(0x1d)
+    put_varint(mut out, code)
+    put_varint(mut out, reason.len())
+    out.push_bytes(reason)
+}
+
+/// Appends any frame that carries no data and is no ACK. The others have functions of their own, and trap here.
+pub fn put_frame(mut out: std.bytes.Bytes, f: Frame) {
+    match f {
+        .Padding { count } => out.resize(out.len() + count, 0),
+        .Ping => out.push_byte(0x01),
+        .ResetStream { id, code, final_size } => put_numbers(mut out, 0x04, [id.raw, code, final_size]),
+        .StopSending { id, code } => put_numbers(mut out, 0x05, [id.raw, code]),
+        .MaxData { max } => put_numbers(mut out, 0x10, [max]),
+        .MaxStreamData { id, max } => put_numbers(mut out, 0x11, [id.raw, max]),
+        .MaxStreams { dir, max } => put_numbers(mut out, if dir is .Bidi { 0x12 } else { 0x13 }, [max]),
+        .DataBlocked { limit } => put_numbers(mut out, 0x14, [limit]),
+        .StreamDataBlocked { id, limit } => put_numbers(mut out, 0x15, [id.raw, limit]),
+        .StreamsBlocked { dir, limit } => put_numbers(mut out, if dir is .Bidi { 0x16 } else { 0x17 }, [limit]),
+        .NewConnectionId { path, seq, retire_prior_to, cid, reset_token } => {
+            if path is .Some(p) {
+                put_numbers(mut out, PATH_NEW_CONNECTION_ID, [p.to_u64(), seq, retire_prior_to])
+            } else {
+                put_numbers(mut out, 0x18, [seq, retire_prior_to])
+            }
+            put_cid(mut out, cid)
+            out.push_bytes(reset_token)
+        },
+        .RetireConnectionId { path, seq } => {
+            if path is .Some(p) {
+                put_numbers(mut out, PATH_RETIRE_CONNECTION_ID, [p.to_u64(), seq])
+            } else {
+                put_numbers(mut out, 0x19, [seq])
+            }
+        },
+        .PathChallenge { data } => {
+            out.push_byte(0x1a)
+            out.push_u64_be(data)
+        },
+        .PathResponse { data } => {
+            out.push_byte(0x1b)
+            out.push_u64_be(data)
+        },
+        .HandshakeDone => out.push_byte(0x1e),
+        .ImmediateAck => out.push_byte(0x1f),
+        .AckFrequency { seq, most, delay, reorder } => put_numbers(mut out, ACK_FREQUENCY, [seq, most, delay, reorder]),
+        .PathAbandon { path, code } => put_numbers(mut out, PATH_ABANDON, [path.to_u64(), code]),
+        .PathStatusBackup { path, seq } => put_numbers(mut out, PATH_STATUS_BACKUP, [path.to_u64(), seq]),
+        .PathStatusAvailable { path, seq } => put_numbers(mut out, PATH_STATUS_AVAILABLE, [path.to_u64(), seq]),
+        .MaxPathId { max } => put_numbers(mut out, MAX_PATH_ID, [max.to_u64()]),
+        .PathsBlocked { max } => put_numbers(mut out, PATHS_BLOCKED, [max.to_u64()]),
+        .PathCidsBlocked { path, next_seq } => put_numbers(mut out, PATH_CIDS_BLOCKED, [path.to_u64(), next_seq]),
+        .ObservedAddress { seq, addr } => put_addr(mut out, OBSERVED_ADDRESS, seq, addr),
+        .AddAddress { seq, addr } => put_addr(mut out, ADD_ADDRESS, seq, addr),
+        .ReachOut { round, addr } => put_addr(mut out, REACH_OUT, round, addr),
+        .RemoveAddress { seq } => put_numbers(mut out, REMOVE_ADDRESS, [seq]),
+        .Ack(_) | .Crypto { .. } | .NewToken { .. } | .Stream { .. } | .Close { .. } | .CloseByApp { .. } | .Datagram { .. } => assert false,
+    }
+}
+
+priv fn put_numbers(mut out: std.bytes.Bytes, kind: u64, numbers: [u64]) {
+    put_varint(mut out, kind)
+    for x in numbers { put_varint(mut out, x) }
+}
+
+/// The type for IPv6 is the one behind that for IPv4.
+priv fn put_addr(mut out: std.bytes.Bytes, kind: u64, seq: u64, addr: std.sys.SocketAddr) {
+    put_numbers(mut out, if addr is .V6 { .. } { kind + 1 } else { kind }, [seq])
+    put_ip_port(mut out, addr)
+}
+
+priv fn put_ip_port(mut out: std.bytes.Bytes, addr: std.sys.SocketAddr) {
+    match addr {
+        .V4 { ip, port } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        },
+        .V6 { ip, port, .. } => {
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        },
+    }
+}
+
+/// Whether the peer has to acknowledge a packet with this frame in it (RFC 9002, section 2).
+@inline
+pub fn Frame.is_ack_eliciting(f: Frame) -> bool { !(f is .Ack(_) | .Padding { .. } | .Close { .. } | .CloseByApp { .. }) }
+
+/// Whether a packet of only such frames is a probe, which moves no connection to the path it came on
+/// (RFC 9000, section 9.1). OBSERVED_ADDRESS is one too, says its draft.
+pub fn Frame.is_probing(f: Frame) -> bool {
+    f is .PathChallenge { .. } | .PathResponse { .. } | .NewConnectionId { .. } | .Padding { .. } | .ObservedAddress { .. }
+}
+
+/// Whether this frame may come in a packet of this kind (RFC 9000, table 3). If not, the peer breaks the protocol.
+pub fn Frame.allowed_in(f: Frame, kind: PacketKind) -> bool {
+    match kind {
+        .Short => true,
+        .Initial | .Handshake => match f {
+            .Padding { .. } | .Ping | .Crypto { .. } | .Close { .. } => true,
+            .Ack(ack) => ack.path is .None,
+            _ => false,
+        },
+        .ZeroRtt => match f {
+            .Ack(_) | .Crypto { .. } | .NewToken { .. } | .PathResponse { .. } | .HandshakeDone | .AckFrequency { .. } | .ImmediateAck => false,
+            .PathAbandon { .. } | .PathStatusBackup { .. } | .PathStatusAvailable { .. } | .MaxPathId { .. } | .PathsBlocked { .. } | .PathCidsBlocked { .. } => false,
+            .NewConnectionId { path, .. } => path is .None,
+            .RetireConnectionId { path, .. } => path is .None,
+            .ObservedAddress { .. } | .AddAddress { .. } | .ReachOut { .. } | .RemoveAddress { .. } => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}

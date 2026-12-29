@@ -1,0 +1,123 @@
+/// What each packet carried, so that what was lost can be sent again.
+namespace bquic
+
+/// One thing in a packet. Of most only the name is kept: when it has to go again, it says what is true then.
+@derive(Copy, Eq, Show)
+enum Item {
+    Stream { id: u64, at: u64, len: u64, fin: bool },
+    Crypto { at: u64, len: u64 },
+    /// An ACK of ours that told of everything up to this number.
+    Ack { path: u32, up_to: u64 },
+    Reset { id: u64 },
+    StopSending { id: u64 },
+    MaxData,
+    MaxStreamData { id: u64 },
+    MaxStreams { uni: bool },
+    NewId { path: u32, seq: u64 },
+    RetireId { path: u32, seq: u64 },
+    DataBlocked,
+    StreamDataBlocked { id: u64 },
+    StreamsBlocked { uni: bool },
+    PathsBlocked { max: u32 },
+    PathIdsBlocked { path: u32 },
+    HandshakeDone,
+    /// One of `given`.
+    Token { at: u64 },
+    Ping,
+    Abandon { path: u32, code: u64 },
+    Status { path: u32 },
+    MaxPathId,
+    Address { seq: u64 },
+    NoAddress { seq: u64 },
+    ReachOut { round: u64, seq: u64 },
+    /// Where we see the peer on this path.
+    Observed { path: u32 },
+    /// Number `seq` of what we asked of the peer's ACKs: none is to wait longer than `delay`.
+    AckFrequency { seq: u64, delay: u64 },
+}
+
+@derive(Copy, Eq)
+enum Fate {
+    Out,
+    Lost,
+    Acked,
+}
+
+@derive(Copy)
+struct Entry {
+    /// Its first item, by number. The next entry's ends them.
+    from: u64,
+    fate: Fate,
+}
+
+/// Values by a number that only goes up; the front goes when it is done with. Unlike `VecDeque` it can change one in
+/// its middle.
+struct Row<T> {
+    /// Value `n` lies at `n` modulo the length, a power of two.
+    slots: Vec<T>,
+    base: u64,
+    next: u64,
+}
+
+fn Row.new<T>() -> Row<T> { Row { slots: [], base: 0, next: 0 } }
+
+@inline
+fn Row.at<T>(r: Row<T>, n: u64) -> u64 { n & (r.slots.len() - 1) }
+
+fn Row.push<T: Copy>(mut r: Row<T>, x: T) {
+    if r.next - r.base == r.slots.len() {
+        let more: Vec<T> = Vec.filled(std.num.max(64, r.slots.len() * 2), x.clone())
+        for n in r.base..r.next { more[n & (more.len() - 1)] = r.slots[r.at(n)].clone() }
+        r.slots = move more
+    }
+    let i = r.at(r.next)
+    r.slots[i] = x
+    r.next += 1
+}
+
+/// Packets of one number space, by number, each with its items.
+struct Log {
+    entries: Row<Entry>,
+    items: Row<Item>,
+}
+
+/// A lost packet is remembered this many numbers longer: it may only be late.
+priv const LATE: u64 = 1_024
+
+fn Log.new() -> Log { Log { entries: Row.new(), items: Row.new() } }
+
+/// The number of the packet that `open` would begin.
+fn Log.next(l: Log) -> u64 { l.entries.next }
+
+/// Begins packet `next`; `note` adds what is in it.
+fn Log.open(mut l: Log) { l.entries.push(Entry { from: l.items.next, fate: .Out }) }
+
+fn Log.note(mut l: Log, item: Item) { l.items.push(item) }
+
+priv fn Log.end(l: Log, pn: u64) -> u64 { if pn + 1 < l.entries.next { l.entries.slots[l.entries.at(pn + 1)].from } else { l.items.next } }
+
+/// Sets what became of packet `pn` and appends its items to `out`. False when that is no news.
+fn Log.settle(mut l: Log, pn: u64, fate: Fate, mut out: Vec<Item>) -> bool {
+    if pn < l.entries.base || pn >= l.entries.next { return false }
+    let i = l.entries.at(pn)
+    let e = l.entries.slots[i]
+    if e.fate == .Acked || e.fate == fate { return false }
+    for k in e.from..l.end(pn) { out.push(l.items.slots[l.items.at(k)]) }
+    l.entries.slots[i].fate = fate
+    l.trim()
+    true
+}
+
+/// Counts all that is under way as lost and appends what it carried to `out`.
+fn Log.lose_all(mut l: Log, mut out: Vec<Item>) {
+    for pn in l.entries.base..l.entries.next { let _ = l.settle(pn, .Lost, mut out) }
+}
+
+priv fn Log.trim(mut l: Log) {
+    while l.entries.base < l.entries.next {
+        let e = l.entries.slots[l.entries.at(l.entries.base)]
+        if e.fate == .Out || (e.fate == .Lost && l.entries.next - l.entries.base <= LATE) { return }
+        l.items.base = l.end(l.entries.base)
+        l.entries.base += 1
+    }
+}

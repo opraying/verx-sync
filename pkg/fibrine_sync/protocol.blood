@@ -1,0 +1,28 @@
+/// fibrine_sync — SyncMessage container for binary wire framing.
+/// Local adaptation: kept SyncMessage type from upstream protocol.blood; omitted Merkle pull/reconcile
+/// functions that depend on the remote `merkle` package.
+namespace fibrine_sync
+
+/// One sync message: the sender's state vector and the operations it sends.
+@derive(Eq, Hash, Show)
+pub struct SyncMessage {
+    pub from_state: StateVector
+    pub ops: Vec<OpRecord>
+}
+
+/// An empty message (nothing to send).
+pub fn SyncMessage.empty() -> SyncMessage {
+    SyncMessage { from_state: StateVector.new(), ops: Vec.new<OpRecord>() }
+}
+
+/// Absorb a message into a log. Idempotent: an operation already present is ignored.
+pub fn absorb(mut log: OpLog, msg: SyncMessage) {
+    for r in msg.ops {
+        OpLog.append(mut log, r.id, r.payload.clone())
+    }
+}
+
+/// Whether two logs hold the same set of operations.
+pub fn logs_equal(a: OpLog, b: OpLog) -> bool {
+    a == b
+}

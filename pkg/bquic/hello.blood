@@ -1,0 +1,62 @@
+namespace bquic
+
+/// What a client says in its first message (RFC 8446, section 4.1.2), as far as a server may want to know it beforehand.
+@derive(Eq, Show)
+pub struct Hello {
+    /// The protocols it offers, the one it likes best first. Names that are no text are left out: no server can have them.
+    pub alpn: Vec<str>,
+    /// The name of the server that it wants.
+    pub server_name: Option<str>,
+}
+
+priv fn broken() -> Violation { Violation { code: 0x132, why: "a first message that is none" } }
+
+/// A number of `n` bytes.
+priv fn number(b: [u8], mut at: u64, n: u64) -> u64 fails { Violation } {
+    if n > b.len() - at { fail broken() }
+    let v: u64 = 0
+    for i in at..at + n { v = v << 8 | b[i].to_u64() }
+    at += n
+    v
+}
+
+/// What stands behind its own length, which is a number of `n` bytes.
+priv fn part(b: [u8], mut at: u64, n: u64) -> [u8] from { b } fails { Violation } {
+    let len = number(b, mut at, n)?
+    if len > b.len() - at { fail broken() }
+    at += len
+    b[at - len..at]
+}
+
+/// Reads a client's first message. None: it goes on.
+fn read_hello(b: [u8]) -> Option<Hello> fails { Violation } {
+    if b.len() > 0 && b[0] != 1 { fail broken() }
+    if b.len() < 4 { return .None }
+    let at: u64 = 1
+    let len = number(b, mut at, 3)?
+    if len > b.len() - at { return .None }
+    let body = b[at..at + len]
+    // The version and the random number.
+    if body.len() < 34 { fail broken() }
+    at = 34
+    // The session, the ciphers, the compressions.
+    for n in [1u64, 2, 1] { let _ = part(body, mut at, n)? }
+    let (more, i, hello) = (part(body, mut at, 2)?, 0u64, Hello { alpn: [], server_name: .None })
+    while i < more.len() {
+        let kind = number(more, mut i, 2)?
+        let data = part(more, mut i, 2)?
+        let j: u64 = 0
+        if kind == 16 {
+            let (names, k) = (part(data, mut j, 2)?, 0u64)
+            while k < names.len() { if (try std.text.from_utf8_slice(part(names, mut k, 1)?)) is .Ok(name) { hello.alpn.push(name) } }
+        } else if kind == 0 {
+            let (names, k) = (part(data, mut j, 2)?, 0u64)
+            while k < names.len() {
+                let is_host = number(names, mut k, 1)? == 0
+                let name = part(names, mut k, 2)?
+                if is_host { hello.server_name = (try std.text.from_utf8_slice(name)).ok() }
+            }
+        }
+    }
+    .Some(move hello)
+}

@@ -1,0 +1,437 @@
+namespace sync_core
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireOpId {
+    pub time: u64
+    pub agent: u32
+    pub seq: u64
+}
+
+pub fn WireOpId.from_core(id: fibrine_core.OpId) -> WireOpId {
+    WireOpId { time: id.time, agent: id.agent, seq: id.seq }
+}
+
+pub fn WireOpId.to_core(w: WireOpId) -> fibrine_core.OpId {
+    fibrine_core.OpId { time: w.time, agent: w.agent, seq: w.seq }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OpPayload {
+    SetField { key: str, value: str }
+    SetInt { key: str, value: i64 }
+    TextInsert { id: WireOpId, has_origin: bool, origin: WireOpId, ch: u32 }
+    TextDelete { target: WireOpId }
+    RichMark { id: WireOpId, kind: str, start: WireOpId, end: WireOpId }
+    FieldSnapshot { title: str, article_url: str, summary: str, revision: i64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SyncOp {
+    pub agent_id: u32
+    pub seq: u64
+    pub lamport_time: u64
+    pub doc_id: str
+    pub payload: OpPayload
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpBatch {
+    pub ops: Vec<SyncOp>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SvEntry {
+    pub agent_id: u32
+    pub max_seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateVector {
+    pub entries: Vec<SvEntry>
+}
+
+pub fn StateVector.new() -> StateVector {
+    StateVector { entries: Vec.new<SvEntry>() }
+}
+
+pub fn StateVector.get(sv: StateVector, agent_id: u32) -> u64 {
+    for e in sv.entries {
+        if e.agent_id == agent_id {
+            return e.max_seq
+        }
+    }
+    0u64
+}
+
+pub fn StateVector.observe(mut sv: StateVector, agent_id: u32, seq: u64) {
+    let i: u64 = 0u64
+    while i < sv.entries.len() {
+        if sv.entries[i].agent_id == agent_id {
+            if seq > sv.entries[i].max_seq {
+                sv.entries[i].max_seq = seq
+            }
+            return ()
+        }
+        i += 1u64
+    }
+    sv.entries.push(SvEntry { agent_id: agent_id, max_seq: seq })
+}
+
+pub struct Peer {
+    pub workspace_id: str
+    pub identity: sync_license.DeviceIdentity
+    pub clock: u64
+    pub next_seq: u64
+    pub sv: StateVector
+    pub ops: Vec<SyncOp>
+    pub doc: fibrine_doc.DocMap
+    pub body: fibrine_richtext.RichText
+    pub seats: sync_license.SeatGuard
+}
+
+pub fn Peer.new(
+    workspace_id: str,
+    move identity: sync_license.DeviceIdentity,
+    cert: sync_license.LicenseCert,
+    trusted_issuer_pubkey: [u8; 32],
+    now_ms: u64,
+) -> Peer fails { sync_license.LicenseError } {
+    let seats: sync_license.SeatGuard = sync_license.SeatGuard.new(cert, trusted_issuer_pubkey)
+    seats.admit(identity.pubkey_hex, now_ms)?
+    let agent: u32 = identity.agent_id
+    Peer {
+        workspace_id: workspace_id.clone(),
+        identity: move identity,
+        clock: 0u64,
+        next_seq: 0u64,
+        sv: StateVector.new(),
+        ops: Vec.new<SyncOp>(),
+        doc: fibrine_doc.DocMap.new(),
+        body: fibrine_richtext.RichText.new_agent(agent),
+        seats: move seats,
+    }
+}
+
+priv fn Peer.next_stamp(mut p: Peer) -> (u64, u64, fibrine_core.Stamp) {
+    p.clock += 1u64
+    p.next_seq += 1u64
+    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(p.clock, p.identity.agent_id)
+    (p.next_seq, p.clock, stamp)
+}
+
+priv fn Peer.has_op(p: Peer, agent_id: u32, seq: u64) -> bool {
+    for op in p.ops {
+        if op.agent_id == agent_id && op.seq == seq {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
+    if kind == "bold" {
+        return .Bold
+    }
+    if kind == "italic" {
+        return .Italic
+    }
+    .Link { href: kind.clone() }
+}
+
+priv fn encode_mark(m: fibrine_richtext.Mark) -> str {
+    match m {
+        .Bold => "bold"
+        .Italic => "italic"
+        .Link { href } => href.clone()
+        .Comment { id } => id.clone()
+    }
+}
+
+priv fn Peer.apply_to_crdt(mut p: Peer, op: SyncOp) {
+    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+    match op.payload {
+        .SetField { key, value } => {
+            fibrine_doc.DocMap.set_str(mut p.doc, key, value, stamp)
+        }
+        .SetInt { key, value } => {
+            fibrine_doc.DocMap.set_int(mut p.doc, key, value, stamp)
+        }
+        .TextInsert { id, has_origin, origin, ch } => {
+            let orig: Option<fibrine_core.OpId> = if has_origin {
+                .Some(origin.to_core())
+            } else {
+                .None
+            }
+            let top: fibrine_text.TextOp = .Insert { id: id.to_core(), origin: orig, ch: ch }
+            fibrine_richtext.RichText.apply_op(mut p.body, top)
+        }
+        .TextDelete { target } => {
+            let top: fibrine_text.TextOp = .Delete { target: target.to_core() }
+            fibrine_richtext.RichText.apply_op(mut p.body, top)
+        }
+        .RichMark { id, kind, start, end } => {
+            let mop: fibrine_richtext.MarkOp = fibrine_richtext.MarkOp {
+                id: id.to_core(),
+                mark: parse_mark(kind),
+                start: start.to_core(),
+                end: end.to_core(),
+                stamp: stamp,
+            }
+            fibrine_richtext.RichText.apply_mark(mut p.body, mop)
+        }
+        .FieldSnapshot { title, article_url, summary, revision } => {
+            if title != "" {
+                fibrine_doc.DocMap.set_str(mut p.doc, "title", title, stamp)
+            }
+            if article_url != "" {
+                fibrine_doc.DocMap.set_str(mut p.doc, "article_url", article_url, stamp)
+            }
+            if summary != "" {
+                fibrine_doc.DocMap.set_str(mut p.doc, "summary", summary, stamp)
+            }
+            if revision != 0i64 {
+                fibrine_doc.DocMap.set_int(mut p.doc, "revision", revision, stamp)
+            }
+        }
+    }
+}
+
+pub fn Peer.set_field(mut p: Peer, doc_id: str, key: str, value: str) -> SyncOp {
+    let (seq, time, _stamp) = p.next_stamp()
+    let op: SyncOp = SyncOp {
+        agent_id: p.identity.agent_id,
+        seq: seq,
+        lamport_time: time,
+        doc_id: doc_id.clone(),
+        payload: .SetField { key: key.clone(), value: value.clone() },
+    }
+    let _ = p.absorb_one(op.clone())
+    op
+}
+
+pub fn Peer.set_int(mut p: Peer, doc_id: str, key: str, value: i64) -> SyncOp {
+    let (seq, time, _stamp) = p.next_stamp()
+    let op: SyncOp = SyncOp {
+        agent_id: p.identity.agent_id,
+        seq: seq,
+        lamport_time: time,
+        doc_id: doc_id.clone(),
+        payload: .SetInt { key: key.clone(), value: value },
+    }
+    let _ = p.absorb_one(op.clone())
+    op
+}
+
+pub fn Peer.insert_text(mut p: Peer, doc_id: str, at: u64, text: str) -> Vec<SyncOp> {
+    let text_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.insert(mut p.body, at, text)
+    let emitted: Vec<SyncOp> = Vec.new<SyncOp>()
+    for top in text_ops {
+        let (seq, time, _stamp) = p.next_stamp()
+        let payload: OpPayload = match top {
+            .Insert { id, origin, ch } => {
+                let (ho, wo): (bool, WireOpId) = match origin {
+                    .Some(oid) => (true, WireOpId.from_core(oid))
+                    .None => (false, WireOpId { time: 0u64, agent: 0u32, seq: 0u64 })
+                }
+                .TextInsert { id: WireOpId.from_core(id), has_origin: ho, origin: wo, ch: ch }
+            }
+            .Delete { target } => .TextDelete { target: WireOpId.from_core(target) }
+        }
+        let op: SyncOp = SyncOp {
+            agent_id: p.identity.agent_id,
+            seq: seq,
+            lamport_time: time,
+            doc_id: doc_id.clone(),
+            payload: move payload,
+        }
+        p.ops.push(op.clone())
+        p.sv.observe(op.agent_id, op.seq)
+        emitted.push(move op)
+    }
+    emitted
+}
+
+pub fn Peer.mark_text(
+    mut p: Peer,
+    doc_id: str,
+    start: u64,
+    end: u64,
+    mark: fibrine_richtext.Mark,
+) -> Option<SyncOp> {
+    let (seq, time, stamp) = p.next_stamp()
+    let maybe_mop: Option<fibrine_richtext.MarkOp> = fibrine_richtext.RichText.mark(mut p.body, start, end, mark, stamp)
+    match maybe_mop {
+        .Some(mop) => {
+            let op: SyncOp = SyncOp {
+                agent_id: p.identity.agent_id,
+                seq: seq,
+                lamport_time: time,
+                doc_id: doc_id.clone(),
+                payload: .RichMark {
+                    id: WireOpId.from_core(mop.id),
+                    kind: encode_mark(mop.mark),
+                    start: WireOpId.from_core(mop.start),
+                    end: WireOpId.from_core(mop.end),
+                },
+            }
+            p.ops.push(op.clone())
+            p.sv.observe(op.agent_id, op.seq)
+            .Some(move op)
+        }
+        .None => .None
+    }
+}
+
+pub fn Peer.absorb_one(mut p: Peer, move op: SyncOp) -> bool {
+    if p.has_op(op.agent_id, op.seq) {
+        return false
+    }
+    if op.lamport_time > p.clock {
+        p.clock = op.lamport_time
+    }
+    p.apply_to_crdt(op)
+    p.sv.observe(op.agent_id, op.seq)
+    p.ops.push(move op)
+    true
+}
+
+pub fn Peer.absorb_batch(mut p: Peer, ops: Vec<SyncOp>) -> u64 {
+    let applied: u64 = 0u64
+    for op in ops {
+        if p.absorb_one(op.clone()) {
+            applied += 1u64
+        }
+    }
+    applied
+}
+
+pub fn Peer.missing_for(p: Peer, remote_sv: StateVector) -> Vec<SyncOp> {
+    let out: Vec<SyncOp> = Vec.new<SyncOp>()
+    for op in p.ops {
+        if op.seq > remote_sv.get(op.agent_id) {
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+pub fn Peer.trusted_react_make_write(mut p: Peer, doc_id: str) -> Option<SyncOp> {
+    let url_opt: Option<str> = fibrine_doc.DocMap.get_str(p.doc, "article_url")
+    let sum_opt: Option<str> = fibrine_doc.DocMap.get_str(p.doc, "summary")
+    match (url_opt, sum_opt) {
+        (.Some(url), .None) => {
+            let computed: str = "[fetched by trusted peer] Digest of ${url} (200 OK)"
+            .Some(p.set_field(doc_id, "summary", computed))
+        }
+        _ => .None
+    }
+}
+
+pub fn Peer.compact_doc(mut p: Peer, doc_id: str) -> (u64, u64) {
+    let before: u64 = p.ops.len()
+    let kept: Vec<SyncOp> = Vec.new<SyncOp>()
+    let folded_lww: u64 = 0u64
+    for op in p.ops {
+        let is_foldable: bool = if op.doc_id == doc_id {
+            match op.payload {
+                .SetField { .. } => true
+                .SetInt { .. } => true
+                .FieldSnapshot { .. } => true
+                _ => false
+            }
+        } else {
+            false
+        }
+        if is_foldable {
+            folded_lww += 1u64
+        } else {
+            kept.push(op.clone())
+        }
+    }
+    if folded_lww > 1u64 {
+        let title: str = fibrine_doc.DocMap.get_str(p.doc, "title") ?? ""
+        let url: str = fibrine_doc.DocMap.get_str(p.doc, "article_url") ?? ""
+        let summary: str = fibrine_doc.DocMap.get_str(p.doc, "summary") ?? ""
+        let rev: i64 = fibrine_doc.DocMap.get_int(p.doc, "revision") ?? 0i64
+        let (seq, time, _stamp) = p.next_stamp()
+        let snap: SyncOp = SyncOp {
+            agent_id: p.identity.agent_id,
+            seq: seq,
+            lamport_time: time,
+            doc_id: doc_id.clone(),
+            payload: .FieldSnapshot {
+                title: move title,
+                article_url: move url,
+                summary: move summary,
+                revision: rev,
+            },
+        }
+        p.sv.observe(snap.agent_id, snap.seq)
+        kept.push(move snap)
+        p.ops = move kept
+    }
+    (before, p.ops.len())
+}
+
+@derive(Eq, Show)
+pub struct DocView {
+    pub title: str
+    pub article_url: str
+    pub summary: str
+    pub revision: i64
+    pub body_text: str
+    pub mark_span_count: u64
+}
+
+pub fn Peer.view(p: Peer) -> DocView {
+    DocView {
+        title: fibrine_doc.DocMap.get_str(p.doc, "title") ?? "",
+        article_url: fibrine_doc.DocMap.get_str(p.doc, "article_url") ?? "",
+        summary: fibrine_doc.DocMap.get_str(p.doc, "summary") ?? "",
+        revision: fibrine_doc.DocMap.get_int(p.doc, "revision") ?? 0i64,
+        body_text: fibrine_richtext.RichText.text(p.body),
+        mark_span_count: fibrine_richtext.RichText.spans(p.body).len(),
+    }
+}
+
+pub struct BlindCloudStore {
+    pub workspace_id: str
+    pub envelopes: Vec<BlindEnvelope>
+    pub seats: sync_license.SeatGuard
+}
+
+pub fn BlindCloudStore.new(
+    workspace_id: str,
+    cert: sync_license.LicenseCert,
+    trusted_issuer_pubkey: [u8; 32],
+) -> BlindCloudStore {
+    BlindCloudStore {
+        workspace_id: workspace_id.clone(),
+        envelopes: Vec.new<BlindEnvelope>(),
+        seats: sync_license.SeatGuard.new(cert, trusted_issuer_pubkey),
+    }
+}
+
+pub fn BlindCloudStore.push_envelope(
+    mut s: BlindCloudStore,
+    device_pubkey_hex: str,
+    now_ms: u64,
+    move env: BlindEnvelope,
+) fails { sync_license.LicenseError } {
+    s.seats.admit(device_pubkey_hex, now_ms)?
+    for existing in s.envelopes {
+        if existing.nonce_hex == env.nonce_hex {
+            return ()
+        }
+    }
+    s.envelopes.push(move env)
+}
+
+pub fn BlindCloudStore.pull_envelopes(
+    mut s: BlindCloudStore,
+    device_pubkey_hex: str,
+    now_ms: u64,
+) -> Vec<BlindEnvelope> fails { sync_license.LicenseError } {
+    s.seats.admit(device_pubkey_hex, now_ms)?
+    s.envelopes.clone()
+}

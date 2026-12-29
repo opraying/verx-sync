@@ -1,0 +1,12 @@
+/// sync_transport_ws — Lightweight RFC 6455 WebSocket + HTTP/1.1 Upgrade client/server
+/// and `sync_transport.Link` layer over `std.sys.Net` (zero FFI, zero pkg/http bloat).
+/// Maps 1-to-1 to host `caps/lasting` `service Sockets` on Apple/Android/Web.
+Package {
+    name: "sync_transport_ws"
+    version: "0.1.0"
+    caps: [.Net]
+    test_caps: [.Net]
+    deps: [
+        Dep { name: "sync_transport" }
+    ]
+}

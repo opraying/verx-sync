@@ -1,0 +1,16 @@
+/// sync_core — CRDT-native local-first sync on top of elcoosp/fibrine:
+/// State Vector delta sync, compaction, ChaCha20-Poly1305 blind cloud envelopes,
+/// and trust-boundary dual mode (trusted P2P/backend makeWrite vs untrusted blind cloud).
+Package {
+    name: "sync_core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "fibrine_core" }
+        Dep { name: "fibrine_text" }
+        Dep { name: "fibrine_doc" }
+        Dep { name: "fibrine_richtext" }
+        Dep { name: "fibrine_undo" }
+        Dep { name: "sync_license" }
+    ]
+}

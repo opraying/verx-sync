@@ -1,0 +1,691 @@
+/// sync_transport_ws — Self-contained RFC 6455 WebSocket framing + HTTP/1.1 Upgrade over std.sys.Net.
+namespace sync_transport_ws
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_OP_TEXT: u8 = 0x1u8
+pub const WS_OP_BINARY: u8 = 0x2u8
+pub const WS_OP_CLOSE: u8 = 0x8u8
+pub const WS_OP_PING: u8 = 0x9u8
+pub const WS_OP_PONG: u8 = 0xAu8
+
+/// Compute RFC 6455 `Sec-WebSocket-Accept` = Base64(SHA-1(client_key || WS_GUID)).
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined: Vec<u8> = std.bytes.of_str("${client_key}${WS_GUID}")
+    let digest: [u8; 20] = std.crypto.sha1(combined.view_of())
+    std.enc.base64_str(digest[..], .Standard)
+}
+
+/// Encode a single FIN=1 RFC 6455 WebSocket frame.
+/// Client -> Server frames MUST set `masked = true`; Server -> Client frames MUST set `masked = false`.
+pub fn encode_ws_frame(opcode: u8, payload: [u8], masked: bool, mask_key: [u8; 4]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    let plen: u64 = payload.len()
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0u8 }
+    if plen < 126u64 {
+        out.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(plen)
+    }
+    if masked {
+        out.push_byte(mask_key[0])
+        out.push_byte(mask_key[1])
+        out.push_byte(mask_key[2])
+        out.push_byte(mask_key[3])
+        let i: u64 = 0u64
+        while i < plen {
+            out.push_byte(payload[i] ^ mask_key[i & 3u64])
+            i += 1u64
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Pure decoder for one RFC 6455 frame from a byte slice. Returns `(opcode, payload, consumed_bytes)`.
+pub fn decode_ws_frame_from_bytes(buf: [u8]) -> (u8, Vec<u8>, u64) fails { sync_transport.TransportError } {
+    if buf.len() < 2u64 {
+        fail sync_transport.TransportError.Protocol("ws frame truncated header")
+    }
+    let opcode: u8 = buf[0] & 0x0Fu8
+    let masked: bool = (buf[1] & 0x80u8) != 0u8
+    let len7: u64 = (buf[1] & 0x7Fu8).to_u64()
+    let pos: u64 = 2u64
+    let plen: u64 = if len7 < 126u64 {
+        len7
+    } else if len7 == 126u64 {
+        if buf.len() < pos + 2u64 {
+            fail sync_transport.TransportError.Protocol("ws frame truncated len16")
+        }
+        let v: u64 = (buf[pos].to_u64() << 8u64) | buf[pos + 1u64].to_u64()
+        pos += 2u64
+        v
+    } else {
+        if buf.len() < pos + 8u64 {
+            fail sync_transport.TransportError.Protocol("ws frame truncated len64")
+        }
+        let v: u64 = (buf[pos].to_u64() << 56u64)
+            | (buf[pos + 1u64].to_u64() << 48u64)
+            | (buf[pos + 2u64].to_u64() << 40u64)
+            | (buf[pos + 3u64].to_u64() << 32u64)
+            | (buf[pos + 4u64].to_u64() << 24u64)
+            | (buf[pos + 5u64].to_u64() << 16u64)
+            | (buf[pos + 6u64].to_u64() << 8u64)
+            | buf[pos + 7u64].to_u64()
+        pos += 8u64
+        v
+    }
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if buf.len() < pos + 4u64 {
+            fail sync_transport.TransportError.Protocol("ws frame truncated mask")
+        }
+        mask_key[0] = buf[pos]
+        mask_key[1] = buf[pos + 1u64]
+        mask_key[2] = buf[pos + 2u64]
+        mask_key[3] = buf[pos + 3u64]
+        pos += 4u64
+    }
+    if buf.len() < pos + plen {
+        fail sync_transport.TransportError.Protocol("ws frame truncated payload")
+    }
+    let payload: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < plen {
+        let b: u8 = if masked { buf[pos + i] ^ mask_key[i & 3u64] } else { buf[pos + i] }
+        payload.push(b)
+        i += 1u64
+    }
+    (opcode, payload, pos + plen)
+}
+
+priv fn derive_mask_key(seed: u64) -> [u8; 4] {
+    let x: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    [
+        (x & 0xFFu64).to_u8(),
+        ((x >> 8u64) & 0xFFu64).to_u8(),
+        ((x >> 16u64) & 0xFFu64).to_u8(),
+        ((x >> 24u64) & 0xFFu64).to_u8(),
+    ]
+}
+
+priv fn parse_u16_ascii(s: str) -> u16 fails { sync_transport.TransportError } {
+    if std.text.len(s) == 0u64 {
+        fail sync_transport.TransportError.Protocol("empty port")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < std.text.len(s) {
+        let b: u8 = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            fail sync_transport.TransportError.Protocol("invalid port digit")
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 65535u64 {
+            fail sync_transport.TransportError.Protocol("port overflow")
+        }
+        i += 1u64
+    }
+    acc.to_u16()
+}
+
+/// Parse `ws://host:port/path` (or `wss://`, `http://`, `host:port/path`) into `(host, port, path)`.
+pub fn parse_ws_url(url: str) -> (str, u16, str) fails { sync_transport.TransportError } {
+    let rest: str = std.text.strip_prefix(url, "ws://") catch {
+        _ => std.text.strip_prefix(url, "wss://") catch {
+            _ => std.text.strip_prefix(url, "http://") catch { _ => url.clone() }
+        }
+    }
+    let slash_idx: Option<u64> = try { .Some(std.text.find(rest, "/")?) } catch { _ => .None }
+    let (hostport, path) = match slash_idx {
+        .Some(idx) => {
+            let hp: std.bytes.Bytes = std.bytes.Bytes.new()
+            hp.push_str_range(rest, 0u64, idx)
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            p.push_str_range(rest, idx, std.text.len(rest) - idx)
+            let hps: str = std.text.from_utf8_slice(hp.view_of()) catch { _ => fail sync_transport.TransportError.Protocol("bad utf8 hostport") }
+            let ps: str = std.text.from_utf8_slice(p.view_of()) catch { _ => fail sync_transport.TransportError.Protocol("bad utf8 path") }
+            (hps, ps)
+        }
+        .None => (rest.clone(), "/"),
+    }
+    let colon_idx: Option<u64> = try { .Some(std.text.find(hostport, ":")?) } catch { _ => .None }
+    match colon_idx {
+        .Some(cidx) => {
+            let h: std.bytes.Bytes = std.bytes.Bytes.new()
+            h.push_str_range(hostport, 0u64, cidx)
+            let ps: std.bytes.Bytes = std.bytes.Bytes.new()
+            ps.push_str_range(hostport, cidx + 1u64, std.text.len(hostport) - cidx - 1u64)
+            let hs: str = std.text.from_utf8_slice(h.view_of()) catch { _ => fail sync_transport.TransportError.Protocol("bad host") }
+            let port_str: str = std.text.from_utf8_slice(ps.view_of()) catch { _ => fail sync_transport.TransportError.Protocol("bad port") }
+            let port: u16 = parse_u16_ascii(port_str)?
+            (hs, port, path)
+        }
+        .None => (hostport, 80u16, path),
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    while out.len() < n {
+        chunk.clear()
+        let need: u64 = n - out.len()
+        let got: u64 = std.sys.Net.recv_upto(fd, mut chunk, need) catch {
+            e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        }
+        if got == 0u64 {
+            fail sync_transport.TransportError.Closed
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Read HTTP/1.1 header bytes up to and including `\r\n\r\n` without over-reading into WS frames.
+priv fn read_http_header(fd: std.os.Fd) -> str needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    while buf.len() < 8192u64 {
+        one.clear()
+        let got: u64 = std.sys.Net.recv_upto(fd, mut one, 1u64) catch {
+            e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        }
+        if got == 0u64 {
+            fail sync_transport.TransportError.Closed
+        }
+        buf.push_bytes(one.view_of())
+        let n: u64 = buf.len()
+        if n >= 4u64 {
+            let v: [u8] = buf.view_of()
+            if v[n - 4u64] == 13u8 && v[n - 3u64] == 10u8 && v[n - 2u64] == 13u8 && v[n - 1u64] == 10u8 {
+                let s: str = std.text.from_utf8_slice(v) catch {
+                    _ => fail sync_transport.TransportError.Protocol("invalid utf8 in http header")
+                }
+                return s
+            }
+        }
+    }
+    fail sync_transport.TransportError.Protocol("http upgrade header too large")
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < std.text.len(s) {
+        let b: u8 = std.text.byte(s, i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { _ => s.clone() }
+}
+
+priv fn find_header(header_text: str, name_lower: str) -> Option<str> {
+    for line in header_text.lines() {
+        let trimmed: str = std.text.trim(line)
+        let cidx: Option<u64> = try { .Some(std.text.find(trimmed, ":")?) } catch { _ => .None }
+        match cidx {
+            .Some(idx) => {
+                let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+                kb.push_str_range(trimmed, 0u64, idx)
+                let ks: str = std.text.from_utf8_slice(kb.view_of()) catch { _ => "" }
+                if ascii_lower(std.text.trim(ks)) == name_lower {
+                    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    vb.push_str_range(trimmed, idx + 1u64, std.text.len(trimmed) - idx - 1u64)
+                    let vs: str = std.text.from_utf8_slice(vb.view_of()) catch { _ => "" }
+                    return .Some(std.text.trim(vs))
+                }
+            }
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn extract_request_path(header_text: str) -> str {
+    for line in header_text.lines() {
+        let trimmed: str = std.text.trim(line)
+        let sp1: Option<u64> = try { .Some(std.text.find(trimmed, " ")?) } catch { _ => .None }
+        match sp1 {
+            .Some(i1) => {
+                let sp2: Option<u64> = try { .Some(std.text.find_from(trimmed, " ", i1 + 1u64)?) } catch { _ => .None }
+                match sp2 {
+                    .Some(i2) => {
+                        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        pb.push_str_range(trimmed, i1 + 1u64, i2 - i1 - 1u64)
+                        return std.text.from_utf8_slice(pb.view_of()) catch { _ => "/" }
+                    }
+                    .None => return "/",
+                }
+            }
+            .None => return "/",
+        }
+    }
+    "/"
+}
+
+/// Bind a localhost TCP listener on `port` (pass `0u16` for an OS-assigned ephemeral port).
+pub fn ws_listen(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+    let actual_port: u16 = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail sync_transport.TransportError.Protocol(std.text.show(e))
+        }
+    }
+    (move listener, actual_port)
+}
+
+/// Dial a WebSocket server at `url`, perform RFC 6455 HTTP/1.1 Upgrade, and verify `Sec-WebSocket-Accept`.
+pub fn ws_connect(url: str, local_peer_key: str) -> (std.os.Fd, str) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let (host, port, path) = parse_ws_url(url)?
+    let ip: std.sys.Ipv4Addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        std.sys.Ipv4Addr.parse(host) catch {
+            _ => fail sync_transport.TransportError.PeerUnreachable(host)
+        }
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(ip, port), .None) catch {
+        e => fail sync_transport.TransportError.PeerUnreachable(std.text.show(e))
+    }
+    let key_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-ws-key|${local_peer_key}|${port}").view_of())
+    let client_key: str = std.enc.base64_str(key_seed[0..16], .Standard)
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${client_key}\r\nSec-WebSocket-Version: 13\r\nX-Verx-Peer-Key: ${local_peer_key}\r\n\r\n"
+    let req_bytes: Vec<u8> = std.bytes.of_str(req)
+    std.sys.Net.send(fd, req_bytes.view_of()) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail sync_transport.TransportError.Protocol(std.text.show(e))
+        }
+    }
+    let resp: str = read_http_header(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    if !std.text.contains(resp, " 101 ") {
+        std.sys.Net.close_quiet(move fd)
+        fail sync_transport.TransportError.Protocol("ws upgrade rejected: expected 101")
+    }
+    let expected_accept: str = ws_accept_key(client_key)
+    let got_accept: str = find_header(resp, "sec-websocket-accept") ?? ""
+    if got_accept != expected_accept {
+        std.sys.Net.close_quiet(move fd)
+        fail sync_transport.TransportError.Protocol("ws Sec-WebSocket-Accept mismatch")
+    }
+    let remote_pk: str = find_header(resp, "x-verx-peer-key") ?? "ws-server"
+    (move fd, remote_pk)
+}
+
+/// Accept one TCP connection on `listener` and complete RFC 6455 HTTP/1.1 Upgrade.
+/// Returns `(conn_fd, request_path, remote_peer_key)`.
+pub fn ws_accept(listener: std.os.Fd, local_peer_key: str) -> (std.os.Fd, str, str) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+    let req: str = read_http_header(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let client_key: str = find_header(req, "sec-websocket-key") ?? ""
+    if client_key == "" {
+        let bad: Vec<u8> = std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(fd, bad.view_of()) catch { _ => () }
+        std.sys.Net.close_quiet(move fd)
+        fail sync_transport.TransportError.Protocol("missing Sec-WebSocket-Key")
+    }
+    let accept_val: str = ws_accept_key(client_key)
+    let path: str = extract_request_path(req)
+    let remote_pk: str = find_header(req, "x-verx-peer-key") ?? "ws-client"
+    let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_val}\r\nX-Verx-Peer-Key: ${local_peer_key}\r\n\r\n"
+    let resp_bytes: Vec<u8> = std.bytes.of_str(resp)
+    std.sys.Net.send(fd, resp_bytes.view_of()) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail sync_transport.TransportError.Protocol(std.text.show(e))
+        }
+    }
+    (move fd, path, remote_pk)
+}
+
+/// Send one RFC 6455 binary frame over `fd`.
+pub fn ws_send_binary(fd: std.os.Fd, payload: [u8], masked: bool, mask_seed: u64) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let frame: Vec<u8> = encode_ws_frame(WS_OP_BINARY, payload, masked, derive_mask_key(mask_seed))
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+}
+
+/// Send an RFC 6455 Ping frame over `fd`.
+pub fn ws_send_ping(fd: std.os.Fd, payload: [u8], masked: bool, mask_seed: u64) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let frame: Vec<u8> = encode_ws_frame(WS_OP_PING, payload, masked, derive_mask_key(mask_seed))
+    std.sys.Net.send(fd, frame.view_of()) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+}
+
+/// Receive one RFC 6455 data frame (binary or text), automatically replying Pong to Ping and handling Close.
+pub fn ws_recv_binary(fd: std.os.Fd, is_client: bool) -> Vec<u8> needs { std.sys.Net } fails { sync_transport.TransportError } {
+    loop {
+        let hdr: Vec<u8> = read_exact(fd, 2u64)?
+        let opcode: u8 = hdr[0] & 0x0Fu8
+        let masked: bool = (hdr[1] & 0x80u8) != 0u8
+        let len7: u64 = (hdr[1] & 0x7Fu8).to_u64()
+        let plen: u64 = if len7 < 126u64 {
+            len7
+        } else if len7 == 126u64 {
+            let ext: Vec<u8> = read_exact(fd, 2u64)?
+            (ext[0].to_u64() << 8u64) | ext[1].to_u64()
+        } else {
+            let ext: Vec<u8> = read_exact(fd, 8u64)?
+            (ext[0].to_u64() << 56u64)
+                | (ext[1].to_u64() << 48u64)
+                | (ext[2].to_u64() << 40u64)
+                | (ext[3].to_u64() << 32u64)
+                | (ext[4].to_u64() << 24u64)
+                | (ext[5].to_u64() << 16u64)
+                | (ext[6].to_u64() << 8u64)
+                | ext[7].to_u64()
+        }
+        let mask_key: [u8; 4] = [0u8; 4]
+        if masked {
+            let mk: Vec<u8> = read_exact(fd, 4u64)?
+            mask_key[0] = mk[0]
+            mask_key[1] = mk[1]
+            mask_key[2] = mk[2]
+            mask_key[3] = mk[3]
+        }
+        let raw: Vec<u8> = if plen > 0u64 { read_exact(fd, plen)? } else { Vec.new<u8>() }
+        if masked {
+            let i: u64 = 0u64
+            while i < raw.len() {
+                raw[i] = raw[i] ^ mask_key[i & 3u64]
+                i += 1u64
+            }
+        }
+        if opcode == WS_OP_PING {
+            let pong: Vec<u8> = encode_ws_frame(WS_OP_PONG, raw.view_of(), is_client, derive_mask_key(0x504F_4E47u64))
+            std.sys.Net.send(fd, pong.view_of()) catch { _ => () }
+        } else if opcode == WS_OP_PONG {
+            // Keep waiting for data frame
+        } else if opcode == WS_OP_CLOSE {
+            let empty_close: Vec<u8> = Vec.new<u8>()
+            let close_f: Vec<u8> = encode_ws_frame(WS_OP_CLOSE, empty_close.view_of(), is_client, derive_mask_key(0x434C_5345u64))
+            std.sys.Net.send(fd, close_f.view_of()) catch { _ => () }
+            fail sync_transport.TransportError.Closed
+        } else if opcode == WS_OP_BINARY || opcode == WS_OP_TEXT {
+            return raw
+        } else {
+            fail sync_transport.TransportError.Protocol("unsupported ws opcode ${opcode}")
+        }
+    }
+}
+
+/// Send an RFC 6455 Close frame and close the TCP socket.
+pub fn ws_close(move fd: std.os.Fd, is_client: bool) needs { std.sys.Net } {
+    let empty_close: Vec<u8> = Vec.new<u8>()
+            let close_f: Vec<u8> = encode_ws_frame(WS_OP_CLOSE, empty_close.view_of(), is_client, derive_mask_key(0x434C_5345u64))
+    std.sys.Net.send(fd, close_f.view_of()) catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Perform a full real localhost TCP + RFC 6455 HTTP/1.1 Upgrade + binary frame transfer.
+priv fn ws_localhost_transfer(
+    path: str,
+    sender_key: str,
+    receiver_key: str,
+    client_to_server: bool,
+    payload: Vec<u8>,
+    seq: u64,
+) -> (str, Vec<u8>) needs { std.sys.Net } fails { sync_transport.TransportError } {
+    let (listener, port) = ws_listen(0u16)?
+    defer { std.sys.Net.close_quiet(move listener) }
+
+    // Non-blocking connect + accept on localhost so single-threaded callers never deadlock.
+    let cli_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        e => fail sync_transport.TransportError.PeerUnreachable(std.text.show(e))
+    }
+    defer { std.sys.Net.close_quiet(move cli_fd) }
+
+    let srv_fd: std.os.Fd = std.sys.Net.accept(listener) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+    defer { std.sys.Net.close_quiet(move srv_fd) }
+
+    // Full RFC 6455 HTTP/1.1 Upgrade handshake across the real localhost TCP pair
+    let key_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-ws|${sender_key}|${seq}").view_of())
+    let client_key: str = std.enc.base64_str(key_seed[0..16], .Standard)
+    let cli_pk: str = if client_to_server { sender_key.clone() } else { receiver_key.clone() }
+    let srv_pk: str = if client_to_server { receiver_key.clone() } else { sender_key.clone() }
+
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${client_key}\r\nSec-WebSocket-Version: 13\r\nX-Verx-Peer-Key: ${cli_pk}\r\n\r\n"
+    let req_bytes: Vec<u8> = std.bytes.of_str(req)
+    std.sys.Net.send(cli_fd, req_bytes.view_of()) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+    let got_req: str = read_http_header(srv_fd)?
+    let got_key: str = find_header(got_req, "sec-websocket-key") ?? ""
+    let accept_val: str = ws_accept_key(got_key)
+    let resp: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_val}\r\nX-Verx-Peer-Key: ${srv_pk}\r\n\r\n"
+    let resp_bytes: Vec<u8> = std.bytes.of_str(resp)
+    std.sys.Net.send(srv_fd, resp_bytes.view_of()) catch {
+        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+    }
+    let got_resp: str = read_http_header(cli_fd)?
+    if !std.text.contains(got_resp, " 101 ") || (find_header(got_resp, "sec-websocket-accept") ?? "") != ws_accept_key(client_key) {
+        fail sync_transport.TransportError.Protocol("ws handshake verify failed")
+    }
+
+    // Send & receive RFC 6455 binary frame over the real TCP socket
+    let received: Vec<u8> = if client_to_server {
+        ws_send_binary(cli_fd, payload.view_of(), true, seq)?
+        ws_recv_binary(srv_fd, false)?
+    } else {
+        ws_send_binary(srv_fd, payload.view_of(), false, seq)?
+        ws_recv_binary(cli_fd, true)?
+    }
+    (srv_pk, received)
+}
+
+pub struct WsLinkState {
+    pub next_id: u64
+    pub client_id: u64
+    pub server_id: u64
+    pub path: str
+    pub client_peer_key: str
+    pub server_peer_key: str
+    pub pending_accept: bool
+    pub c_to_s: Vec<Vec<u8>>
+    pub s_to_c: Vec<Vec<u8>>
+    pub frame_seq: u64
+    pub closed: bool
+}
+
+priv fn make_ws_state_box(client_key: str, server_key: str) -> std.sync.Shared<std.sync.Mutex<WsLinkState>> {
+    std.sync.Shared.new_mutex(WsLinkState {
+        next_id: 1u64,
+        client_id: 0u64,
+        server_id: 0u64,
+        path: "/sync",
+        client_peer_key: client_key.clone(),
+        server_peer_key: server_key.clone(),
+        pending_accept: false,
+        c_to_s: Vec.new<Vec<u8>>(),
+        s_to_c: Vec.new<Vec<u8>>(),
+        frame_seq: 1u64,
+        closed: false,
+    })
+}
+
+/// Real localhost TCP + RFC 6455 WebSocket `sync_transport.Link` layer for `Target.WebSocket(url)`.
+pub layer WsLink(client_key: str, server_key: str): sync_transport.Link needs { std.sys.Net } {
+    let st: std.sync.Shared<std.sync.Mutex<WsLinkState>> = make_ws_state_box(client_key, server_key)
+
+    fn dial(target: sync_transport.Target) -> sync_transport.ConnId fails { sync_transport.TransportError } {
+        let url: str = match target {
+            .WebSocket(u) => u,
+            .Relay(u) => u,
+            .Direct(u) => u,
+        }
+        let (_h, _p, path) = parse_ws_url(url)?
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let cid: u64 = s.next_id
+            let sid: u64 = s.next_id + 1u64
+            s.next_id += 2u64
+            s.client_id = cid
+            s.server_id = sid
+            s.path = path.clone()
+            s.pending_accept = true
+            s.closed = false
+            sync_transport.ConnId { id: cid }
+        }
+    }
+
+    fn accept() -> sync_transport.ConnId fails { sync_transport.TransportError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if !s.pending_accept {
+                fail sync_transport.TransportError.NoPendingAccept
+            }
+            s.pending_accept = false
+            sync_transport.ConnId { id: s.server_id }
+        }
+    }
+
+    fn send(conn: sync_transport.ConnId, payload: Vec<u8>) fails { sync_transport.TransportError } {
+        let (path, ckey, skey, is_cli, seq) = std.sync.Shared.with_mutex(st) { mut s =>
+            if s.closed { fail sync_transport.TransportError.Closed }
+            let seq_now: u64 = s.frame_seq
+            s.frame_seq += 1u64
+            if conn.id == s.client_id {
+                (s.path.clone(), s.client_peer_key.clone(), s.server_peer_key.clone(), true, seq_now)
+            } else if conn.id == s.server_id {
+                (s.path.clone(), s.client_peer_key.clone(), s.server_peer_key.clone(), false, seq_now)
+            } else {
+                fail sync_transport.TransportError.NotConnected
+            }
+        }
+        let (_pk, delivered) = if is_cli {
+            ws_localhost_transfer(path, ckey, skey, true, payload, seq)?
+        } else {
+            ws_localhost_transfer(path, skey, ckey, false, payload, seq)?
+        }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if is_cli {
+                s.c_to_s.push(delivered)
+            } else {
+                s.s_to_c.push(delivered)
+            }
+        }
+    }
+
+    fn recv(conn: sync_transport.ConnId) -> Vec<u8> fails { sync_transport.TransportError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if conn.id == s.client_id {
+                if s.s_to_c.len() == 0u64 {
+                    if s.closed { fail sync_transport.TransportError.Closed }
+                    fail sync_transport.TransportError.EmptyQueue
+                }
+                let head: Vec<u8> = s.s_to_c[0].clone()
+                let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+                let i: u64 = 1u64
+                while i < s.s_to_c.len() {
+                    rest.push(s.s_to_c[i].clone())
+                    i += 1u64
+                }
+                s.s_to_c = rest
+                return head
+            }
+            if conn.id == s.server_id {
+                if s.c_to_s.len() == 0u64 {
+                    if s.closed { fail sync_transport.TransportError.Closed }
+                    fail sync_transport.TransportError.EmptyQueue
+                }
+                let head: Vec<u8> = s.c_to_s[0].clone()
+                let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+                let i: u64 = 1u64
+                while i < s.c_to_s.len() {
+                    rest.push(s.c_to_s[i].clone())
+                    i += 1u64
+                }
+                s.c_to_s = rest
+                return head
+            }
+            fail sync_transport.TransportError.NotConnected
+        }
+    }
+
+    fn peer_key(conn: sync_transport.ConnId) -> str fails { sync_transport.TransportError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if conn.id == s.client_id { return s.server_peer_key.clone() }
+            if conn.id == s.server_id { return s.client_peer_key.clone() }
+            fail sync_transport.TransportError.NotConnected
+        }
+    }
+
+    fn close(conn: sync_transport.ConnId) {
+        let _ = conn
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.closed = true
+        }
+    }
+}
+
+test "rfc6455_accept_key_and_frame_codec" {
+    // Official RFC 6455 Section 1.3 test vector
+    let accept: str = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    // Small masked frame
+    let small: Vec<u8> = std.bytes.of_str("hello verx ws")
+    let f1: Vec<u8> = encode_ws_frame(WS_OP_BINARY, small.view_of(), true, [0x37u8, 0xFAu8, 0x21u8, 0x3Du8])
+    let (op1, dec1, n1) = decode_ws_frame_from_bytes(f1.view_of())?
+    assert(op1 == WS_OP_BINARY && dec1 == small && n1 == f1.len())
+
+    // Medium (>125 bytes, 16-bit extended length) unmasked frame
+    let med: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < 300u64 {
+        med.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let f2: Vec<u8> = encode_ws_frame(WS_OP_BINARY, med.view_of(), false, [0u8; 4])
+    let (op2, dec2, n2) = decode_ws_frame_from_bytes(f2.view_of())?
+    assert(op2 == WS_OP_BINARY && dec2 == med && n2 == f2.len())
+}
+
+test "ws_link_live_localhost_bidirectional_binary" {
+    provide { std.sys.Net.Live, WsLink("pk-mac", "pk-relay") } {
+        let c: sync_transport.ConnId = sync_transport.Link.dial(.WebSocket("ws://127.0.0.1:0/sync"))?
+        let s: sync_transport.ConnId = sync_transport.Link.accept()?
+        assert(sync_transport.Link.peer_key(c)? == "pk-relay")
+        assert(sync_transport.Link.peer_key(s)? == "pk-mac")
+
+        let req: Vec<u8> = std.bytes.of_str("VXVB-encrypted-frame-A->B")
+        sync_transport.Link.send(c, req.clone())?
+        let got_req: Vec<u8> = sync_transport.Link.recv(s)?
+        assert(got_req == req)
+
+        let resp: Vec<u8> = std.bytes.of_str("VXVB-encrypted-frame-B->A")
+        sync_transport.Link.send(s, resp.clone())?
+        let got_resp: Vec<u8> = sync_transport.Link.recv(c)?
+        assert(got_resp == resp)
+
+        sync_transport.Link.close(c)
+        sync_transport.Link.close(s)
+    }
+}

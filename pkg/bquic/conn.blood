@@ -1,0 +1,1117 @@
+/// A QUIC connection without sockets and clocks: packets go in and come out, and the caller says what time it is.
+namespace bquic
+
+/// How long the ids are that we give out. Each packet to us has one in it. RFC 9000, section 7.2, asks for 8 at least where a
+/// client makes up the server's first.
+pub const CID_LEN: u64 = 8
+/// How many ids of ours the peer may hold, and how many of the peer's we hold.
+const CIDS: u64 = 4
+const NEVER: u64 = std.u64.MAX
+const MS: u64 = 1_000_000
+/// How long an ACK of 1-RTT packets waits at most, in ms.
+const ACK_DELAY: u64 = 25
+/// How much of a first message may come out of order before anybody has set `handshake_buffer`.
+const CRYPTO_ROOM: u64 = 65_536
+/// How many packets wait for keys that the handshake has yet to bring.
+priv const HELD_MOST: u64 = 16
+/// How many tickets wait for the app.
+priv const TICKETS: u64 = 4
+/// How many tokens a client keeps, and how long one may be: it has to go into each first packet.
+const TOKENS: u64 = 8
+const TOKEN_MOST: u64 = 512
+const DATAGRAM_COST: u64 = 64
+
+const INITIAL: u64 = 0
+const HANDSHAKE: u64 = 1
+const APP: u64 = 2
+
+/// The keys of one level.
+linear struct Guard {
+    read: Option<bquic_wire.Keys>,
+    write: Option<bquic_wire.Keys>,
+}
+
+fn Guard.new() -> Guard { Guard { read: .None, write: .None } }
+
+fn set_key(mut slot: Option<bquic_wire.Keys>, move with: Option<bquic_wire.Keys>) needs { bquic_native.Native } {
+    let old = std.mem.replace(mut slot, move with)
+    if move old is .Some(k) { k.wipe() }
+}
+
+fn Guard.wipe(mut g: Guard) needs { bquic_native.Native } {
+    set_key(mut g.read, .None)
+    set_key(mut g.write, .None)
+}
+
+fn Guard.close(move g: Guard) needs { bquic_native.Native } {
+    let Guard { read, write } = move g
+    if move read is .Some(k) { k.wipe() }
+    if move write is .Some(k) { k.wipe() }
+}
+
+/// One packet number space.
+struct Numbers {
+    got: bquic_recovery.Received,
+    log: Log,
+    /// The highest number of ours that the peer acknowledged.
+    acked: Option<u64>,
+    /// So many packets that want an answer have to go, whatever the window says.
+    probes: u64,
+}
+
+fn Numbers.new(ack_delay: u64) -> Numbers { Numbers { got: bquic_recovery.Received.new(ack_delay), log: Log.new(), acked: .None, probes: 0 } }
+
+/// The handshake's bytes at one level.
+struct Crypto {
+    out: Sending,
+    into: Receiving,
+}
+
+/// An id that we gave out.
+@derive(Copy)
+struct Mine { seq: u64, cid: bquic_wire.ConnectionId, token: [u8; 16] }
+
+/// An id that the peer gave us.
+@derive(Copy)
+struct Theirs { seq: u64, cid: bquic_wire.ConnectionId, token: Option<[u8; 16]> }
+
+/// One path: two addresses, with packet numbers, ids and measurements of its own.
+struct Way {
+    id: u32,
+    stage: Stage,
+    local: std.sys.SocketAddr,
+    remote: std.sys.SocketAddr,
+    net: bquic_recovery.Path,
+    nums: Numbers,
+    mine: Vec<Mine>,
+    mine_next: u64,
+    /// The peer shall give back those below this one. When it was last asked for that, or the handshake was confirmed.
+    mine_from: u64,
+    mine_since: u64,
+    /// The first is in use.
+    theirs: Vec<Theirs>,
+    /// The peer wants none of its ids below this one used.
+    retired_to: u64,
+    /// The peer is known to be at `remote`.
+    proven: bool,
+    /// Where it was before, our address and its own, if that was certain.
+    before: Option<(std.sys.SocketAddr, std.sys.SocketAddr)>,
+    /// When it goes back there, if the peer has not answered where it is now.
+    back_at: u64,
+    /// Bytes, for the limit before that.
+    came: u64,
+    went: u64,
+    /// For the application, since the path began.
+    pkt_sent: u64,
+    bytes_sent: u64,
+    pkt_recv: u64,
+    bytes_recv: u64,
+    frames_sent: FrameStats,
+    frames_recv: FrameStats,
+    /// The spin bit of what goes out here, as `put_short_header` takes it.
+    spin: u8,
+    /// That limit is reached.
+    stuck: bool,
+    /// How many packets in a row went out that nobody has to answer.
+    unasked: u64,
+    /// What was due found no room in the window, or its turn has not come. An ACK or a timer changes that, not the clock.
+    full: bool,
+    /// The first packet number that came with the present keys.
+    phase_from: Option<u64>,
+    /// The pacer has something for then.
+    pace_at: u64,
+    /// A PATH_CHALLENGE to answer.
+    answer: Option<u64>,
+    /// Our own that have no answer yet, when the next goes, and how many went.
+    asked: Vec<u64>,
+    ask_at: u64,
+    asks: u64,
+    /// One of them had the full 1,200 bytes.
+    asked_wide: bool,
+    /// The application knows that it is open.
+    told: bool,
+    /// A PING of this way's own is owed.
+    ping: bool,
+    heard_at: u64,
+    kept_at: u64,
+    /// We would rather send elsewhere, and how often we told so. Then the same from the peer.
+    backup: bool,
+    status_seq: u64,
+    their_backup: bool,
+    their_seq: Option<u64>,
+    /// The peer is to be told where we see it, and where it sees us.
+    tell: bool,
+    seen_seq: Option<u64>,
+    seen_as: Option<std.sys.SocketAddr>,
+    /// When `Left` is over.
+    until: u64,
+}
+
+@derive(Copy, Eq, Show)
+enum Life {
+    Open,
+    /// We ended it and tell whoever still sends.
+    Closing,
+    /// The peer ended it.
+    Draining,
+    Closed,
+}
+
+/// Linear: release it with `destroy`.
+pub linear struct Connection {
+    role: bquic_wire.Role,
+    config: TransportConfig,
+    /// The latest time the caller named, without `stopped`: how long the program did not run, all in all.
+    clock: u64,
+    stopped: u64,
+    /// As much of that as fell to the present silence of the peer, and when it is over unless the peer answers what we ask now.
+    unheard: u64,
+    doubt_until: u64,
+    began: u64,
+    life: Life,
+    /// When `Closing` and `Draining` are over.
+    until: u64,
+    /// What we end it with, and whether that is still to be said.
+    bye: Option<CloseInfo>,
+    bye_owed: bool,
+    /// How many packets came since.
+    knocks: u64,
+    /// What the peer ended it with.
+    ended: Option<CloseInfo>,
+
+    tls: Tls,
+    tls_done: bool,
+    /// The handshake is confirmed (RFC 9001, section 4.1.2).
+    confirmed: bool,
+    alpn: Vec<str>,
+    initial: Guard,
+    handshake: Guard,
+    app: Guard,
+    /// For 0-RTT: a client only writes with them, a server only reads, for a while longer than the handshake lasts.
+    zero: Guard,
+    zero_until: u64,
+    /// For the next connection to this server, each for one.
+    tickets: std.VecDeque<std.bytes.Bytes>,
+    /// Client: the tokens that came last, and how many of them the app has. Server: those it gave, empty once they arrived.
+    tokens: Vec<std.bytes.Bytes>,
+    tokens_told: u64,
+    given: Vec<std.bytes.Bytes>,
+    /// The server's limits of last time, by which we send 0-RTT.
+    recalled: Option<Limits>,
+    /// Whether the server took it.
+    taken: Option<bool>,
+    /// 1-RTT keys after and before the present ones.
+    after: Option<bquic_wire.Keys>,
+    before: Option<bquic_wire.Keys>,
+    before_until: u64,
+    phase: bool,
+    /// Our first packet with the present keys, with its path, and how many there were on all.
+    phase_sent: Option<(u32, u64)>,
+    sealed: u64,
+    /// Packets that did not open.
+    forged: u64,
+    crypto: Vec<Crypto>,
+    early: Vec<Numbers>,
+    held: Vec<std.bytes.Bytes>,
+
+    /// As long as there is a handshake the first is path 0. With multipath there is one for every number that is allowed and
+    /// not over, so there is always one.
+    ways: Vec<Way>,
+    /// Both sides want multipath.
+    multi: bool,
+    /// The highest path number that we allow, and that the peer does.
+    paths_ours: u32,
+    paths_theirs: u32,
+    /// Without any path the connection ends then.
+    alone_until: u64,
+    probes: Vec<Probe>,
+    /// Client: where the server was before we went to another address of its. It may still send from there.
+    former: Option<std.sys.SocketAddr>,
+    strays: std.VecDeque<Stray>,
+    /// How many bytes may still go back to where the datagram came from that is being read, if nobody has proven that address: three
+    /// times its length, once, whatever is in it.
+    back: u64,
+    nat: Nat,
+    /// How often we told the peer where we see it.
+    observed: u64,
+    /// The addresses of the datagram that came last, and of the one that went last.
+    here: std.sys.SocketAddr,
+    there: std.sys.SocketAddr,
+    sent_from: std.sys.SocketAddr,
+    sent_to: std.sys.SocketAddr,
+    /// And their ECN marks.
+    mark: bquic_recovery.Ecn,
+    sent_mark: bquic_recovery.Ecn,
+    /// What we said last about the limit that keeps us from opening a path.
+    path_wish: Option<Item>,
+    /// The id that the client made up for the server.
+    first_dcid: bquic_wire.ConnectionId,
+    /// The server named its own.
+    met: bool,
+    /// Where its first answer came from. Until then only the application knows whom it called.
+    answered: Option<std.sys.SocketAddr>,
+    retry_scid: Option<bquic_wire.ConnectionId>,
+    token: std.bytes.Bytes,
+    peer: bquic_wire.Params,
+    has_peer: bool,
+
+    streams: Streams,
+    owed: Vec<Item>,
+    datagrams_out: std.VecDeque<std.bytes.Bytes>,
+    datagrams_in: std.VecDeque<std.bytes.Bytes>,
+    datagrams_told: bool,
+    /// What those that wait count, and whether the app was told that there is no room.
+    datagrams_out_cost: u64,
+    datagrams_in_cost: u64,
+    datagrams_full: bool,
+
+    /// The last packet that came, and the last that wants an answer sent after it.
+    heard_at: u64,
+    asked_at: u64,
+    /// When we last kept it alive.
+    kept_at: u64,
+    pkt_sent: u64,
+    bytes_sent: u64,
+    pkt_recv: u64,
+    bytes_recv: u64,
+    /// Whether the spin bit is in use.
+    spins: bool,
+    udp_recv: u64,
+    udp_bytes_recv: u64,
+    frames_sent: FrameStats,
+    frames_recv: FrameStats,
+    /// Lost on paths that are over.
+    pkt_gone: u64,
+    bytes_gone: u64,
+
+    trace: Trace,
+    rhythm: Rhythm,
+    /// With `max_send_rate`: when all that was sent would have left at that rate.
+    level_at: u64,
+    /// The way that sent last.
+    leveled: u64,
+
+    // Buffers that are used again and again.
+    /// What is in `scraps` has to go in a datagram of 1,200 bytes.
+    wide: bool,
+    plain: std.bytes.Bytes,
+    head: std.bytes.Bytes,
+    /// The frames for each level's next packet, and what they are.
+    scraps: Vec<std.bytes.Bytes>,
+    notes: Vec<Vec<Item>>,
+    news: bquic_recovery.News,
+    items: Vec<Item>,
+    nums: Vec<u64>,
+    ranges: Vec<bquic_recovery.Range>,
+}
+
+/// Bytes nobody can guess.
+fn random16() -> [u8; 16] needs { bquic_native.Native } {
+    let b: [u8; 16] = [0; 16]
+    // OpenSSL fails here only where the system has no random numbers: then there is no safe connection either.
+    assert bquic_native.Native.random(mut b) == 0
+    b
+}
+
+/// Another id of ours. With `key` its token can be made again when the connection is forgotten.
+fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic_native.Native } {
+    let cid = random_cid()
+    Mine { seq, cid, token: if key is .Some(k) { reset_token(k, cid) } else { random16() } }
+}
+
+fn random_cid() -> bquic_wire.ConnectionId needs { bquic_native.Native } { bquic_wire.ConnectionId.from_bytes(random16()[0..CID_LEN]) ?? bquic_wire.ConnectionId.empty() }
+
+fn check_config(c: TransportConfig) fails { Error } {
+    if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
+    if c.initial_packet_size < 1_200 || c.initial_packet_size > c.max_udp_payload_size { fail .InvalidConfig { detail: "initial_packet_size has to be from 1200 to max_udp_payload_size" } }
+    if c.packet_size_least < 1_200 || c.packet_size_least > c.initial_packet_size { fail .InvalidConfig { detail: "packet_size_least has to be from 1200 to initial_packet_size" } }
+    if c.packet_size_most != 0 && (c.packet_size_most < c.initial_packet_size || c.packet_size_most > 65_527) { fail .InvalidConfig { detail: "packet_size_most has to be 0, or from initial_packet_size to 65527" } }
+    if c.packet_size_step < 2 || c.packet_size_again_ms < 1_000 || c.packet_size_black_hole_ms < 1_000 {
+        fail .InvalidConfig { detail: "packet_size_step has to be at least 2, packet_size_again_ms and packet_size_black_hole_ms at least 1000" }
+    }
+    if c.handshake_buffer < 4_096 || c.handshake_buffer > 16_777_216 { fail .InvalidConfig { detail: "handshake_buffer has to be from 4096 to 16777216" } }
+    if c.loss_packets < 3 || !(c.loss_round_trips >= 1.0 && c.loss_round_trips <= 100.0) || c.persistent_timeouts == 0 {
+        fail .InvalidConfig { detail: "loss_packets has to be at least 3, loss_round_trips from 1 to 100, persistent_timeouts at least 1" }
+    }
+    if c.max_send_rate > 0 && c.max_send_rate < 1_200 { fail .InvalidConfig { detail: "max_send_rate has to be 0 or at least 1200" } }
+    if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
+    let most = bquic_wire.MAX_VARINT
+    if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
+        || c.max_stream_window > most || c.max_connection_window > most || c.initial_max_streams_bidi > bquic_wire.MAX_STREAMS || c.initial_max_streams_uni > bquic_wire.MAX_STREAMS
+        || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 || c.max_peer_addresses > 255 {
+        fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
+    }
+    if c.empty_cid && c.max_paths > 1 { fail .InvalidConfig { detail: "several paths need connection ids" } }
+    let good = if c.preferred_v4 is .Some(a) { a.is_v4() && is_place(a) } else { true } && if c.preferred_v6 is .Some(a) { a.is_v6() && is_place(a) } else { true }
+    if !good { fail .InvalidConfig { detail: "a preferred address has to be a whole one of its family" } }
+}
+
+priv fn limits_of(c: TransportConfig) -> Limits {
+    Limits {
+        data: c.initial_max_data, bidi_local: c.initial_max_stream_data_bidi_local, bidi_remote: c.initial_max_stream_data_bidi_remote
+        uni: c.initial_max_stream_data_uni, streams_bidi: c.initial_max_streams_bidi, streams_uni: c.initial_max_streams_uni
+    }
+}
+
+priv fn params_of(c: TransportConfig, scid: bquic_wire.ConnectionId) -> bquic_wire.Params {
+    bquic_wire.Params {
+        initial_scid: .Some(scid)
+        max_idle_timeout: c.max_idle_timeout_ms
+        initial_max_data: c.initial_max_data
+        initial_max_stream_data_bidi_local: c.initial_max_stream_data_bidi_local
+        initial_max_stream_data_bidi_remote: c.initial_max_stream_data_bidi_remote
+        initial_max_stream_data_uni: c.initial_max_stream_data_uni
+        initial_max_streams_bidi: c.initial_max_streams_bidi
+        initial_max_streams_uni: c.initial_max_streams_uni
+        max_udp_payload_size: std.num.min(c.max_udp_payload_size, SLOT)
+        max_ack_delay: ACK_DELAY
+        min_ack_delay: .Some(LEAST_ACK_DELAY)
+        disable_active_migration: !c.allow_migration
+        active_connection_id_limit: CIDS
+        max_datagram_frame_size: if c.enable_datagrams { c.max_datagram_frame_size } else { 0 }
+        grease_quic_bit: c.grease_quic_bit
+        initial_max_path_id: if c.max_paths > 1 { .Some((c.max_paths - 1).to_u32()) } else { .None }
+        nat_traversal: if c.max_paths > 1 && c.max_peer_addresses > 0 { .Some(c.max_peer_addresses.to_u8()) } else { .None }
+        address_role: if c.send_observed && c.take_observed { .Some(.Both) } else if c.send_observed { .Some(.Sends) } else if c.take_observed { .Some(.Receives) } else { .None }
+    }
+}
+
+/// Everything but the keys. `dcid` is where our packets go.
+priv fn begin(
+    role: bquic_wire.Role, move tls: Tls, move alpn: Vec<str>, config: TransportConfig, me: Mine, dcid: bquic_wire.ConnectionId, first_dcid: bquic_wire.ConnectionId,
+    local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+) -> Connection needs { bquic_native.Native } {
+    let client = role is .Client
+    let way = blank_way(0, .Open, new_net(role, config, now), local, remote, now)
+    way.mine.push(me)
+    way.mine_next = 1
+    way.theirs.push(Theirs { seq: 0, cid: dcid, token: .None })
+    way.proven = client
+    let (crypto, scraps, notes): (Vec<Crypto>, Vec<std.bytes.Bytes>, Vec<Vec<Item>>) = ([], [], [])
+    for _ in 0..3 {
+        crypto.push(Crypto { out: Sending.new(NEVER), into: Receiving.new(config.handshake_buffer, config.handshake_buffer, now) })
+        scraps.push(std.bytes.Bytes.new())
+        notes.push([])
+    }
+    Connection {
+        role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
+        tls: move tls, tls_done: false, confirmed: false, alpn: move alpn
+        initial: Guard { read: .Some(bquic_wire.Keys.initial(first_dcid, !client)), write: .Some(bquic_wire.Keys.initial(first_dcid, client)) }
+        handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
+        crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
+        ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], former: .None, strays: std.VecDeque.new(), back: 0, nat: Nat.new(), observed: 0
+        here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, answered: .None, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic_wire.Params {}, has_peer: false
+        streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
+        datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
+        heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
+        spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
+        trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}, level_at: 0, leveled: 0
+        wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
+        news: bquic_recovery.News {}, items: [], nums: [], ranges: []
+    }
+}
+
+/// Begins a connection to the server that `tls` names. `server_name` is what its certificate has to be for;
+/// with a raw key it may be empty.
+pub fn Connection.client_with_tls(
+    tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    Connection.client_with_ticket(tls, server_name, transport, local_addr, remote_addr, now_ns, b"")?
+}
+
+/// The same with a `ticket` from `next_ticket` of an earlier connection to this server, to be used once. If `can_send_early`
+/// is true then, streams can be opened and written to at once, and that goes with the first packet. Should the server not take
+/// it, it goes again after the handshake by itself. A ticket that is no good leads to an ordinary handshake.
+pub fn Connection.client_with_ticket(
+    tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8],
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    Connection.client_returning(tls, server_name, transport, local_addr, remote_addr, now_ns, ticket, b"")?
+}
+
+/// The same with a `token` from `next_token` as well, by which the server knows that we are where we say. Either may be empty.
+/// A server that does not take the token does as if there were none.
+pub fn Connection.client_returning(
+    tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8], token: [u8],
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    if token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 512 bytes at most" } }
+    check_config(transport)?
+    if transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_) { fail .InvalidConfig { detail: "only a server prefers an address" } }
+    let (me, dcid) = (if transport.empty_cid { id_none() } else { new_mine(transport.reset_key, 0) }, random_cid())
+    let params = std.bytes.Bytes.new()
+    params_of(transport, me.cid).encode(mut params)
+    let session = Tls.client(tls, server_name, params.view_of(), ticket)?
+    let c = begin(.Client, move session, tls.alpn.clone(), transport, me, dcid, dcid, local_addr, remote_addr, now_ns)
+    c.token.push_bytes(token)
+    let state = c.tls.step(b"")
+    c.hear(state, now_ns) catch { v => c.fault(v, 0, now_ns) }
+    c
+}
+
+/// The header of a packet that a client may begin with.
+fn first_packet(pkt: [u8]) -> bquic_wire.PacketHeader fails { Error } {
+    let h = bquic_wire.parse_packet_header(pkt, CID_LEN) catch { _ => fail .ProtocolError { detail: "no QUIC packet" } }
+    if !(h.kind is .Initial) || pkt.len() < bquic_wire.MIN_INITIAL_DATAGRAM || h.dcid.len() < 8 { fail .ProtocolError { detail: "not a client's first packet" } }
+    h
+}
+
+/// `scid` and `dcid`: those of the client's packet. `original`: where its very first one went, when this one answers a Retry.
+/// `proven`: it is known to be at `remote`.
+fn serve(
+    tls: ServerTlsCtx, scid: bquic_wire.ConnectionId, dcid: bquic_wire.ConnectionId, original: Option<bquic_wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    check_config(transport)?
+    if transport.empty_cid { fail .InvalidConfig { detail: "a server needs connection ids" } }
+    let (me, second) = (new_mine(transport.reset_key, 0), new_mine(transport.reset_key, 1))
+    let prefers = transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_)
+    let params = std.bytes.Bytes.new()
+    bquic_wire.Params {
+        preferred_address: if prefers {
+            .Some(bquic_wire.PreferredAddress {
+                v4: transport.preferred_v4 ?? std.sys.SocketAddr.unspecified(0), v6: transport.preferred_v6 ?? std.sys.SocketAddr.unspecified_v6(0)
+                cid: second.cid, reset_token: second.token
+            })
+        } else { .None }
+        original_dcid: .Some(original ?? dcid), retry_scid: if original is .Some(_) { .Some(dcid) } else { .None }, reset_token: .Some(me.token), ..params_of(transport, me.cid)
+    }.encode(mut params)
+    // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
+    let limits = std.bytes.Bytes.new()
+    if transport.early_data { params_of(transport, bquic_wire.ConnectionId.empty()).encode(mut limits) }
+    let session = Tls.server(tls, params.view_of(), limits.view_of())?
+    let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
+    if prefers {
+        c.ways[0].mine.push(second)
+        c.ways[0].mine_next = 2
+        c.streams.events.push_back(.ScidsChanged)
+    }
+    if proven {
+        c.ways[0].proven = true
+        c.ways[0].net.peer_validated()
+    }
+    c
+}
+
+/// Begins the server's side of a connection with a client's first packet and reads it. Fails when nobody can have meant it
+/// for us. A client that we refuse for what it says in it gets a connection that is closing: it has to be told.
+/// Do not give the packet to `read_packet` again: it would count twice for what may go to an address nobody has proven yet.
+pub fn Connection.server_with_tls(
+    tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    Connection.server_marked(tls, .None, initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
+}
+
+/// The same for a packet that answers a Retry made with `secret`. Fails unless its token was given to `remote_addr` less
+/// than 10 seconds ago.
+pub fn Connection.server_after_retry(
+    secret: [u8; 32], tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    Connection.server_marked(tls, .Some(secret), initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
+}
+
+/// Either of them, with the ECN mark that the packet came with, as `Burst.ecn` gives it. Whoever uses `read_marked` needs it
+/// here too: a client that misses one of its marks sends no more. `secret`: the packet has to answer a Retry made with it.
+pub fn Connection.server_marked(
+    tls: ServerTlsCtx, secret: Option<[u8; 32]>, initial_pkt: [u8], ecn: bquic_recovery.Ecn, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic_native.Native } fails { Error } {
+    let h = first_packet(initial_pkt)?
+    let original: Option<bquic_wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
+    if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
+    let c = serve(tls, h.scid, h.dcid, original, original is .Some(_), transport, local_addr, remote_addr, now_ns)?
+    // An error says that the client broke the rules: then the connection closes, and has to say so.
+    let read = try c.read_marked(initial_pkt, ecn, local_addr, remote_addr, now_ns)
+    if read.is_ok() && c.pkt_recv == 0 {
+        c.destroy()
+        fail .ProtocolError { detail: "not a client's first packet" }
+    }
+    c
+}
+
+pub fn Connection.destroy(move c: Connection) needs { bquic_native.Native } {
+    let Connection { tls, initial, handshake, app, zero, tickets, after, before, .. } = move c
+    tls.close()
+    zero.close()
+    while move tickets.pop_front() is .Some(t) { t.zeroize() }
+    initial.close()
+    handshake.close()
+    app.close()
+    if move after is .Some(k) { k.wipe() }
+    if move before is .Some(k) { k.wipe() }
+}
+
+// The handshake.
+
+priv fn suite_of(id: u16) -> bquic_wire.Suite fails { Violation } {
+    match id {
+        0x1301 => .Aes128,
+        0x1302 => .Aes256,
+        0x1303 => .ChaCha20,
+        _ => fail Violation { code: 0x01, why: "a cipher that QUIC has no use for" },
+    }
+}
+
+/// Takes what a step of TLS brought forth.
+fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic_native.Native } fails { Violation } {
+    let why = "the TLS handshake failed"
+    let alert: Option<u8> = .None
+    while c.tls.next() is .Some(news) {
+        match news {
+            .Message { level, at, len } => {
+                let l: u64 = match level { .Initial => INITIAL, .Handshake => HANDSHAKE, .App | .Early => APP }
+                let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER)
+            },
+            .Secret { level, reads, suite, at, len } => {
+                let made = bquic_wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
+                match level {
+                    .Initial => made.wipe(),
+                    .Early => if reads { set_key(mut c.zero.read, .Some(move made)) } else { set_key(mut c.zero.write, .Some(move made)) },
+                    .Handshake => if reads { set_key(mut c.handshake.read, .Some(move made)) } else { set_key(mut c.handshake.write, .Some(move made)) },
+                    .App => {
+                        if reads {
+                            set_key(mut c.after, .Some(made.next()))
+                            set_key(mut c.app.read, .Some(move made))
+                        } else {
+                            set_key(mut c.app.write, .Some(move made))
+                        }
+                    },
+                }
+            },
+            .Params { at, len } => {
+                let p = bquic_wire.Params.decode(c.tls.data(at, len), c.role is .Client) catch { _ => fail Violation { code: 0x08, why: "transport parameters that make no sense" } }
+                c.meet(move p, now)?
+            },
+            .Remembered { at, len } => {
+                // They were read once already, when the ticket came.
+                let p = bquic_wire.Params.decode(c.tls.data(at, len), true) catch { _ => fail Violation { code: 0x01, why: "a ticket that makes no sense" } }
+                c.recalled = .Some(limits_in(p))
+                c.trace.restored(p, now)
+                c.streams.set_peer(limits_in(p))
+                c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
+                c.peer = move p
+            },
+            .Ticket { at, len } => {
+                let ticket = std.bytes.Bytes.new()
+                ticket.push_bytes(c.tls.data(at, len))
+                if c.tickets.len() < TICKETS { c.tickets.push_back(move ticket) } else { ticket.zeroize() }
+            },
+            .Alert { code } => alert = .Some(code),
+            .Trouble { at, len } => why = std.text.from_utf8_slice(c.tls.data(at, len)) ?? "the TLS handshake failed",
+        }
+    }
+    if state is .Failed {
+        let code = if alert is .Some(a) { 0x100 + a.to_u64() } else { 0x01 }
+        fail Violation { code, why }
+    }
+    if state is .Done && !c.tls_done { c.complete(now)? }
+}
+
+priv fn limits_in(p: bquic_wire.Params) -> Limits {
+    Limits {
+        data: p.initial_max_data, bidi_local: p.initial_max_stream_data_bidi_local, bidi_remote: p.initial_max_stream_data_bidi_remote
+        uni: p.initial_max_stream_data_uni, streams_bidi: p.initial_max_streams_bidi, streams_uni: p.initial_max_streams_uni
+        // RFC 9221, section 3.
+        datagram: p.max_datagram_frame_size
+    }
+}
+
+/// The server has said whether it took our 0-RTT.
+priv fn Connection.end_early(mut c: Connection, now: u64) needs { bquic_native.Native } fails { Violation } {
+    let .Some(old) = c.recalled else { return }
+    let (new, taken) = (limits_in(c.peer), c.tls.early_taken())
+    c.recalled = .None
+    c.taken = .Some(taken)
+    set_key(mut c.zero.write, .None)
+    if taken {
+        // RFC 9000, section 7.4.1.
+        if !new.covers(old) { fail Violation { code: 0x0a, why: "less is allowed than when the ticket was given" } }
+        c.streams.widen(new)
+        return
+    }
+    c.forget_sent(now)
+    c.streams.rewind(new)
+}
+
+/// Whatever we sent in 0-RTT was thrown away.
+fn Connection.forget_sent(mut c: Connection, now: u64) {
+    c.lose_all(0)
+    c.ways[0].net.discard(.App, now)
+}
+
+/// Takes the peer's transport parameters.
+fn Connection.meet(mut c: Connection, move p: bquic_wire.Params, now: u64) needs { bquic_native.Native } fails { Violation } {
+    // RFC 9000, section 7.3: nobody on the way changed the ids.
+    if p.initial_scid != .Some(c.ways[0].theirs[0].cid) { fail Violation { code: 0x08, why: "another connection id than in the packets" } }
+    if c.role is .Client && (p.original_dcid != .Some(c.first_dcid) || p.retry_scid != c.retry_scid) { fail Violation { code: 0x08, why: "the server answers another packet" } }
+    if p.reset_token is .Some(t) { c.ways[0].theirs[0].token = .Some(t) }
+    if p.preferred_address is .Some(there) {
+        // It counts as the second id that the server gave (RFC 9000, section 5.1.1), whether we go there or not.
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x08, why: "a preferred address without connection ids" } }
+        c.take_new_id(0, Theirs { seq: 1, cid: there.cid, token: .Some(there.reset_token) }, 0)?
+    }
+    c.streams.set_peer(limits_in(p))
+    c.ways[0].net.peer_ack_delay(p.max_ack_delay * MS)
+    c.ways[0].net.peer_max_payload(p.max_udp_payload_size)
+    if c.config.max_paths > 1 && p.initial_max_path_id is .Some(max) {
+        if c.ways[0].theirs[0].cid.is_empty() { fail Violation { code: 0x0a, why: "multipath without connection ids" } }
+        c.multi = true
+        c.paths_theirs = max
+        if c.config.max_peer_addresses > 0 && p.nat_traversal is .Some(most) {
+            c.nat.on = true
+            c.nat.most = most.to_u64()
+        }
+    }
+    c.trace.params(false, p, now)
+    c.peer = move p
+    c.has_peer = true
+    c.ways[0].net.idle_timeout(c.silence())
+}
+
+priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic_native.Native } fails { Violation } {
+    if !c.has_peer { fail Violation { code: 0x16d, why: "no transport parameters" } }
+    let chosen = c.tls.alpn()
+    let agreed = if chosen is .Some(name) { c.role is .Server || c.alpn.contains(name) } else { false }
+    if !agreed { fail Violation { code: 0x178, why: "no application protocol in common" } }
+    c.tls_done = true
+    if c.role is .Client { c.end_early(now)? } else if c.zero.read is .Some(_) { c.zero_until = now + c.three_pto() }
+    c.streams.events.push_back(.HandshakeCompleted)
+    c.give_ids(0)
+    c.ask_for_acks()
+    c.ways[0].tell = c.tells()
+    if c.multi { for id in 1..c.paths_ours + 1 { c.add_way(id, now) } }
+    if c.role is .Server {
+        c.owe(.HandshakeDone)
+        c.confirm(now)
+    }
+}
+
+/// The handshake's keys go (RFC 9001, section 4.9.2).
+fn Connection.confirm(mut c: Connection, now: u64) needs { bquic_native.Native } {
+    if c.confirmed { return }
+    c.confirmed = true
+    c.streams.events.push_back(.HandshakeConfirmed)
+    c.forget_level(INITIAL, now)
+    c.forget_level(HANDSHAKE, now)
+    c.ways[0].net.confirmed()
+    for w in mut c.ways { w.mine_since = now }
+    if c.role is .Client && c.config.follow_preferred && c.preferred(c.ways[0].remote) is .Some(there) {
+        c.probes = [Probe { path: c.ways[0].id, local: c.ways[0].local, remote: there, asked: [], at: now, tries: 0, room: NEVER }]
+    }
+}
+
+fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic_native.Native } {
+    let had = if l == INITIAL { c.initial.write is .Some(_) } else { c.handshake.write is .Some(_) }
+    if !had { return }
+    if l == INITIAL { c.initial.wipe() } else { c.handshake.wipe() }
+    c.ways[0].net.discard(if l == INITIAL { .Initial } else { .Handshake }, now)
+    c.early[l] = Numbers.new(0)
+    c.crypto[l] = Crypto { out: Sending.new(NEVER), into: Receiving.new(c.config.handshake_buffer, c.config.handshake_buffer, now) }
+}
+
+/// Whoever is called so much later than it asked for was stopped: by the system, or with a virtual machine. A busy one is not that late.
+priv const STOPPED: u64 = 1_000 * MS
+priv const DOUBT: u64 = 5_000 * MS
+/// How long a peer has for an answer that may have given us up meanwhile: we ask at least every two seconds.
+priv fn Connection.patience(c: Connection) -> u64 { std.num.max(DOUBT, c.three_pto()) }
+
+/// What the caller's time is on the connection's own clock, which stands still while the program is stopped. The path did not become slower
+/// by that, and nobody was silent. Not if it took as long as a silence may, all in all: then the peer has given us up, and whoever always
+/// comes late would never learn that.
+fn Connection.tell_time(mut c: Connection, now_ns: u64) -> u64 {
+    let now = std.num.max(c.clock, std.u64.saturating_sub(now_ns, c.stopped))
+    if now > std.u64.saturating_add(c.clock, STOPPED) && c.life == .Open && c.next_due() is .Some(due) {
+        // It wakes a moment after all that was sent before.
+        let gap = std.u64.saturating_sub(now, std.num.max(due, c.clock) + 1)
+        if gap > STOPPED {
+            if c.unheard + gap < c.idle_after() {
+                c.stopped += gap
+                c.unheard += gap
+                now -= gap
+                if c.doubt_until == NEVER && std.u64.saturating_sub(now, c.heard_at) + c.unheard >= c.idle_after() { c.doubt_until = now + c.patience() }
+            } else {
+                // Anew, for time went by: an answer to what we asked between two stops may be here already, and is read next.
+                c.doubt_until = now + c.patience()
+            }
+            // Also when the time counts as silence: a round trip it is not.
+            for w in 0..c.ways.len() {
+                if c.ways[w].stage != .Open { continue }
+                c.ways[w].net.stood_still(now)
+                // The peer may have given it up meanwhile.
+                if c.confirmed { c.ways[w].ping = true }
+            }
+        }
+    }
+    c.clock = now
+    now
+}
+
+fn Connection.owe(mut c: Connection, item: Item) { if !c.owed.contains(item) { c.owed.push(item) } }
+
+// The end.
+
+/// The peer broke the protocol, or TLS refuses it: from now on we only say so.
+fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
+    if c.life != .Open { return }
+    c.bye = .Some(CloseInfo { is_application: false, code: v.code, frame_type: frame, reason: v.why.clone() })
+    c.log_bye(now)
+    c.bye_owed = true
+    c.life = .Closing
+    c.until = now + c.three_pto()
+}
+
+/// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
+pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic_native.Native } fails { Error } {
+    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+    let _ = c.tell_time(now_ns)
+    if c.life == .Open {
+        c.life = .Closing
+        c.until = c.clock + c.three_pto()
+        c.bye = .Some(CloseInfo { is_application: true, code: app_error_code, frame_type: 0, reason: reason.clone() })
+        c.log_bye(c.clock)
+    }
+    if c.life != .Closing { return 0 }
+    c.bye_owed = false
+    c.write_bye(mut out, c.clock)
+}
+
+// Time.
+
+/// The shortest of these times, of which 0 means never.
+priv fn shortest(times: [u64]) -> u64 {
+    let least = NEVER
+    for ms in times { if ms > 0 { least = std.num.min(least, std.u64.saturating_mul(ms, MS)) } }
+    least
+}
+
+/// After how long a silence a path is given up, or the connection.
+fn Connection.silence(c: Connection) -> u64 { shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout, c.config.path_idle_ms]) }
+
+/// How long nothing may come before the connection is over; never when neither side set a limit.
+priv fn Connection.idle_after(c: Connection) -> u64 { std.num.max(shortest([c.config.max_idle_timeout_ms, c.peer.max_idle_timeout]), c.three_pto()) }
+
+fn Connection.idle_at(c: Connection) -> u64 {
+    let from = if c.asked_at == NEVER { c.heard_at } else { std.num.max(c.heard_at, c.asked_at) }
+    let at = std.u64.saturating_add(from, c.idle_after())
+    std.num.min(at, c.doubt_until)
+}
+
+priv fn Connection.handshake_until(c: Connection) -> u64 {
+    if c.tls_done || c.config.handshake_timeout_ms == 0 { return NEVER }
+    // The time of a stop counts here: nobody keeps half a handshake longer with us because we are busy.
+    std.u64.saturating_sub(std.u64.saturating_add(c.began, std.u64.saturating_mul(c.config.handshake_timeout_ms, MS)), c.stopped)
+}
+
+priv fn Connection.keep_alive_at(c: Connection) -> u64 {
+    if !c.tls_done || c.config.keep_alive_ms == 0 { return NEVER }
+    std.u64.saturating_add(std.num.max(c.heard_at, c.kept_at), std.u64.saturating_mul(c.config.keep_alive_ms, MS))
+}
+
+/// When `handle_expiry` wants to be called.
+pub fn Connection.next_expiry_ns(c: Connection) -> Option<u64> { if c.next_due() is .Some(at) { .Some(std.u64.saturating_add(at, c.stopped)) } else { .None } }
+
+/// The same on the connection's own clock.
+priv fn Connection.next_due(c: Connection) -> Option<u64> {
+    if c.life == .Closed { return .None }
+    if c.life != .Open { return .Some(c.until) }
+    let at = std.num.min(std.num.min(c.idle_at(), c.handshake_until()), std.num.min(c.keep_alive_at(), std.num.min(c.before_until, c.zero_until)))
+    at = std.num.min(at, std.num.min(c.alone_until, std.num.min(c.probe_at(), c.nat.at)))
+    // Nothing is due while the peer first has to make room for it.
+    if !c.ways[0].stuck { for n in c.early { at = std.num.min(at, n.got.ack_at()) } }
+    for w in 0..c.ways.len() { at = std.num.min(at, c.way_at(w)) }
+    if at == NEVER { .None } else { .Some(at) }
+}
+
+/// Does what is due. Packets may have to be written after it. Fails with `Timeout` when the connection is over for lack
+/// of an answer, or of a path.
+pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+    let now = c.tell_time(now_ns)
+    if c.life == .Closed { return }
+    if c.life != .Open {
+        if now >= c.until { c.life = .Closed }
+        return
+    }
+    if now >= c.idle_at() || now >= c.handshake_until() || now >= c.alone_until {
+        c.log_timeout(now)
+        c.life = .Closed
+        c.streams.events.push_back(.ConnectionClosed { is_application: false, code: 0 })
+        fail .Timeout
+    }
+    if now >= c.before_until {
+        c.before_until = NEVER
+        set_key(mut c.before, .None)
+    }
+    if now >= c.zero_until {
+        c.zero_until = NEVER
+        c.zero.wipe()
+    }
+    if now >= c.keep_alive_at() {
+        c.kept_at = now
+        c.owe(.Ping)
+    }
+    c.tend_ways(now)
+}
+
+// What there is to know.
+
+pub fn Connection.role(c: Connection) -> bquic_wire.Role { c.role }
+pub fn Connection.is_handshake_completed(c: Connection) -> bool { c.tls_done }
+
+/// Client: whether what is written now goes out before the handshake is complete. The server cannot tell it from a copy that
+/// somebody else sends again.
+pub fn Connection.can_send_early(c: Connection) -> bool { c.life == .Open && !c.tls_done && c.role is .Client && c.zero.write is .Some(_) }
+
+/// Client: whether the server took what was sent early. None: nothing could be, or it is not known yet.
+pub fn Connection.early_taken(c: Connection) -> Option<bool> { c.taken }
+
+/// Client: a ticket for the next connection to this server. Use each once, and keep it as secret as a key. They come some time
+/// after the handshake.
+pub fn Connection.next_ticket(mut c: Connection) -> Option<std.bytes.Bytes> { c.tickets.pop_front() }
+
+/// Client: a token for the next connection to this server, for `client_returning`. Use each once, or whoever watches the line
+/// sees that both connections are ours. They come some time after the handshake, and there may be none.
+pub fn Connection.next_token(mut c: Connection) -> Option<std.bytes.Bytes> {
+    if c.tokens_told == c.tokens.len() { return .None }
+    c.tokens_told += 1
+    .Some(c.tokens[c.tokens_told - 1].clone())
+}
+
+/// Server: gives the client a token for its next connection, from `address_token` or one of your own, of 512 bytes at most.
+/// After the handshake, and again when the client has moved. Two are usual, for two connections at once.
+pub fn Connection.give_token(mut c: Connection, token: [u8]) fails { Error } {
+    if c.role is .Client || !c.tls_done || c.life != .Open { fail .InvalidState { detail: "only a server gives tokens, after the handshake" } }
+    if token.is_empty() || token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 1 to 512 bytes" } }
+    let kept = std.bytes.Bytes.with_capacity(token.len())
+    kept.push_bytes(token)
+    c.given.push(move kept)
+    c.owe(.Token { at: c.given.len() - 1 })
+}
+
+pub fn Connection.is_closing(c: Connection) -> bool { c.life == .Closing }
+pub fn Connection.is_draining(c: Connection) -> bool { c.life == .Draining }
+/// It is over: closing, draining, or already forgotten. Only when it is neither of the first two nothing more is sent or
+/// awaited, and it can be destroyed without the peer missing its last word.
+pub fn Connection.is_closed(c: Connection) -> bool { c.life != .Open }
+
+/// Why the peer ended the connection.
+pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone() }
+
+/// The application protocol. A server knows it once it has read the client's first message, so before its first word to the client
+/// and for 0-RTT; until the handshake is complete anybody may have written that message.
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic_native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
+
+/// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
+pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic_native.Native } { if c.tls_done { c.tls.group() } else { .None } }
+
+/// `len` bytes that both ends get alike and nobody else can know, for the application's own use (RFC 8446, section 7.5). Each
+/// `label` and `context` gives others.
+pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8], len: u64) -> std.bytes.Bytes needs { bquic_native.Native } fails { Error } {
+    if len == 0 || len > 4_096 || context.len > 65_535 || label.len() > 200 { fail .InvalidArgument { detail: "from 1 to 4096 bytes, for a label of at most 200 and a context of at most 65535" } }
+    if !c.tls_done { fail .InvalidState { detail: "the handshake is not complete" } }
+    let out = std.bytes.Bytes.zeroed(len)
+    if !c.tls.derive(label, context, mut out.slice_mut(0, len)) { fail .TlsError { detail: "OpenSSL gives no such bytes" } }
+    out
+}
+
+/// The Ed25519 key that the peer has proven to hold.
+pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic_native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
+
+/// The certificates by which the peer has proven who it is, in DER: its own first, then those up to the root that we trust. Empty
+/// until the handshake is completed, and also where nobody has proven who this is: with raw keys, with `InsecureSkipVerify`,
+/// and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
+pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic_native.Native } { if c.tls_done { c.tls.peer_certs() } else { [] } }
+
+pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
+
+/// How long the id is by which packets come to us.
+fn Connection.cid_len(c: Connection) -> u64 { if c.config.empty_cid { 0 } else { CID_LEN } }
+
+/// The ids that packets for this connection carry.
+pub fn Connection.local_scids(c: Connection) -> Vec<bquic_wire.ConnectionId> {
+    let all: Vec<bquic_wire.ConnectionId> = []
+    if c.config.empty_cid { return all }
+    for w in c.ways { for m in w.mine { all.push(m.cid) } }
+    if c.role is .Server && !c.confirmed { all.push(c.first_dcid) }
+    all
+}
+
+/// Times and window are those of the path in use, the rest is of all paths, those that are over too.
+pub fn Connection.stats(c: Connection) -> ConnStats {
+    let s = c.ways[c.chief()].net.stats()
+    let (pkt_lost, bytes_lost) = (c.pkt_gone, c.bytes_gone)
+    for i in 0..c.ways.len() {
+        let one = c.ways[i].net.stats()
+        pkt_lost += one.lost_packets
+        bytes_lost += one.lost_bytes
+    }
+    ConnStats {
+        latest_rtt_ns: s.latest_rtt, min_rtt_ns: s.least_rtt, smoothed_rtt_ns: s.smoothed_rtt, rttvar_ns: s.rtt_variation, cwnd: s.window, bytes_in_flight: s.in_flight
+        pkt_sent: c.pkt_sent, bytes_sent: c.bytes_sent, pkt_recv: c.pkt_recv, bytes_recv: c.bytes_recv, pkt_lost, bytes_lost
+        udp_recv: c.udp_recv, udp_bytes_recv: c.udp_bytes_recv, frames_sent: c.frames_sent.clone(), frames_recv: c.frames_recv.clone()
+        probe_rtts: s.probe_rtts
+    }
+}
+
+pub fn Connection.remote_params(c: Connection) -> Option<RemoteParams> {
+    if !c.has_peer { return .None }
+    .Some(RemoteParams {
+        max_idle_timeout_ns: std.u64.saturating_mul(c.peer.max_idle_timeout, MS)
+        initial_max_data: c.peer.initial_max_data
+        initial_max_stream_data_bidi_local: c.peer.initial_max_stream_data_bidi_local
+        initial_max_stream_data_bidi_remote: c.peer.initial_max_stream_data_bidi_remote
+        initial_max_stream_data_uni: c.peer.initial_max_stream_data_uni
+        initial_max_streams_bidi: c.peer.initial_max_streams_bidi
+        initial_max_streams_uni: c.peer.initial_max_streams_uni
+        max_udp_payload_size: c.peer.max_udp_payload_size
+        max_datagram_frame_size: c.peer.max_datagram_frame_size
+        active_connection_id_limit: c.peer.active_connection_id_limit
+        preferred_v4: c.preferred(std.sys.SocketAddr.unspecified(0))
+        preferred_v6: c.preferred(std.sys.SocketAddr.unspecified_v6(0))
+    })
+}
+
+/// The next thing that happened. For each stream of the peer that is over it may open another, once the stream was read to its end
+/// or stopped here, or, if the peer reset it, once its `StreamClosed` was taken. So write after reading and after this.
+pub fn Connection.next_event(mut c: Connection) -> Option<Event> { c.streams.next_event() }
+
+// Streams and datagrams.
+
+pub fn Connection.streams_bidi_left(c: Connection) -> u64 { c.streams.left(false) }
+pub fn Connection.streams_uni_left(c: Connection) -> u64 { c.streams.left(true) }
+pub fn Connection.max_data_left(c: Connection) -> u64 { std.u64.saturating_sub(c.streams.sent_max, c.streams.sent) }
+
+fn Connection.usable(c: Connection) fails { Error } {
+    if c.life == .Open { return }
+    if c.ended is .Some(e) { fail .Closed { is_application: e.is_application, code: e.code, reason: e.reason.clone() } }
+    fail .InvalidState { detail: "the connection has ended" }
+}
+
+pub fn Connection.open_bidi_stream(mut c: Connection) -> bquic_wire.StreamId fails { Error } {
+    c.usable()?
+    c.streams.open(false, c.clock)?
+}
+
+pub fn Connection.open_uni_stream(mut c: Connection) -> bquic_wire.StreamId fails { Error } {
+    c.usable()?
+    c.streams.open(true, c.clock)?
+}
+
+/// Takes as many bytes as there is room for and gives how many. The end counts, with `fin`, once all were taken.
+/// `Event.StreamWritable` tells when more can follow.
+pub fn Connection.stream_write(mut c: Connection, id: bquic_wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
+    c.usable()?
+    c.streams.write(id, data, fin)?
+}
+
+pub fn Connection.stream_finish(mut c: Connection, id: bquic_wire.StreamId) fails { Error } { let _ = c.stream_write(id, b"", true)? }
+
+/// Appends at most `max_bytes` to `out`.
+pub fn Connection.stream_read(mut c: Connection, id: bquic_wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> StreamRead fails { Error } {
+    c.streams.read(id, mut out, max_bytes, c.clock, c.ways[c.chief()].net.stats().smoothed_rtt)?
+}
+
+pub fn Connection.stream_reset(mut c: Connection, id: bquic_wire.StreamId, app_error_code: u64) fails { Error } {
+    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+    c.streams.reset(id, app_error_code)?
+}
+
+pub fn Connection.stream_stop_sending(mut c: Connection, id: bquic_wire.StreamId, app_error_code: u64) fails { Error } {
+    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+    c.streams.stop(id, app_error_code, c.clock)?
+}
+
+/// How many streams of a kind the peer may have open at once from now on. What it was allowed before it keeps, so fewer are so
+/// only once enough have ended.
+pub fn Connection.set_max_streams(mut c: Connection, uni: bool, n: u64) fails { Error } {
+    if n > bquic_wire.MAX_STREAMS { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    c.streams.set_streams(uni, n)
+}
+
+/// How much the peer may have under way on all streams together that nobody has read, from now on; `max_connection_window` no
+/// longer counts. What it was allowed before it keeps.
+pub fn Connection.set_receive_window(mut c: Connection, n: u64) fails { Error } {
+    if n > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    c.streams.set_window(n)
+}
+
+/// `TransportConfig.send_window` from now on. With less than is held now, nothing can be written until enough is acknowledged.
+pub fn Connection.set_send_window(mut c: Connection, n: u64) { c.streams.set_held_most(n) }
+
+/// Streams of a higher priority are sent first, and the others only when none of these has anything that may go. Every stream begins
+/// with 0. Counts at once, also for what was written before.
+pub fn Connection.set_stream_priority(mut c: Connection, id: bquic_wire.StreamId, priority: i32) fails { Error } { c.streams.rank(id, .Some(priority), .None)? }
+
+/// Whether the stream takes turns with those of its priority (RFC 9218, section 4.2). If not, it goes before those that do, and as
+/// a whole; of several such, the one opened first. Every stream begins with `TransportConfig.send_fairness`.
+pub fn Connection.set_stream_incremental(mut c: Connection, id: bquic_wire.StreamId, incremental: bool) fails { Error } { c.streams.rank(id, .None, .Some(incremental))? }
+
+/// Binds the data that the stream sends to a path, or holds it back; also what goes again after a loss. A reset goes at once
+/// whatever this says. When the path closes (`Event.PathClosed`), the stream waits until this is called again. Other streams
+/// don't: what waits fills this stream's own room only.
+pub fn Connection.set_stream_affinity(mut c: Connection, id: bquic_wire.StreamId, affinity: StreamAffinity) fails { Error } { c.streams.bind(id, affinity)? }
+
+pub fn Connection.stream_state(c: Connection, id: bquic_wire.StreamId) -> StreamState fails { Error } { c.streams.state(id)? }
+
+/// The longest datagram that can be sent now; 0 when the peer takes none.
+pub fn Connection.max_datagram_size(c: Connection) -> u64 {
+    // The frame's type and length, the packet's first byte, number and tag.
+    let around = 3 + 1 + bquic_wire.MAX_CID_LEN + 4 + bquic_wire.TAG_LEN
+    // In 0-RTT also the version, our id, and three lengths, one of them of two bytes.
+    if c.can_send_early() { around += 4 + c.cid_len() + 4 }
+    let frame = std.u64.saturating_sub(c.peer.max_datagram_frame_size, 3)
+    std.num.min(frame, c.ways[c.chief()].net.packet_size() - around)
+}
+
+/// Queues a datagram (RFC 9221). It may get lost, and is not sent again then.
+/// Without room it fails with `WouldBlock`, and `Event.DatagramWritable` tells when there is some; with `drop_oldest` those that
+/// wait longest make room instead.
+pub fn Connection.send_datagram(mut c: Connection, data: [u8], drop_oldest: bool = false) fails { Error } {
+    c.usable()?
+    if c.peer.max_datagram_frame_size == 0 { fail .InvalidState { detail: "the peer takes no datagrams" } }
+    if data.len() > c.max_datagram_size() { fail .InvalidArgument { detail: "too long for a datagram" } }
+    let cost = data.len() + DATAGRAM_COST
+    // One always has room.
+    while !c.datagrams_out.is_empty() && c.datagrams_out_cost + cost > c.config.datagram_send_buffer {
+        if !drop_oldest {
+            c.datagrams_full = true
+            fail .WouldBlock
+        }
+        c.drop_datagram_out()
+    }
+    let d = std.bytes.Bytes.with_capacity(data.len())
+    d.push_bytes(data)
+    c.datagrams_out.push_back(move d)
+    c.datagrams_out_cost += cost
+}
+
+/// The one that waits longest to be sent is gone, or left out.
+fn Connection.drop_datagram_out(mut c: Connection) {
+    let .Some(d) = move c.datagrams_out.pop_front() else { return }
+    c.datagrams_out_cost -= d.len() + DATAGRAM_COST
+    if c.datagrams_full {
+        c.datagrams_full = false
+        c.streams.events.push_back(.DatagramWritable)
+    }
+}
+
+/// One came. The oldest that nobody has read make room for it.
+fn Connection.keep_datagram(mut c: Connection, data: [u8]) {
+    let cost = data.len() + DATAGRAM_COST
+    if cost > c.config.datagram_receive_buffer { return }
+    while c.datagrams_in_cost + cost > c.config.datagram_receive_buffer && move c.datagrams_in.pop_front() is .Some(old) { c.datagrams_in_cost -= old.len() + DATAGRAM_COST }
+    let d = std.bytes.Bytes.with_capacity(data.len())
+    d.push_bytes(data)
+    c.datagrams_in.push_back(move d)
+    c.datagrams_in_cost += cost
+    if !c.datagrams_told {
+        c.datagrams_told = true
+        c.streams.events.push_back(.DatagramReceived)
+    }
+}
+
+/// Appends the next datagram that came to `out` and gives its length.
+pub fn Connection.recv_datagram(mut c: Connection, mut out: std.bytes.Bytes) -> Option<u64> fails { Error } {
+    let .Some(d) = move c.datagrams_in.pop_front() else {
+        c.datagrams_told = false
+        return .None
+    }
+    c.datagrams_in_cost -= d.len() + DATAGRAM_COST
+    out.push_bytes(d.view_of())
+    .Some(d.len())
+}

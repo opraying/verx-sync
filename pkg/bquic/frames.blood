@@ -1,0 +1,92 @@
+/// How many frames of each kind.
+namespace bquic
+
+/// Frames, with the names and in the order of noq-proto's `FrameStats` (THIRD-PARTY.md). PADDING is not counted.
+@derive(Eq, Show)
+pub struct FrameStats {
+    pub path_acks: u64 = 0,
+    pub acks: u64 = 0,
+    pub ack_frequency: u64 = 0,
+    pub crypto: u64 = 0,
+    pub connection_close: u64 = 0,
+    pub data_blocked: u64 = 0,
+    pub datagram: u64 = 0,
+    pub handshake_done: u64 = 0,
+    pub immediate_ack: u64 = 0,
+    pub max_data: u64 = 0,
+    pub max_stream_data: u64 = 0,
+    pub max_streams_bidi: u64 = 0,
+    pub max_streams_uni: u64 = 0,
+    pub new_connection_id: u64 = 0,
+    pub path_new_connection_id: u64 = 0,
+    pub new_token: u64 = 0,
+    pub path_challenge: u64 = 0,
+    pub path_response: u64 = 0,
+    pub ping: u64 = 0,
+    pub reset_stream: u64 = 0,
+    pub retire_connection_id: u64 = 0,
+    pub path_retire_connection_id: u64 = 0,
+    pub stream_data_blocked: u64 = 0,
+    pub streams_blocked_bidi: u64 = 0,
+    pub streams_blocked_uni: u64 = 0,
+    pub stop_sending: u64 = 0,
+    pub stream: u64 = 0,
+    pub observed_addr: u64 = 0,
+    pub path_abandon: u64 = 0,
+    pub path_status_available: u64 = 0,
+    pub path_status_backup: u64 = 0,
+    pub max_path_id: u64 = 0,
+    pub paths_blocked: u64 = 0,
+    pub path_cids_blocked: u64 = 0,
+    pub add_address: u64 = 0,
+    pub reach_out: u64 = 0,
+    pub remove_address: u64 = 0,
+}
+
+fn FrameStats.count(mut s: FrameStats, f: bquic_wire.Frame) {
+    match f {
+        .Padding { .. } => {},
+        .Ack(a) => if a.path is .Some(_) { s.path_acks += 1 } else { s.acks += 1 },
+        .MaxStreams { dir, .. } => if dir is .Uni { s.max_streams_uni += 1 } else { s.max_streams_bidi += 1 },
+        .StreamsBlocked { dir, .. } => if dir is .Uni { s.streams_blocked_uni += 1 } else { s.streams_blocked_bidi += 1 },
+        .NewConnectionId { path, .. } => if path is .Some(_) { s.path_new_connection_id += 1 } else { s.new_connection_id += 1 },
+        .RetireConnectionId { path, .. } => if path is .Some(_) { s.path_retire_connection_id += 1 } else { s.retire_connection_id += 1 },
+        .Crypto { .. } => s.crypto += 1,
+        .Close { .. } | .CloseByApp { .. } => s.connection_close += 1,
+        .DataBlocked { .. } => s.data_blocked += 1,
+        .Datagram { .. } => s.datagram += 1,
+        .HandshakeDone => s.handshake_done += 1,
+        .AckFrequency { .. } => s.ack_frequency += 1,
+        .ImmediateAck => s.immediate_ack += 1,
+        .MaxData { .. } => s.max_data += 1,
+        .MaxStreamData { .. } => s.max_stream_data += 1,
+        .NewToken { .. } => s.new_token += 1,
+        .PathChallenge { .. } => s.path_challenge += 1,
+        .PathResponse { .. } => s.path_response += 1,
+        .Ping => s.ping += 1,
+        .ResetStream { .. } => s.reset_stream += 1,
+        .StreamDataBlocked { .. } => s.stream_data_blocked += 1,
+        .StopSending { .. } => s.stop_sending += 1,
+        .Stream { .. } => s.stream += 1,
+        .ObservedAddress { .. } => s.observed_addr += 1,
+        .PathAbandon { .. } => s.path_abandon += 1,
+        .PathStatusAvailable { .. } => s.path_status_available += 1,
+        .PathStatusBackup { .. } => s.path_status_backup += 1,
+        .MaxPathId { .. } => s.max_path_id += 1,
+        .PathsBlocked { .. } => s.paths_blocked += 1,
+        .PathCidsBlocked { .. } => s.path_cids_blocked += 1,
+        .AddAddress { .. } => s.add_address += 1,
+        .ReachOut { .. } => s.reach_out += 1,
+        .RemoveAddress { .. } => s.remove_address += 1,
+    }
+}
+
+/// Counts what `scraps` holds for level `l`, which goes out on way `w` now.
+fn Connection.count_frames(mut c: Connection, w: u64, l: u64) {
+    let at: u64 = 0
+    // A stream's data behind the last head lies elsewhere; its head is enough here.
+    while (bquic_wire.next_frame(c.scraps[l].view_of(), mut at) ?? .None) is .Some(f) {
+        c.frames_sent.count(f)
+        c.ways[w].frames_sent.count(f)
+    }
+}

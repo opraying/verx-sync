@@ -1,0 +1,139 @@
+diff --git a/pkg/fibrine_store/package.blood b/pkg/fibrine_store/package.blood
+index debc613..c8d7260 100644
+--- a/pkg/fibrine_store/package.blood
++++ b/pkg/fibrine_store/package.blood
+@@ -1,5 +1,6 @@
+-/// fibrine_store — columnar op-log encoding: structure-of-arrays columns (agent, time, seq,
+-/// payload) in one canonical byte layout, content-addressed by BLAKE3.
++/// fibrine_store — columnar op-log encoding ("FIBR"/"FIBL"), snapshots ("FIBS"), and containers ("FIBD").
++/// Local adaptation: omitted Snappy compression (remote `snappy` dep) and `thrombin` error derive
++/// attributes so this package builds offline with `caps: []`.
+ Package {
+     name: "fibrine_store"
+     version: "0.1.0"
+@@ -8,7 +9,5 @@ Package {
+         Dep { name: "fibrine_core" }
+         Dep { name: "fibrine_sync" }
+         Dep { name: "fibrine_text" }
+-        Dep { name: "snappy", source: .Blood }
+-        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin.git", tag: "v0.1.0", path: "thrombin" } }
+     ]
+ }
+diff --git a/pkg/fibrine_store/store.blood b/pkg/fibrine_store/store.blood
+index 801d09c..bf5c656 100644
+--- a/pkg/fibrine_store/store.blood
++++ b/pkg/fibrine_store/store.blood
+@@ -20,18 +20,12 @@
+ /// 4 + 8 + 8 bytes per record.
+ namespace fibrine_store
+ 
+-@derive(Copy, Eq, thrombin.Error)
+-@thrombin.Error(code: "FIBC-000")
++@derive(Copy, Eq, Show)
+ pub enum StoreError {
+-    @thrombin.Error(error: "not a fibrine op-log frame: bad magic", code: "FIBC-001", help: "encode the value with fibrine_store.encode_log")
+     BadMagic
+-    @thrombin.Error(error: "unsupported fibrine op-log format version {0}", code: "FIBC-002", help: "re-encode with the current fibrine_store codec")
+     BadVersion(u8)
+-    @thrombin.Error(error: "op-log frame ends before its declared length", code: "FIBC-003", help: "the value was cut short; read or resend all of it")
+     Truncated
+-    @thrombin.Error(error: "op-log frame carries bytes past its declared length", code: "FIBC-004", help: "pass exactly the bytes encode_log returned")
+     TrailingBytes
+-    @thrombin.Error(error: "malformed op-log frame: non-canonical varint, unsorted agent table or out-of-range column", code: "FIBC-005", help: "re-encode the log with fibrine_store.encode_log; never hand-edit a frame")
+     Corrupt
+ }
+ 
+diff --git a/pkg/fibrine_sync/package.blood b/pkg/fibrine_sync/package.blood
+index faadd86..d37c3c2 100644
+--- a/pkg/fibrine_sync/package.blood
++++ b/pkg/fibrine_sync/package.blood
+@@ -1,4 +1,6 @@
+-/// fibrine_sync — state vectors, Merkle range reconciliation (`pkg/merkle`) and the sync protocol.
++/// fibrine_sync — state vectors, operation log, and canonical binary wire framing ("FIBW").
++/// Local adaptation: omitted Merkle reconciliation (remote `merkle` dep) and `thrombin` error derive
++/// attributes so this package builds offline with `caps: []`.
+ Package {
+     name: "fibrine_sync"
+     version: "0.1.0"
+@@ -6,9 +8,5 @@ Package {
+     deps: [
+         Dep { name: "fibrine_core" }
+         Dep { name: "fibrine_text" }
+-        Dep { name: "merkle", source: .Blood }
+-        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin.git", tag: "v0.1.0", path: "thrombin" } }
+-    ]
+-    test_deps: [
+     ]
+ }
+diff --git a/pkg/fibrine_sync/protocol.blood b/pkg/fibrine_sync/protocol.blood
+index d84da33..6662e48 100644
+--- a/pkg/fibrine_sync/protocol.blood
++++ b/pkg/fibrine_sync/protocol.blood
+@@ -1,7 +1,6 @@
+-/// fibrine_sync — the sync protocol: a peer summarises its log with a Merkle index, the other
+-/// answers with the operations the summary lacks (ranges from `reconcile`), and the receiver
+-/// absorbs them. Delivery may drop, duplicate or reorder messages freely: `absorb` is idempotent
+-/// and the next pull recomputes the missing ranges from scratch.
++/// fibrine_sync — SyncMessage container for binary wire framing.
++/// Local adaptation: kept SyncMessage type from upstream protocol.blood; omitted Merkle pull/reconcile
++/// functions that depend on the remote `merkle` package.
+ namespace fibrine_sync
+ 
+ /// One sync message: the sender's state vector and the operations it sends.
+@@ -16,16 +15,6 @@ pub fn SyncMessage.empty() -> SyncMessage {
+     SyncMessage { from_state: StateVector.new(), ops: Vec.new<OpRecord>() }
+ }
+ 
+-/// What `sender` sends to a peer holding `peer_index`: exactly the operations the peer's Merkle
+-/// roots say it lacks.
+-pub fn pull(sender: OpLog, peer_index: MerkleIndex) -> SyncMessage {
+-    let plan: Vec<OpRange> = reconcile(MerkleIndex.from_log(sender), peer_index)
+-    SyncMessage {
+-        from_state: OpLog.state_vector(sender),
+-        ops: take_ranges(sender, plan),
+-    }
+-}
+-
+ /// Absorb a message into a log. Idempotent: an operation already present is ignored.
+ pub fn absorb(mut log: OpLog, msg: SyncMessage) {
+     for r in msg.ops {
+@@ -33,15 +22,6 @@ pub fn absorb(mut log: OpLog, msg: SyncMessage) {
+     }
+ }
+ 
+-/// One anti-entropy round between two peers: each sends the other what its summary lacks.
+-pub fn sync_round(mut a: OpLog, mut b: OpLog) -> Vec<u64> {
+-    let to_b: SyncMessage = pull(a, MerkleIndex.from_log(b))
+-    let to_a: SyncMessage = pull(b, MerkleIndex.from_log(a))
+-    absorb(mut b, to_b)
+-    absorb(mut a, to_a)
+-    [to_a.ops.len(), to_b.ops.len()]
+-}
+-
+ /// Whether two logs hold the same set of operations.
+ pub fn logs_equal(a: OpLog, b: OpLog) -> bool {
+     a == b
+diff --git a/pkg/fibrine_sync/wire.blood b/pkg/fibrine_sync/wire.blood
+index ca93e6d..bd2c325 100644
+--- a/pkg/fibrine_sync/wire.blood
++++ b/pkg/fibrine_sync/wire.blood
+@@ -18,18 +18,12 @@
+ /// payload lengths are capped before any allocation, and trailing bytes are rejected.
+ namespace fibrine_sync
+ 
+-@derive(Copy, Eq, thrombin.Error)
+-@thrombin.Error(code: "FIBW-000")
++@derive(Copy, Eq, Show)
+ pub enum WireError {
+-    @thrombin.Error(error: "wire frame ends before the field it declares", code: "FIBW-001", help: "read the whole frame or resend it")
+     Truncated
+-    @thrombin.Error(error: "wire frame carries bytes after its last field", code: "FIBW-002", help: "pass exactly the bytes encode_sync_message returned")
+     TrailingBytes
+-    @thrombin.Error(error: "unknown wire frame tag", code: "FIBW-003", help: "the sender and receiver disagree on the wire format version")
+     InvalidTag
+-    @thrombin.Error(error: "wire frame carries an operation that violates the log invariants", code: "FIBW-004", help: "drop the frame and resend the operation from its log")
+     InvalidOp
+-    @thrombin.Error(error: "wire varint is overlong or overflows 64 bits", code: "FIBW-005", help: "re-encode the payload with fibrine_sync; every varint must use its shortest form")
+     Overlong
+ }
+ 

@@ -1,0 +1,519 @@
+/// sync_state — Compact binary wire codec built on upstream `fibrine_sync` ("FIBW")
+/// and `fibrine_store` ("FIBR") columnar op-log encoding (caps: []).
+namespace sync_state
+
+@derive(Copy, Eq, Show)
+pub enum WireCodecError {
+    BadMagic
+    BadVersion
+    Truncated
+    UnknownTag(u8)
+    FibrineWire(fibrine_sync.WireError)
+    FibrineStore(fibrine_store.StoreError)
+}
+
+pub fn push_str_bin(mut b: std.bytes.Bytes, s: str) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+pub fn read_u8_bin(bytes: [u8], mut pos: u64) -> u8 fails { WireCodecError } {
+    if pos >= bytes.len() { fail WireCodecError.Truncated }
+    let v: u8 = bytes[pos]
+    pos += 1u64
+    v
+}
+
+pub fn read_u32_bin(bytes: [u8], mut pos: u64) -> u32 fails { WireCodecError } {
+    if pos + 4u64 > bytes.len() { fail WireCodecError.Truncated }
+    let v: u32 = bytes[pos].to_u32()
+        | (bytes[pos + 1u64].to_u32() << 8u32)
+        | (bytes[pos + 2u64].to_u32() << 16u32)
+        | (bytes[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    v
+}
+
+pub fn read_u64_bin(bytes: [u8], mut pos: u64) -> u64 fails { WireCodecError } {
+    let lo: u64 = read_u32_bin(bytes, mut pos)?.to_u64()
+    let hi: u64 = read_u32_bin(bytes, mut pos)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn read_i64_bin(bytes: [u8], mut pos: u64) -> i64 fails { WireCodecError } {
+    read_u64_bin(bytes, mut pos)?.to_i64()
+}
+
+pub fn read_str_bin(bytes: [u8], mut pos: u64) -> str fails { WireCodecError } {
+    let len: u64 = read_u32_bin(bytes, mut pos)?.to_u64()
+    if pos + len > bytes.len() { fail WireCodecError.Truncated }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < len {
+        out.push(bytes[pos + i])
+        i += 1u64
+    }
+    pos += len
+    std.bytes.to_str(out.view_of()) catch { _ => fail WireCodecError.Truncated }
+}
+
+priv fn push_wire_op_id(mut b: std.bytes.Bytes, id: sync_core.WireOpId) {
+    b.push_u64_le(id.time)
+    b.push_u32_le(id.agent)
+    b.push_u64_le(id.seq)
+}
+
+priv fn read_wire_op_id(bytes: [u8], mut pos: u64) -> sync_core.WireOpId fails { WireCodecError } {
+    let time: u64 = read_u64_bin(bytes, mut pos)?
+    let agent: u32 = read_u32_bin(bytes, mut pos)?
+    let seq: u64 = read_u64_bin(bytes, mut pos)?
+    sync_core.WireOpId { time: time, agent: agent, seq: seq }
+}
+
+priv fn push_dots(mut b: std.bytes.Bytes, dots: Vec<WireDot>) {
+    b.push_u32_le(dots.len().to_u32())
+    for d in dots {
+        b.push_u32_le(d.agent)
+        b.push_u64_le(d.seq)
+    }
+}
+
+priv fn read_dots(bytes: [u8], mut pos: u64) -> Vec<WireDot> fails { WireCodecError } {
+    let n: u64 = read_u32_bin(bytes, mut pos)?.to_u64()
+    let out: Vec<WireDot> = Vec.new<WireDot>()
+    let i: u64 = 0u64
+    while i < n {
+        let agent: u32 = read_u32_bin(bytes, mut pos)?
+        let seq: u64 = read_u64_bin(bytes, mut pos)?
+        out.push(WireDot { agent: agent, seq: seq })
+        i += 1u64
+    }
+    out
+}
+
+pub fn encode_payload_bin(p: StatePayload) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    match p {
+        .SetBool { key, value } => {
+            b.push_byte(1u8)
+            push_str_bin(mut b, key)
+            b.push_byte(if value { 1u8 } else { 0u8 })
+        }
+        .SetStr { key, value } => {
+            b.push_byte(2u8)
+            push_str_bin(mut b, key)
+            push_str_bin(mut b, value)
+        }
+        .SetInt { key, value } => {
+            b.push_byte(3u8)
+            push_str_bin(mut b, key)
+            b.push_u64_le(value.to_u64())
+        }
+        .SetBlobRef { key, blob } => {
+            b.push_byte(4u8)
+            push_str_bin(mut b, key)
+            push_str_bin(mut b, blob.sha256_hex)
+            b.push_u64_le(blob.size_bytes)
+            push_str_bin(mut b, blob.mime)
+            push_str_bin(mut b, blob.nonce_hex)
+            push_str_bin(mut b, blob.wrapped_key_hex)
+        }
+        .OrSetAdd { set_name, elem, dot_agent, dot_seq } => {
+            b.push_byte(5u8)
+            push_str_bin(mut b, set_name)
+            push_str_bin(mut b, elem)
+            b.push_u32_le(dot_agent)
+            b.push_u64_le(dot_seq)
+        }
+        .OrSetRemove { set_name, elem, observed_dots } => {
+            b.push_byte(6u8)
+            push_str_bin(mut b, set_name)
+            push_str_bin(mut b, elem)
+            push_dots(mut b, observed_dots)
+        }
+        .CounterInc { name, delta } => {
+            b.push_byte(7u8)
+            push_str_bin(mut b, name)
+            b.push_u64_le(delta)
+        }
+        .CounterDec { name, delta } => {
+            b.push_byte(8u8)
+            push_str_bin(mut b, name)
+            b.push_u64_le(delta)
+        }
+        .RecordSetStr { table, rec_id, field, value } => {
+            b.push_byte(9u8)
+            push_str_bin(mut b, table)
+            push_str_bin(mut b, rec_id)
+            push_str_bin(mut b, field)
+            push_str_bin(mut b, value)
+        }
+        .RecordSetInt { table, rec_id, field, value } => {
+            b.push_byte(10u8)
+            push_str_bin(mut b, table)
+            push_str_bin(mut b, rec_id)
+            push_str_bin(mut b, field)
+            b.push_u64_le(value.to_u64())
+        }
+        .RecordSetBool { table, rec_id, field, value } => {
+            b.push_byte(11u8)
+            push_str_bin(mut b, table)
+            push_str_bin(mut b, rec_id)
+            push_str_bin(mut b, field)
+            b.push_byte(if value { 1u8 } else { 0u8 })
+        }
+        .RecordTagAdd { table, rec_id, tag, dot_agent, dot_seq } => {
+            b.push_byte(12u8)
+            push_str_bin(mut b, table)
+            push_str_bin(mut b, rec_id)
+            push_str_bin(mut b, tag)
+            b.push_u32_le(dot_agent)
+            b.push_u64_le(dot_seq)
+        }
+        .RecordTagRemove { table, rec_id, tag, observed_dots } => {
+            b.push_byte(13u8)
+            push_str_bin(mut b, table)
+            push_str_bin(mut b, rec_id)
+            push_str_bin(mut b, tag)
+            push_dots(mut b, observed_dots)
+        }
+        .OrderInsert { list_name, id, has_origin, origin, token, item_id } => {
+            b.push_byte(14u8)
+            push_str_bin(mut b, list_name)
+            push_wire_op_id(mut b, id)
+            b.push_byte(if has_origin { 1u8 } else { 0u8 })
+            push_wire_op_id(mut b, origin)
+            b.push_u32_le(token)
+            push_str_bin(mut b, item_id)
+        }
+        .OrderDelete { list_name, target } => {
+            b.push_byte(15u8)
+            push_str_bin(mut b, list_name)
+            push_wire_op_id(mut b, target)
+        }
+        .TextInsert { id, has_origin, origin, ch } => {
+            b.push_byte(16u8)
+            push_wire_op_id(mut b, id)
+            b.push_byte(if has_origin { 1u8 } else { 0u8 })
+            push_wire_op_id(mut b, origin)
+            b.push_u32_le(ch)
+        }
+        .TextDelete { target } => {
+            b.push_byte(17u8)
+            push_wire_op_id(mut b, target)
+        }
+        .RichMark { id, kind, start, end } => {
+            b.push_byte(18u8)
+            push_wire_op_id(mut b, id)
+            push_str_bin(mut b, kind)
+            push_wire_op_id(mut b, start)
+            push_wire_op_id(mut b, end)
+        }
+        .TextRestore { id, has_origin, origin, ch } => {
+            b.push_byte(19u8)
+            push_wire_op_id(mut b, id)
+            b.push_byte(if has_origin { 1u8 } else { 0u8 })
+            push_wire_op_id(mut b, origin)
+            b.push_u32_le(ch)
+        }
+        .ListUpsert { list_name, item_id, pos } => {
+            b.push_byte(20u8)
+            push_str_bin(mut b, list_name)
+            push_str_bin(mut b, item_id)
+            push_str_bin(mut b, pos)
+        }
+        .ListMove { list_name, item_id, pos } => {
+            b.push_byte(21u8)
+            push_str_bin(mut b, list_name)
+            push_str_bin(mut b, item_id)
+            push_str_bin(mut b, pos)
+        }
+        .ListDelete { list_name, item_id } => {
+            b.push_byte(22u8)
+            push_str_bin(mut b, list_name)
+            push_str_bin(mut b, item_id)
+        }
+        .TreeMove { tree_name, node_id, new_parent, frac_pos, label } => {
+            b.push_byte(23u8)
+            push_str_bin(mut b, tree_name)
+            push_str_bin(mut b, node_id)
+            push_str_bin(mut b, new_parent)
+            push_str_bin(mut b, frac_pos)
+            push_str_bin(mut b, label)
+        }
+    }
+    std.bytes.Bytes.into_vec(b)
+}
+
+pub fn decode_payload_bin(bytes: [u8]) -> StatePayload fails { WireCodecError } {
+    let pos: u64 = 0u64
+    let tag: u8 = read_u8_bin(bytes, mut pos)?
+    match tag {
+        1u8 => {
+            let key: str = read_str_bin(bytes, mut pos)?
+            let val: bool = read_u8_bin(bytes, mut pos)? != 0u8
+            .SetBool { key: key, value: val }
+        }
+        2u8 => {
+            let key: str = read_str_bin(bytes, mut pos)?
+            let val: str = read_str_bin(bytes, mut pos)?
+            .SetStr { key: key, value: val }
+        }
+        3u8 => {
+            let key: str = read_str_bin(bytes, mut pos)?
+            let val: i64 = read_i64_bin(bytes, mut pos)?
+            .SetInt { key: key, value: val }
+        }
+        4u8 => {
+            let key: str = read_str_bin(bytes, mut pos)?
+            let sha256_hex: str = read_str_bin(bytes, mut pos)?
+            let size_bytes: u64 = read_u64_bin(bytes, mut pos)?
+            let mime: str = read_str_bin(bytes, mut pos)?
+            let nonce_hex: str = read_str_bin(bytes, mut pos)?
+            let wrapped_key_hex: str = read_str_bin(bytes, mut pos)?
+            .SetBlobRef {
+                key: key,
+                blob: sync_blob.BlobRef {
+                    sha256_hex: sha256_hex,
+                    size_bytes: size_bytes,
+                    mime: mime,
+                    nonce_hex: nonce_hex,
+                    wrapped_key_hex: wrapped_key_hex,
+                },
+            }
+        }
+        5u8 => {
+            let set_name: str = read_str_bin(bytes, mut pos)?
+            let elem: str = read_str_bin(bytes, mut pos)?
+            let dot_agent: u32 = read_u32_bin(bytes, mut pos)?
+            let dot_seq: u64 = read_u64_bin(bytes, mut pos)?
+            .OrSetAdd { set_name: set_name, elem: elem, dot_agent: dot_agent, dot_seq: dot_seq }
+        }
+        6u8 => {
+            let set_name: str = read_str_bin(bytes, mut pos)?
+            let elem: str = read_str_bin(bytes, mut pos)?
+            let dots: Vec<WireDot> = read_dots(bytes, mut pos)?
+            .OrSetRemove { set_name: set_name, elem: elem, observed_dots: dots }
+        }
+        7u8 => {
+            let name: str = read_str_bin(bytes, mut pos)?
+            let delta: u64 = read_u64_bin(bytes, mut pos)?
+            .CounterInc { name: name, delta: delta }
+        }
+        8u8 => {
+            let name: str = read_str_bin(bytes, mut pos)?
+            let delta: u64 = read_u64_bin(bytes, mut pos)?
+            .CounterDec { name: name, delta: delta }
+        }
+        9u8 => {
+            let table: str = read_str_bin(bytes, mut pos)?
+            let rec_id: str = read_str_bin(bytes, mut pos)?
+            let field: str = read_str_bin(bytes, mut pos)?
+            let value: str = read_str_bin(bytes, mut pos)?
+            .RecordSetStr { table: table, rec_id: rec_id, field: field, value: value }
+        }
+        10u8 => {
+            let table: str = read_str_bin(bytes, mut pos)?
+            let rec_id: str = read_str_bin(bytes, mut pos)?
+            let field: str = read_str_bin(bytes, mut pos)?
+            let value: i64 = read_i64_bin(bytes, mut pos)?
+            .RecordSetInt { table: table, rec_id: rec_id, field: field, value: value }
+        }
+        11u8 => {
+            let table: str = read_str_bin(bytes, mut pos)?
+            let rec_id: str = read_str_bin(bytes, mut pos)?
+            let field: str = read_str_bin(bytes, mut pos)?
+            let value: bool = read_u8_bin(bytes, mut pos)? != 0u8
+            .RecordSetBool { table: table, rec_id: rec_id, field: field, value: value }
+        }
+        12u8 => {
+            let table: str = read_str_bin(bytes, mut pos)?
+            let rec_id: str = read_str_bin(bytes, mut pos)?
+            let tag_s: str = read_str_bin(bytes, mut pos)?
+            let dot_agent: u32 = read_u32_bin(bytes, mut pos)?
+            let dot_seq: u64 = read_u64_bin(bytes, mut pos)?
+            .RecordTagAdd { table: table, rec_id: rec_id, tag: tag_s, dot_agent: dot_agent, dot_seq: dot_seq }
+        }
+        13u8 => {
+            let table: str = read_str_bin(bytes, mut pos)?
+            let rec_id: str = read_str_bin(bytes, mut pos)?
+            let tag_s: str = read_str_bin(bytes, mut pos)?
+            let dots: Vec<WireDot> = read_dots(bytes, mut pos)?
+            .RecordTagRemove { table: table, rec_id: rec_id, tag: tag_s, observed_dots: dots }
+        }
+        14u8 => {
+            let list_name: str = read_str_bin(bytes, mut pos)?
+            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
+            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let token: u32 = read_u32_bin(bytes, mut pos)?
+            let item_id: str = read_str_bin(bytes, mut pos)?
+            .OrderInsert { list_name: list_name, id: id, has_origin: has_origin, origin: origin, token: token, item_id: item_id }
+        }
+        15u8 => {
+            let list_name: str = read_str_bin(bytes, mut pos)?
+            let target: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            .OrderDelete { list_name: list_name, target: target }
+        }
+        16u8 => {
+            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
+            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let ch: u32 = read_u32_bin(bytes, mut pos)?
+            .TextInsert { id: id, has_origin: has_origin, origin: origin, ch: ch }
+        }
+        17u8 => {
+            let target: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            .TextDelete { target: target }
+        }
+        18u8 => {
+            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let kind: str = read_str_bin(bytes, mut pos)?
+            let start: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let end: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            .RichMark { id: id, kind: kind, start: start, end: end }
+        }
+        19u8 => {
+            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
+            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let ch: u32 = read_u32_bin(bytes, mut pos)?
+            .TextRestore { id: id, has_origin: has_origin, origin: origin, ch: ch }
+        }
+        20u8 => {
+            let list_name: str = read_str_bin(bytes, mut pos)?
+            let item_id: str = read_str_bin(bytes, mut pos)?
+            let p_str: str = read_str_bin(bytes, mut pos)?
+            .ListUpsert { list_name: list_name, item_id: item_id, pos: p_str }
+        }
+        21u8 => {
+            let list_name: str = read_str_bin(bytes, mut pos)?
+            let item_id: str = read_str_bin(bytes, mut pos)?
+            let p_str: str = read_str_bin(bytes, mut pos)?
+            .ListMove { list_name: list_name, item_id: item_id, pos: p_str }
+        }
+        22u8 => {
+            let list_name: str = read_str_bin(bytes, mut pos)?
+            let item_id: str = read_str_bin(bytes, mut pos)?
+            .ListDelete { list_name: list_name, item_id: item_id }
+        }
+        23u8 => {
+            let tree_name: str = read_str_bin(bytes, mut pos)?
+            let node_id: str = read_str_bin(bytes, mut pos)?
+            let new_parent: str = read_str_bin(bytes, mut pos)?
+            let frac_pos: str = read_str_bin(bytes, mut pos)?
+            let label: str = read_str_bin(bytes, mut pos)?
+            .TreeMove { tree_name: tree_name, node_id: node_id, new_parent: new_parent, frac_pos: frac_pos, label: label }
+        }
+        _ => fail WireCodecError.UnknownTag(tag),
+    }
+}
+
+/// Encode a StateOp batch into a compact binary frame:
+/// `"VXSW" (4B) | v1 (1B) | doc_id (u32 len + utf8) | fibrine_sync "FIBW" SyncMessage bytes`.
+pub fn encode_state_batch_binary(
+    doc_id: str,
+    sv: sync_core.StateVector,
+    ops: Vec<StateOp>,
+) -> Vec<u8> {
+    let fib_sv: fibrine_sync.StateVector = fibrine_sync.StateVector.new()
+    for e in sv.entries {
+        fibrine_sync.StateVector.observe(mut fib_sv, e.agent_id, e.max_seq)
+    }
+    let records: Vec<fibrine_sync.OpRecord> = Vec.new<fibrine_sync.OpRecord>()
+    for op in ops {
+        records.push(fibrine_sync.OpRecord {
+            id: fibrine_core.OpId.new(op.agent_id, op.lamport_time, op.seq),
+            payload: encode_payload_bin(op.payload),
+        })
+    }
+    let fib_bytes: Vec<u8> = fibrine_sync.encode_sync_message(fibrine_sync.SyncMessage {
+        from_state: fib_sv,
+        ops: records,
+    })
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x56u8) // V
+    out.push_byte(0x58u8) // X
+    out.push_byte(0x53u8) // S
+    out.push_byte(0x57u8) // W
+    out.push_byte(1u8)
+    push_str_bin(mut out, doc_id)
+    out.push_bytes(fib_bytes)
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decode a compact binary StateOp batch frame.
+pub fn decode_state_batch_binary(bytes: [u8]) -> (str, sync_core.StateVector, Vec<StateOp>) fails { WireCodecError } {
+    if bytes.len() < 9u64 { fail WireCodecError.Truncated }
+    if bytes[0] != 0x56u8 || bytes[1] != 0x58u8 || bytes[2] != 0x53u8 || bytes[3] != 0x57u8 {
+        fail WireCodecError.BadMagic
+    }
+    if bytes[4] != 1u8 { fail WireCodecError.BadVersion }
+    let pos: u64 = 5u64
+    let doc_id: str = read_str_bin(bytes, mut pos)?
+    let msg: fibrine_sync.SyncMessage = fibrine_sync.decode_sync_message(bytes[pos..]) catch {
+        e => fail WireCodecError.FibrineWire(e)
+    }
+    let sv: sync_core.StateVector = sync_core.StateVector.new()
+    for c in msg.from_state.clocks {
+        sv.observe(c.agent, c.seq)
+    }
+    let ops: Vec<StateOp> = Vec.new<StateOp>()
+    for r in msg.ops {
+        let p: StatePayload = decode_payload_bin(r.payload.view_of())?
+        ops.push(StateOp {
+            agent_id: r.id.agent,
+            seq: r.id.seq,
+            lamport_time: r.id.time,
+            doc_id: doc_id.clone(),
+            payload: p,
+        })
+    }
+    (doc_id, sv, ops)
+}
+
+/// Encode a StateDoc op log using upstream `fibrine_store` columnar SoA layout ("FIBR").
+pub fn encode_state_log_columnar(doc_id: str, ops: Vec<StateOp>) -> Vec<u8> {
+    let log: fibrine_sync.OpLog = fibrine_sync.OpLog.new()
+    for op in ops {
+        let id: fibrine_core.OpId = fibrine_core.OpId.new(op.agent_id, op.lamport_time, op.seq)
+        fibrine_sync.OpLog.append(mut log, id, encode_payload_bin(op.payload))
+    }
+    let fib_bytes: Vec<u8> = fibrine_store.encode_log(log)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x56u8) // V
+    out.push_byte(0x58u8) // X
+    out.push_byte(0x53u8) // S
+    out.push_byte(0x4Cu8) // L
+    out.push_byte(1u8)
+    push_str_bin(mut out, doc_id)
+    out.push_bytes(fib_bytes)
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decode a columnar StateDoc op log ("VXSL" + "FIBR").
+pub fn decode_state_log_columnar(bytes: [u8]) -> (str, Vec<StateOp>) fails { WireCodecError } {
+    if bytes.len() < 9u64 { fail WireCodecError.Truncated }
+    if bytes[0] != 0x56u8 || bytes[1] != 0x58u8 || bytes[2] != 0x53u8 || bytes[3] != 0x4Cu8 {
+        fail WireCodecError.BadMagic
+    }
+    if bytes[4] != 1u8 { fail WireCodecError.BadVersion }
+    let pos: u64 = 5u64
+    let doc_id: str = read_str_bin(bytes, mut pos)?
+    let log: fibrine_sync.OpLog = fibrine_store.decode_log(bytes[pos..]) catch {
+        e => fail WireCodecError.FibrineStore(e)
+    }
+    let ops: Vec<StateOp> = Vec.new<StateOp>()
+    for r in log.ops {
+        let p: StatePayload = decode_payload_bin(r.payload.view_of())?
+        ops.push(StateOp {
+            agent_id: r.id.agent,
+            seq: r.id.seq,
+            lamport_time: r.id.time,
+            doc_id: doc_id.clone(),
+            payload: p,
+        })
+    }
+    (doc_id, ops)
+}

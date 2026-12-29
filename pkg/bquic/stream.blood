@@ -1,0 +1,262 @@
+/// The two halves of a stream (RFC 9000, sections 2 to 4), without packets.
+namespace bquic
+
+/// A transport error to close the connection with (RFC 9000, section 20.1).
+@derive(Eq, Show)
+struct Violation {
+    code: u64,
+    why: str,
+}
+
+/// How many holes what came in may have. A peer that sends every other byte costs more than it is worth.
+priv const HOLES_MOST: u64 = 4_096
+
+/// What a STREAM frame carries.
+@derive(Copy, Eq, Show)
+struct Piece {
+    at: u64,
+    len: u64,
+    fin: bool,
+    /// It was sent before and got lost, so it needs no room from the peer.
+    again: bool,
+}
+
+struct Sending {
+    /// From the first byte the peer has not acknowledged on.
+    ring: Ring,
+    /// The app has written up to here.
+    end: u64,
+    /// Nothing from here on was ever sent.
+    next: u64,
+    /// Acknowledged out of turn: above `ring.base`.
+    acked: Spans,
+    lost: Spans,
+    /// The app has written all.
+    fin: bool,
+    fin_sent: bool,
+    fin_acked: bool,
+    /// How far the peer lets us send.
+    max: u64,
+    reset: Option<u64>,
+    /// The peer's code, when it wants no more.
+    stopped: Option<u64>,
+}
+
+fn Sending.new(max: u64) -> Sending {
+    Sending { ring: Ring.new(), end: 0, next: 0, acked: Spans.new(), lost: Spans.new(), fin: false, fin_sent: false, fin_acked: false, max, reset: .None, stopped: .None }
+}
+
+/// Nothing of it got there, and the peer allows `max`.
+fn Sending.rewind(mut s: Sending, max: u64) {
+    if s.reset is .Some(_) {
+        s.ring = Ring.new()
+        s.end = 0
+    }
+    s.next = s.ring.base
+    s.acked = Spans.new()
+    s.lost = Spans.new()
+    s.fin_sent = false
+    s.max = max
+}
+
+/// Bytes not yet acknowledged.
+fn Sending.held(s: Sending) -> u64 { s.end - s.ring.base }
+
+/// All is with the peer.
+fn Sending.is_done(s: Sending) -> bool { s.fin_acked && s.ring.base == s.end }
+
+/// Takes as much of `data` as keeps what is held within `room`.
+fn Sending.write(mut s: Sending, data: [u8], room: u64) -> u64 {
+    let held = s.held()
+    let n = std.num.min(data.len, if held < room { room - held } else { 0 })
+    if n == 0 { return 0 }
+    s.ring.hold(s.end + n)
+    s.ring.put(s.end, data[0..n])
+    s.end += n
+    n
+}
+
+/// What to send next in at most `room` bytes, when the connection lets `credit` new ones go.
+fn Sending.piece(s: Sending, room: u64, credit: u64) -> Option<Piece> {
+    if s.reset != .None { return .None }
+    if s.lost.all.get_view(0) is .Some(l) {
+        let len = std.num.min(room, l.to - l.from)
+        if len == 0 { return .None }
+        return .Some(Piece { at: l.from, len, fin: s.fin && l.from + len == s.end, again: true })
+    }
+    let allowed = std.num.min(credit, if s.max > s.next { s.max - s.next } else { 0 })
+    let len = std.num.min(room, std.num.min(s.end - s.next, allowed))
+    let fin = s.fin && s.next + len == s.end
+    if len == 0 && (!fin || s.fin_sent) { return .None }
+    .Some(Piece { at: s.next, len, fin, again: false })
+}
+
+/// Bytes that wait to be sent, whether they may go or not.
+fn Sending.waiting(s: Sending) -> u64 {
+    let n = s.end - s.next
+    for l in s.lost.all { n += l.to - l.from }
+    n
+}
+
+fn Sending.on_sent(mut s: Sending, p: Piece) {
+    if p.again { s.lost.remove(p.at, p.at + p.len) } else { s.next = p.at + p.len }
+    if p.fin { s.fin_sent = true }
+}
+
+fn Sending.on_acked(mut s: Sending, at: u64, len: u64, fin: bool) {
+    if fin { s.fin_acked = true }
+    let (from, to) = (std.num.max(at, s.ring.base), at + len)
+    if from >= to { return }
+    s.lost.remove(from, to)
+    if from > s.ring.base {
+        s.acked.add(from, to)
+        return
+    }
+    s.ring.base = to
+    if s.acked.all.get_view(0) is .Some(a) && a.from <= to {
+        s.ring.base = std.num.max(to, a.to)
+        s.acked.remove(0, s.ring.base)
+    }
+}
+
+fn Sending.on_lost(mut s: Sending, at: u64, len: u64, fin: bool) {
+    if fin && !s.fin_acked { s.fin_sent = false }
+    if s.reset != .None { return }
+    let (from, to) = (std.num.max(at, s.ring.base), at + len)
+    if from >= to { return }
+    s.lost.add(from, to)
+    // Another copy may have arrived.
+    for a in s.acked.all { s.lost.remove(a.from, a.to) }
+}
+
+/// Gives up on what was written (RESET_STREAM). The final size is `next`.
+fn Sending.give_up(mut s: Sending, code: u64) {
+    s.reset = .Some(code)
+    s.ring = Ring.new()
+    s.ring.base = s.next
+    s.end = s.next
+    s.acked = Spans.new()
+    s.lost = Spans.new()
+}
+
+/// How much the peer may have under way that nobody has read yet. As long as it uses all of that up within two round trips it
+/// is the window that holds it back, and then it doubles.
+@derive(Copy)
+struct Window {
+    size: u64,
+    most: u64,
+    /// When and at which byte the present size began.
+    since: u64,
+    since_at: u64,
+}
+
+fn Window.new(size: u64, most: u64, now: u64) -> Window { Window { size, most: std.num.max(size, most), since: now, since_at: 0 } }
+
+/// `read`: how much was read in all, `told`: how far the peer may go, as it knows it. Gives how far it may go now, when it is
+/// time to say so: after each tenth. After an eighth, as is usual, a stream that the window holds back gets an eighth less than
+/// the window allows. Telling it sooner keeps more under way all the time, and on a line that is full this only makes the queue
+/// longer.
+fn Window.next(mut w: Window, read: u64, told: u64, now: u64, round_trip: u64) -> Option<u64> {
+    // Small windows keep to the eighth, or a few hundred bytes would be worth a packet.
+    let step = std.num.max(w.size / 10, std.num.min(w.size / 8, 4_096))
+    if read + w.size < told + step { return .None }
+    if read >= w.since_at + w.size {
+        if now - w.since < 2 * round_trip { w.size = std.num.min(w.size * 2, w.most) }
+        w.since = now
+        w.since_at = read
+    }
+    .Some(read + w.size)
+}
+
+struct Receiving {
+    /// From the first byte the app has not taken on.
+    ring: Ring,
+    have: Spans,
+    /// One more than the highest offset seen.
+    high: u64,
+    /// Where the stream ends, once that is known.
+    size: Option<u64>,
+    /// What we have told the peer it may send.
+    max: u64,
+    window: Window,
+    reset: Option<u64>,
+    /// We have asked the peer to stop.
+    deaf: bool,
+}
+
+fn Receiving.new(window: u64, most: u64, now: u64) -> Receiving {
+    Receiving { ring: Ring.new(), have: Spans.new(), high: 0, size: .None, max: window, window: Window.new(window, most, now), reset: .None, deaf: false }
+}
+
+/// The app has all of it, or wants none.
+fn Receiving.is_done(r: Receiving) -> bool { r.size == .Some(r.ring.base) }
+
+/// Everything up to the end is here or was read.
+fn Receiving.is_whole(r: Receiving) -> bool { r.size == .Some(r.ring.base + r.readable()) }
+
+fn Receiving.readable(r: Receiving) -> u64 {
+    if r.have.all.get_view(0) is .Some(s) && s.from == r.ring.base { s.to - s.from } else { 0 }
+}
+
+/// Checks that the stream may reach `to` and gives by how much that is more than before.
+priv fn Receiving.reach(mut r: Receiving, to: u64, ends: bool) -> u64 fails { Violation } {
+    if to > r.max { fail Violation { code: 0x03, why: "more on a stream than allowed" } }
+    if r.size is .Some(size) && (to > size || (ends && to != size)) { fail Violation { code: 0x06, why: "a stream's end moved" } }
+    if ends && to < r.high { fail Violation { code: 0x06, why: "a stream ends before its last byte" } }
+    if ends { r.size = .Some(to) }
+    let more = if to > r.high { to - r.high } else { 0 }
+    r.high += more
+    more
+}
+
+/// Forgets what the app has not taken, and gives how much that was.
+fn Receiving.discard(mut r: Receiving) -> u64 {
+    let n = r.high - r.ring.base
+    let high = r.high
+    r.ring = Ring.new()
+    r.ring.base = high
+    r.have = Spans.new()
+    n
+}
+
+/// Takes a STREAM frame. Gives how much further the stream reaches now, for the connection's flow control.
+fn Receiving.on_data(mut r: Receiving, at: u64, data: [u8], fin: bool) -> u64 fails { Violation } {
+    let to = at + data.len
+    let more = r.reach(to, fin)?
+    if r.deaf || r.reset != .None { return more }
+    let from = std.num.max(at, r.ring.base)
+    if from >= to { return more }
+    r.ring.hold(to)
+    r.ring.put(from, data[from - at..data.len])
+    r.have.add(from, to)
+    if r.have.all.len() > HOLES_MOST { fail Violation { code: 0x01, why: "a stream with too many holes" } }
+    more
+}
+
+/// Takes a RESET_STREAM frame.
+fn Receiving.on_reset(mut r: Receiving, code: u64, size: u64) -> u64 fails { Violation } {
+    // All bytes are with the app or on their way there: RFC 9000, 3.2 lets the end stand.
+    let whole = r.size == .Some(r.ring.base + r.readable())
+    let more = r.reach(size, true)?
+    if !whole && r.reset == .None { r.reset = .Some(code) }
+    more
+}
+
+/// Appends what can be read, at most `max` bytes, to `out`.
+fn Receiving.read(mut r: Receiving, mut out: std.bytes.Bytes, max: u64) -> u64 {
+    let n = std.num.min(max, r.readable())
+    if n == 0 { return 0 }
+    out.push_bytes(r.ring.first(r.ring.base, n))
+    out.push_bytes(r.ring.rest(r.ring.base, n))
+    r.have.remove(r.ring.base, r.ring.base + n)
+    r.ring.base += n
+    n
+}
+
+/// How far the peer may send, when it is time to say so.
+fn Receiving.new_max(mut r: Receiving, now: u64, round_trip: u64) -> Option<u64> {
+    if r.size != .None || r.deaf || r.reset != .None { return .None }
+    let next = r.window.next(r.ring.base, r.max, now, round_trip)
+    if next is .Some(max) { r.max = max }
+    next
+}

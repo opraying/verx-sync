@@ -1,0 +1,22 @@
+/// sync_state — Pure CRDT-native app state SDK on top of elcoosp/fibrine (caps: []).
+/// Covers settings/toggles, profile + device seat registry, OR-Set tags, PN-Counters,
+/// structured records + true MovableList + cycle-free MovableTree, EphemeralStore (LWW+TTL),
+/// reactive watch events, incremental query projection, RichText + fixed local-aware undo/redo,
+/// shallow snapshot compaction, and compact binary wire framing ("FIBW"/"FIBR").
+Package {
+    name: "sync_state"
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "fibrine_core" }
+        Dep { name: "fibrine_text" }
+        Dep { name: "fibrine_doc" }
+        Dep { name: "fibrine_richtext" }
+        Dep { name: "fibrine_undo" }
+        Dep { name: "fibrine_sync" }
+        Dep { name: "fibrine_store" }
+        Dep { name: "sync_license" }
+        Dep { name: "sync_blob" }
+        Dep { name: "sync_core" }
+    ]
+}
