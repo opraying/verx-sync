@@ -94,6 +94,10 @@ priv fn gateway_err_response(e: sync.gateway.GatewayError) -> RelayResponse {
         .DeviceNotSeated(pk) => .Rejected { code: "device_not_seated", message: "device not seated: ${pk}" },
         .LeaseExpired => .Rejected { code: "lease_expired", message: "lease expired" },
         .WorkspaceMismatch => .Rejected { code: "workspace_mismatch", message: "workspace mismatch" },
+        .AccountMismatch { expected, actual } => .Rejected { code: "account_mismatch", message: "account mismatch: expected ${expected}, got ${actual}" },
+        .SenderMismatch { expected, actual } => .Rejected { code: "sender_mismatch", message: "sender pubkey mismatch: expected ${expected}, got ${actual}" },
+        .SeatLimitExceeded { max_seats, active_seats } => .Rejected { code: "seat_limit_exceeded", message: "seat limit exceeded: ${active_seats}/${max_seats}" },
+        .StorageError(msg) => .Rejected { code: "storage_error", message: msg.clone() },
         .InvalidLease(ie) => .Rejected { code: "invalid_lease", message: std.text.show(ie) },
     }
 }

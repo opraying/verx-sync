@@ -1,0 +1,17 @@
+/// sync.sqlite — Plain-SQL SQLite persistence layers for verx-sync built on Blood's official bsqlite.
+/// Provides WAL mode, PRAGMA foreign_keys = ON, 5000ms busy_timeout, and parameterized queries throughout.
+Package {
+    name: "sync.sqlite"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.projection" }
+        Dep { name: "sync.entitle" }
+        Dep { name: "sync.issuer" }
+        Dep { name: "sync.gateway" }
+        Dep { name: "sync.blob" }
+    ]
+}

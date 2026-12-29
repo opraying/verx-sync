@@ -9,6 +9,10 @@ pub enum GatewayError {
     DeviceRevoked(str)
     DeviceNotSeated(str)
     WorkspaceMismatch
+    AccountMismatch { expected: str, actual: str }
+    SenderMismatch { expected: str, actual: str }
+    SeatLimitExceeded { max_seats: u64, active_seats: u64 }
+    StorageError(str)
 }
 
 @derive(Eq, Show)
@@ -56,10 +60,22 @@ pub fn come_in(
     if registry.workspace_id != expected_workspace_id {
         fail GatewayError.WorkspaceMismatch
     }
+    if lease.account_id != registry.account_id {
+        fail GatewayError.AccountMismatch {
+            expected: registry.account_id.clone(),
+            actual: lease.account_id.clone(),
+        }
+    }
     if registry.is_revoked(lease.device_pubkey.clone()) {
         fail GatewayError.DeviceRevoked(lease.device_pubkey.clone())
     }
-    if lease.seat_epoch < registry.seat_epoch {
+    if registry.max_seats == 0u64 || registry.seats.len() > registry.max_seats {
+        fail GatewayError.SeatLimitExceeded {
+            max_seats: registry.max_seats,
+            active_seats: registry.seats.len(),
+        }
+    }
+    if lease.seat_epoch != registry.seat_epoch {
         fail GatewayError.StaleSeatEpoch {
             lease_epoch: lease.seat_epoch,
             current_epoch: registry.seat_epoch,
@@ -119,7 +135,13 @@ pub layer RelayAuthMiddleware(
     now_ms: u64,
 ): RelayStore needs { RelayStore } {
     fn push(env: RelayEnvelope) fails { GatewayError } {
-        let _ctx: AuthContext = come_in(lease, keyring, registry, env.workspace_id.clone(), now_ms)?
+        let ctx: AuthContext = come_in(lease, keyring, registry, env.workspace_id.clone(), now_ms)?
+        if env.sender_pubkey != ctx.device_pubkey {
+            fail GatewayError.SenderMismatch {
+                expected: ctx.device_pubkey.clone(),
+                actual: env.sender_pubkey.clone(),
+            }
+        }
         RelayStore.push(env)?
     }
 
@@ -196,4 +218,77 @@ test "gateway_relay_auth_middleware_enforces_seats_epoch_and_revocation" {
         let got: Vec<RelayEnvelope> = RelayStore.pull("ws-1")?
         assert(got.len() == 1u64)
     }
+}
+
+
+test "gateway_rejects_sender_spoofing_account_mismatch_and_revoked_cloud_grant" {
+    let seed: [u8; 32] = [0x99u8; 32]
+    let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
+    kr.add("kid-sec", std.crypto.ed25519_public(seed))
+
+    let iss: sync.issuer.EntitlementIssuer = sync.issuer.EntitlementIssuer.new(seed, "kid-sec")
+    iss.register_account(sync.issuer.SeatRegistry.new("acct-a", "ws-sec", "pro", ["cloud_sync"], 2u64))
+    iss.register_license_code("SEC-1", "acct-a")
+
+    let t0: u64 = 1_766_900_000_000u64
+    let l_mac: sync.entitle.Lease = iss.redeem_license_code("SEC-1", "pk-mac", "Mac", .Ed25519, t0)?
+    let _l_ipad: sync.entitle.Lease = iss.redeem_license_code("SEC-1", "pk-ipad", "iPad", .P256, t0 + 10u64)?
+    let reg: sync.issuer.SeatRegistry = iss.get_registry("acct-a") ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 1u64)
+
+    // 1. Seated device A attempting to spoof sender_pubkey = pk-ipad is REJECTED
+    let spoof_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l_mac.clone(), kr.clone(), reg.clone(), t0 + 100u64) } {
+        try {
+            RelayStore.push(RelayEnvelope {
+                workspace_id: "ws-sec",
+                doc_id: "doc-1",
+                key_epoch: 1u64,
+                sender_pubkey: "pk-ipad",
+                payload_bin: [7u8, 7u8],
+            })?
+            false
+        } catch {
+            GatewayError.SenderMismatch { expected, actual } => expected == "pk-mac" && actual == "pk-ipad"
+            _ => false
+        }
+    }
+    assert(spoof_blocked)
+
+    // 2. Lease with mismatched account_id is REJECTED even if workspace_id matches
+    let wrong_acct_reg: sync.issuer.SeatRegistry = reg.clone()
+    wrong_acct_reg.account_id = "acct-other"
+    let acct_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l_mac.clone(), kr.clone(), wrong_acct_reg, t0 + 100u64) } {
+        try {
+            let _ = RelayStore.pull("ws-sec")?
+            false
+        } catch {
+            GatewayError.AccountMismatch { expected, actual } => expected == "acct-other" && actual == "acct-a"
+            _ => false
+        }
+    }
+    assert(acct_blocked)
+
+    // 3. Revoking cloud_sync via CloudEntitlementGrant immediately blocks valid offline lease
+    let revoked_reg: sync.issuer.SeatRegistry = reg.clone()
+    let _ = revoked_reg.reconcile_cloud_grant(sync.issuer.CloudEntitlementGrant {
+        license_id: "lic-1",
+        org_id: "org-1",
+        app_id: "app-1",
+        cloud_sync_enabled: false,
+        max_seats: 0u64,
+        active_device_ids: [],
+        expires_at_ms: t0 + 1_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "revoked",
+    })
+    let grant_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l_mac, kr, revoked_reg, t0 + 100u64) } {
+        try {
+            let _ = RelayStore.pull("ws-sec")?
+            false
+        } catch {
+            GatewayError.DeviceRevoked(_) => true
+            GatewayError.SeatLimitExceeded { .. } => true
+            _ => false
+        }
+    }
+    assert(grant_blocked)
 }

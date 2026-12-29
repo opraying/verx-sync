@@ -1,0 +1,495 @@
+namespace sync.sqlite
+
+priv fn cleanup_db_files(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path.clone())
+    let _ = try std.sys.Fs.remove("${path}-wal")
+    let _ = try std.sys.Fs.remove("${path}-shm")
+}
+
+priv fn seal_test_ciphertext(key: [u8; 32], nonce_byte: u8, aad: str, plaintext: str) -> Vec<u8> {
+    let nonce: [u8; 12] = [nonce_byte; 12]
+    let aad_b: Vec<u8> = std.bytes.of_str(aad)
+    let plain_b: Vec<u8> = std.bytes.of_str(plaintext)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad_b.view_of(), plain_b.view_of(), mut out) catch { _ => assert(false) }
+    let v: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    let sl: [u8] = out.view_of()
+    while i < sl.len() {
+        v.push(sl[i])
+        i += 1u64
+    }
+    v
+}
+
+priv fn open_test_ciphertext(key: [u8; 32], nonce_byte: u8, aad: str, ct: [u8]) -> Option<str> {
+    let nonce: [u8; 12] = [nonce_byte; 12]
+    let aad_b: Vec<u8> = std.bytes.of_str(aad)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res = try std.crypto.chacha20_poly1305_open(key, nonce, aad_b.view_of(), ct, mut plain)
+    match res {
+        .Ok(_) => {
+            (try std.text.from_utf8_slice(plain.view_of())).ok()
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn verify_sync_invariants() needs { EnvelopeStore, CursorStore, SeatRegistryStore, VaultMetaStore } fails { SyncSqliteError } {
+    let e1: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+        workspace_id: "ws-parity",
+        doc_id: "doc-a",
+        key_epoch: 1u64,
+        sender_pubkey: "pk-mac",
+        payload_bin: [0x10u8, 0x20u8, 0x30u8],
+    }
+    let e2: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+        workspace_id: "ws-parity",
+        doc_id: "doc-a",
+        key_epoch: 1u64,
+        sender_pubkey: "pk-ipad",
+        payload_bin: [0x40u8, 0x50u8],
+    }
+    assert(EnvelopeStore.push_idempotent(e1.clone(), "k-1", 1000u64)? == .Stored(1u64))
+    assert(EnvelopeStore.push_idempotent(e1, "k-1", 1001u64)? == .Duplicate(1u64))
+    assert(EnvelopeStore.push_idempotent(e2, "k-2", 1002u64)? == .Stored(2u64))
+    assert(EnvelopeStore.latest_seq("ws-parity")? == 2u64)
+
+    let since1: Vec<StoredEnvelope> = EnvelopeStore.pull_since("ws-parity", 1u64)?
+    assert(since1.len() == 1u64 && since1[0].seq == 2u64 && since1[0].env.sender_pubkey == "pk-ipad")
+
+    assert(CursorStore.get_cursor("ws-parity", "pk-mac")? == 0u64)
+    assert(CursorStore.advance_cursor("ws-parity", "pk-mac", 2u64, 1100u64)? == 2u64)
+    // Cursor must never roll backward
+    assert(CursorStore.advance_cursor("ws-parity", "pk-mac", 1u64, 1200u64)? == 2u64)
+
+    // SeatRegistryStore roundtrip
+    let reg: sync.issuer.SeatRegistry = sync.issuer.SeatRegistry.new("acct-p", "ws-parity", "pro", ["cloud_sync"], 2u64)
+    let _ = reg.admit_device("pk-mac", "Mac", .Ed25519, 1000u64) catch { _ => 0u64 }
+    SeatRegistryStore.put_registry(reg.clone(), 1000u64)?
+    let by_ws: sync.issuer.SeatRegistry = SeatRegistryStore.get_by_workspace("ws-parity")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+    assert(by_ws.account_id == "acct-p" && by_ws.is_seated("pk-mac"))
+
+    // VaultMetaStore roundtrip
+    VaultMetaStore.put_wrapped_key("ws-parity", WrappedEpochKeyRecord {
+        epoch: 1u64,
+        recipient_pubkey_hex: "pk-mac",
+        nonce_hex: "00112233445566778899aabb",
+        wrapped_key_hex: "deadbeef",
+    })?
+    let wk: Vec<WrappedEpochKeyRecord> = VaultMetaStore.list_wrapped_keys("ws-parity", 1u64)?
+    assert(wk.len() == 1u64 && wk[0].wrapped_key_hex == "deadbeef")
+}
+
+test "memory_and_sqlite_parity_for_seat_enforcement_and_idempotency" {
+    provide { std.sys.Host } {
+    provide {
+        EnvelopeStore.Memory,
+        CursorStore.Memory,
+        SeatRegistryStore.Memory,
+        VaultMetaStore.Memory,
+    } {
+        verify_sync_invariants()?
+    }
+
+    provide { SqliteDb.Memory } {
+        provide {
+            EnvelopeStoreSqlite,
+            CursorStoreSqlite,
+            SeatRegistryStoreSqlite,
+            VaultMetaStoreSqlite,
+        } {
+            verify_sync_invariants()?
+        }
+    }
+    }
+}
+
+test "sqlite_disk_reopen_e2ee_envelopes_idempotency_cursors_and_zero_plaintext" {
+    provide { std.sys.Host } {
+    let db_path: str = "/tmp/verx_sync_test_envelopes.db"
+    cleanup_db_files(db_path.clone())
+    defer cleanup_db_files(db_path.clone())
+
+    let key: [u8; 32] = [0x42u8; 32]
+    let secret1: str = "TOP-SECRET-STUDIO-KEY-42"
+    let secret2: str = "PRIVATE-FINANCE-LEDGER-99"
+    let secret3: str = "POST-RESTART-CONFIDENTIAL-7"
+
+    let ct1: Vec<u8> = seal_test_ciphertext(key, 1u8, "ws-e2ee|doc-1|1", secret1.clone())
+    let ct2: Vec<u8> = seal_test_ciphertext(key, 2u8, "ws-e2ee|doc-1|1", secret2.clone())
+    let ct3: Vec<u8> = seal_test_ciphertext(key, 3u8, "ws-e2ee|doc-1|1", secret3.clone())
+
+    // Phase 1: open disk DB, write E2EE envelopes + duplicate replay + cursors, then close
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { EnvelopeStoreSqlite, CursorStoreSqlite } {
+            let env1: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+                workspace_id: "ws-e2ee",
+                doc_id: "doc-1",
+                key_epoch: 1u64,
+                sender_pubkey: "pk-mac",
+                payload_bin: ct1.clone(),
+            }
+            let env2: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+                workspace_id: "ws-e2ee",
+                doc_id: "doc-1",
+                key_epoch: 1u64,
+                sender_pubkey: "pk-ipad",
+                payload_bin: ct2.clone(),
+            }
+            assert(EnvelopeStore.push_idempotent(env1.clone(), "idem-1", 10_000u64)? == .Stored(1u64))
+            assert(EnvelopeStore.push_idempotent(env1, "idem-1", 10_001u64)? == .Duplicate(1u64))
+            assert(EnvelopeStore.push_idempotent(env2, "idem-2", 10_002u64)? == .Stored(2u64))
+            assert(EnvelopeStore.latest_seq("ws-e2ee")? == 2u64)
+
+            assert(CursorStore.advance_cursor("ws-e2ee", "pk-mac", 2u64, 10_005u64)? == 2u64)
+            assert(CursorStore.advance_cursor("ws-e2ee", "pk-mac", 1u64, 10_006u64)? == 2u64)
+        }
+    }
+
+    // Phase 2: reopen exact same SQLite file from disk
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { EnvelopeStoreSqlite, CursorStoreSqlite } {
+            assert(EnvelopeStore.latest_seq("ws-e2ee")? == 2u64)
+            assert(CursorStore.get_cursor("ws-e2ee", "pk-mac")? == 2u64)
+            // Cursor still refuses rollback after restart
+            assert(CursorStore.advance_cursor("ws-e2ee", "pk-mac", 1u64, 20_000u64)? == 2u64)
+
+            // Replaying idem-1 after restart must deduplicate to seq 1 (no seq 3 created!)
+            let replay1: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+                workspace_id: "ws-e2ee",
+                doc_id: "doc-1",
+                key_epoch: 1u64,
+                sender_pubkey: "pk-mac",
+                payload_bin: ct1,
+            }
+            assert(EnvelopeStore.push_idempotent(replay1, "idem-1", 20_001u64)? == .Duplicate(1u64))
+            assert(EnvelopeStore.latest_seq("ws-e2ee")? == 2u64)
+
+            // New envelope gets strict monotonic seq 3
+            let env3: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+                workspace_id: "ws-e2ee",
+                doc_id: "doc-1",
+                key_epoch: 1u64,
+                sender_pubkey: "pk-mac",
+                payload_bin: ct3,
+            }
+            assert(EnvelopeStore.push_idempotent(env3, "idem-3", 20_002u64)? == .Stored(3u64))
+
+            let pulled: Vec<StoredEnvelope> = EnvelopeStore.pull_since("ws-e2ee", 1u64)?
+            assert(pulled.len() == 2u64)
+            assert(pulled[0].seq == 2u64 && pulled[1].seq == 3u64)
+
+            // Client decrypts pulled ciphertexts and rejects 1-bit tamper
+            assert((open_test_ciphertext(key, 2u8, "ws-e2ee|doc-1|1", pulled[0].env.payload_bin.view_of()) ?? "") == secret2)
+            assert((open_test_ciphertext(key, 3u8, "ws-e2ee|doc-1|1", pulled[1].env.payload_bin.view_of()) ?? "") == secret3)
+
+            let tampered: Vec<u8> = pulled[0].env.payload_bin.clone()
+            tampered[0] = tampered[0] ^ 0x01u8
+            assert(open_test_ciphertext(key, 2u8, "ws-e2ee|doc-1|1", tampered.view_of()) is .None)
+        }
+
+        // Zero plaintext leakage check directly on raw SQLite storage
+        let raw_rs = SqliteDb.query_params("SELECT payload_hex FROM sync_envelopes WHERE workspace_id = ?1", [val_text("ws-e2ee")])
+        match raw_rs {
+            .Some(rs) => {
+                assert(rs.len() == 3u64)
+                let s1_hex: str = std.enc.hex_str(std.bytes.of_str(secret1).view_of())
+                let s2_hex: str = std.enc.hex_str(std.bytes.of_str(secret2).view_of())
+                let i: u64 = 0u64
+                while i < rs.len() {
+                    let h: str = cell_str(rs, i, 0u64)
+                    assert(!h.contains("TOP-SECRET"))
+                    assert(!h.contains("PRIVATE-FINANCE"))
+                    assert(!h.contains(s1_hex.clone()))
+                    assert(!h.contains(s2_hex.clone()))
+                    i += 1u64
+                }
+            }
+            .None => assert(false)
+        }
+    }
+    }
+}
+
+test "sqlite_disk_reopen_seat_registry_2seat_enforcement_reseat_and_relay_middleware" {
+    provide { std.sys.Host } {
+    let db_path: str = "/tmp/verx_sync_test_seats.db"
+    cleanup_db_files(db_path.clone())
+    defer cleanup_db_files(db_path.clone())
+
+    let seed: [u8; 32] = [0x77u8; 32]
+    let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
+    kr.add("kid-sqlite", std.crypto.ed25519_public(seed))
+
+    let iss: sync.issuer.EntitlementIssuer = sync.issuer.EntitlementIssuer.new(seed, "kid-sqlite")
+    iss.register_account(sync.issuer.SeatRegistry.new("acct-studio", "ws-studio", "pro-2seat", ["cloud_sync", "relay"], 2u64))
+    iss.register_license_code("PRO-2SEAT", "acct-studio")
+
+    let t0: u64 = 1_766_900_000_000u64
+    let l_mac: sync.entitle.Lease = iss.redeem_license_code("PRO-2SEAT", "pk-mac", "Mac Studio", .Ed25519, t0)?
+    let l_ipad: sync.entitle.Lease = iss.redeem_license_code("PRO-2SEAT", "pk-ipad", "iPad Pro", .P256, t0 + 100u64)?
+
+    // 3rd distinct device MUST fail with hard 2-seat limit
+    let third_blocked: bool = try {
+        let _ = iss.redeem_license_code("PRO-2SEAT", "pk-iphone", "iPhone", .P256, t0 + 200u64)?
+        false
+    } catch {
+        sync.issuer.IssueError.SeatLimit { max_seats, active_seats } => max_seats == 2u64 && active_seats.len() == 2u64
+        _ => false
+    }
+    assert(third_blocked)
+
+    let reg_ep1: sync.issuer.SeatRegistry = iss.get_registry("acct-studio") ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+
+    // Phase 1: persist registry & push E2EE envelope through RelayAuthMiddleware + RelayStoreFromEnvelopes
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { SeatRegistryStoreSqlite, EnvelopeStoreSqlite } {
+            SeatRegistryStore.put_registry(reg_ep1.clone(), t0 + 300u64)?
+
+            provide {
+                RelayStoreFromEnvelopes,
+                sync.gateway.RelayAuthMiddleware(l_mac.clone(), kr.clone(), reg_ep1.clone(), t0 + 400u64),
+            } {
+                sync.gateway.RelayStore.push(sync.gateway.RelayEnvelope {
+                    workspace_id: "ws-studio",
+                    doc_id: "doc-notes",
+                    key_epoch: 1u64,
+                    sender_pubkey: "pk-mac",
+                    payload_bin: [0xAAu8, 0xBBu8, 0xCCu8],
+                })?
+                // Sender spoofing rejected even by seated device
+                let spoof_rejected: bool = try {
+                    sync.gateway.RelayStore.push(sync.gateway.RelayEnvelope {
+                        workspace_id: "ws-studio",
+                        doc_id: "doc-notes",
+                        key_epoch: 1u64,
+                        sender_pubkey: "pk-ipad",
+                        payload_bin: [0xFFu8],
+                    })?
+                    false
+                } catch {
+                    sync.gateway.GatewayError.SenderMismatch { .. } => true
+                    _ => false
+                }
+                assert(spoof_rejected)
+            }
+
+            // Reseat pk-ipad -> pk-iphone (bumps seat_epoch to 2 and revokes pk-ipad)
+            let l_iphone: sync.entitle.Lease = iss.swap_device_seat("acct-studio", "pk-ipad", "pk-iphone", "iPhone", .P256, t0 + 1000u64)?
+            let reg_ep2: sync.issuer.SeatRegistry = iss.get_registry("acct-studio") ?? reg_ep1
+            SeatRegistryStore.put_registry(reg_ep2, t0 + 1000u64)?
+            assert(l_iphone.seat_epoch == 2u64)
+        }
+    }
+
+    // Re-mint epoch-2 lease for pk-iphone handle outside Phase 1 (or refresh pk-mac)
+    let l_iphone2: sync.entitle.Lease = iss.redeem_license_code("PRO-2SEAT", "pk-iphone", "iPhone", .P256, t0 + 1500u64)?
+    assert(l_iphone2.seat_epoch == 2u64)
+
+    // Phase 2: reopen from exact same disk file — verify revoked device blocked, stale epoch blocked, fresh device works!
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { SeatRegistryStoreSqlite, EnvelopeStoreSqlite } {
+            let loaded: sync.issuer.SeatRegistry = SeatRegistryStore.get_by_workspace("ws-studio")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+            assert(loaded.account_id == "acct-studio")
+            assert(loaded.seat_epoch == 2u64)
+            assert(loaded.seats.len() == 2u64)
+            assert(loaded.is_seated("pk-mac") && loaded.is_seated("pk-iphone"))
+            assert(loaded.is_revoked("pk-ipad"))
+            assert(loaded.swap_history.len() == 1u64 && loaded.swap_history[0].removed_device == "pk-ipad")
+
+            // Revoked pk-ipad immediately rejected on pull & push
+            let revoked_pull_blocked: bool = provide {
+                RelayStoreFromEnvelopes,
+                sync.gateway.RelayAuthMiddleware(l_ipad.clone(), kr.clone(), loaded.clone(), t0 + 2000u64),
+            } {
+                try {
+                    let _ = sync.gateway.RelayStore.pull("ws-studio")?
+                    false
+                } catch {
+                    sync.gateway.GatewayError.DeviceRevoked(pk) => pk == "pk-ipad"
+                    _ => false
+                }
+            }
+            assert(revoked_pull_blocked)
+
+            // Stale epoch-1 pk-mac rejected until lease refresh
+            let stale_blocked: bool = provide {
+                RelayStoreFromEnvelopes,
+                sync.gateway.RelayAuthMiddleware(l_mac, kr.clone(), loaded.clone(), t0 + 2000u64),
+            } {
+                try {
+                    let _ = sync.gateway.RelayStore.pull("ws-studio")?
+                    false
+                } catch {
+                    sync.gateway.GatewayError.StaleSeatEpoch { lease_epoch, current_epoch } => lease_epoch == 1u64 && current_epoch == 2u64
+                    _ => false
+                }
+            }
+            assert(stale_blocked)
+
+            // Fresh epoch-2 pk-iphone pushes & pulls and sees Phase 1 envelope + Phase 2 envelope (deduped on replay!)
+            provide {
+                RelayStoreFromEnvelopes,
+                sync.gateway.RelayAuthMiddleware(l_iphone2, kr, loaded, t0 + 2000u64),
+            } {
+                let env_ep2: sync.gateway.RelayEnvelope = sync.gateway.RelayEnvelope {
+                    workspace_id: "ws-studio",
+                    doc_id: "doc-notes",
+                    key_epoch: 2u64,
+                    sender_pubkey: "pk-iphone",
+                    payload_bin: [0x11u8, 0x22u8],
+                }
+                sync.gateway.RelayStore.push(env_ep2.clone())?
+                // Duplicate push through RelayStoreFromEnvelopes is idempotently deduplicated
+                sync.gateway.RelayStore.push(env_ep2)?
+                let all: Vec<sync.gateway.RelayEnvelope> = sync.gateway.RelayStore.pull("ws-studio")?
+                assert(all.len() == 2u64)
+                assert(all[0].sender_pubkey == "pk-mac" && all[1].sender_pubkey == "pk-iphone")
+            }
+
+            // ON DELETE CASCADE check
+            SeatRegistryStore.delete_registry("acct-studio")?
+            assert(SeatRegistryStore.get_by_account("acct-studio")? is .None)
+        }
+        let rem_seats = SqliteDb.query_params("SELECT COUNT(*) FROM sync_seats WHERE account_id = ?1", [val_text("acct-studio")])
+        let rem_rev = SqliteDb.query_params("SELECT COUNT(*) FROM sync_revoked_devices WHERE account_id = ?1", [val_text("acct-studio")])
+        let rem_sw = SqliteDb.query_params("SELECT COUNT(*) FROM sync_swap_history WHERE account_id = ?1", [val_text("acct-studio")])
+        match (rem_seats, rem_rev, rem_sw) {
+            (.Some(a), .Some(b), .Some(c)) => {
+                assert(cell_i64(a, 0u64, 0u64) == 0)
+                assert(cell_i64(b, 0u64, 0u64) == 0)
+                assert(cell_i64(c, 0u64, 0u64) == 0)
+            }
+            _ => assert(false)
+        }
+    }
+    }
+}
+
+test "sqlite_disk_reopen_cloud_entitlement_revocation_overrides_offline_lease" {
+    provide { std.sys.Host } {
+    let db_path: str = "/tmp/verx_sync_test_cloud_grant.db"
+    cleanup_db_files(db_path.clone())
+    defer cleanup_db_files(db_path.clone())
+
+    let seed: [u8; 32] = [0x55u8; 32]
+    let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
+    kr.add("kid-cloud", std.crypto.ed25519_public(seed))
+
+    let iss: sync.issuer.EntitlementIssuer = sync.issuer.EntitlementIssuer.new(seed, "kid-cloud")
+    iss.register_account(sync.issuer.SeatRegistry.new("acct-c", "ws-c", "pro", ["cloud_sync"], 2u64))
+    iss.register_email_session("ray@studio.dev", "sess-tok", "acct-c")
+
+    let t0: u64 = 1_766_950_000_000u64
+    let l_mac: sync.entitle.Lease = iss.issue_from_email_session("ray@studio.dev", "sess-tok", "pk-mac", "Mac", .Ed25519, t0)?
+
+    // Offline signed receipt is still cryptographically Active on the client
+    let cg: sync.entitle.ClockGuard = sync.entitle.ClockGuard.new(60_000u64)
+    assert(sync.entitle.verify_lease(l_mac.clone(), kr.clone(), "pk-mac", "ws-c", t0 + 5000u64, mut cg)? == .Active)
+
+    // Phase 1: verx-cloud revokes the license and sync server persists the reconciled SeatRegistry
+    let reg: sync.issuer.SeatRegistry = iss.get_registry("acct-c") ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+    let _ = reg.reconcile_cloud_grant(sync.issuer.CloudEntitlementGrant {
+        license_id: "lic_revoked",
+        org_id: "org_studio",
+        app_id: "app_notes",
+        cloud_sync_enabled: false,
+        max_seats: 0u64,
+        active_device_ids: [],
+        expires_at_ms: t0 + 1_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "revoked",
+    })
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { SeatRegistryStoreSqlite } {
+            SeatRegistryStore.put_registry(reg, t0 + 1000u64)?
+        }
+    }
+
+    // Phase 2: reopen from disk — server hard-blocks the still-valid offline lease
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { SeatRegistryStoreSqlite, EnvelopeStoreSqlite } {
+            let loaded: sync.issuer.SeatRegistry = SeatRegistryStore.get_by_workspace("ws-c")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+            let blocked: bool = provide {
+                RelayStoreFromEnvelopes,
+                sync.gateway.RelayAuthMiddleware(l_mac, kr, loaded, t0 + 5000u64),
+            } {
+                try {
+                    let _ = sync.gateway.RelayStore.pull("ws-c")?
+                    false
+                } catch {
+                    sync.gateway.GatewayError.DeviceRevoked(_) => true
+                    sync.gateway.GatewayError.SeatLimitExceeded { .. } => true
+                    _ => false
+                }
+            }
+            assert(blocked)
+        }
+    }
+    }
+}
+
+test "sqlite_disk_reopen_projection_fts5_and_vault_meta_blobs" {
+    provide { std.sys.Host } {
+    let db_path: str = "/tmp/verx_sync_test_proj_vault.db"
+    cleanup_db_files(db_path.clone())
+    defer cleanup_db_files(db_path.clone())
+
+    let ws_key: [u8; 32] = [0x33u8; 32]
+    let blob_plain: Vec<u8> = std.bytes.of_str("ENCRYPTED-DESIGN-ASSET-BINARY-PAYLOAD")
+    let (blob_ref, sealed_blob) = sync.blob.seal_blob(ws_key, "application/octet-stream", blob_plain.view_of())?
+
+    // Phase 1: project CRDT deltas into real SQLite + FTS5, store wrapped key & sealed blob
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { SqlSinkSqlite, VaultMetaStoreSqlite } {
+            let doc: sync.state.StateDoc = sync.state.StateDoc.new("doc-proj", 1u32)
+            doc.upsert_record("tasks", "t-1", "Ship production SQLite", "done", 1i64, 1_766_900_000i64, "Full WAL and FTS5 persistence")
+            let _ = doc.add_record_tag("tasks", "t-1", "release")
+            let deltas: Vec<sync.state.ProjectionDelta> = doc.index.drain_deltas()
+            let ran: u64 = sync.projection.apply_deltas_to_sink("doc-proj", deltas, doc.sv)?
+            assert(ran >= 4u64)
+
+            VaultMetaStore.put_wrapped_key("ws-proj", WrappedEpochKeyRecord {
+                epoch: 2u64,
+                recipient_pubkey_hex: "pk-mac",
+                nonce_hex: "aabbccddeeff001122334455",
+                wrapped_key_hex: "cafebabe01020304",
+            })?
+            VaultMetaStore.put_sealed_blob(sealed_blob.clone(), 1_766_900_000u64)?
+        }
+    }
+
+    // Phase 2: reopen from disk — verify FTS5 search, sync_meta, wrapped keys, and E2EE blob decryption
+    provide { SqliteDb.Open(db_path.clone()) } {
+        provide { VaultMetaStoreSqlite } {
+            let fts_rs = SqliteDb.query_params(
+                "SELECT rec_id, title FROM records_fts WHERE title LIKE ?1",
+                [val_text("%production%")]
+            )
+            match fts_rs {
+                .Some(rs) => {
+                    assert(rs.len() == 1u64)
+                    assert(cell_str(rs, 0u64, 0u64) == "t-1")
+                    assert(cell_str(rs, 0u64, 1u64) == "Ship production SQLite")
+                }
+                .None => assert(false)
+            }
+
+            let meta_rs = SqliteDb.query_params("SELECT state_vector_json FROM sync_meta WHERE doc_id = ?1", [val_text("doc-proj")])
+            match meta_rs {
+                .Some(rs) => assert(rs.len() == 1u64 && cell_str(rs, 0u64, 0u64).len() > 2u64)
+                .None => assert(false)
+            }
+
+            let wks: Vec<WrappedEpochKeyRecord> = VaultMetaStore.list_wrapped_keys("ws-proj", 2u64)?
+            assert(wks.len() == 1u64 && wks[0].wrapped_key_hex == "cafebabe01020304")
+
+            let got_blob: sync.blob.SealedBlob = VaultMetaStore.get_sealed_blob(blob_ref.sha256_hex.clone())? ?? sync.blob.SealedBlob { sha256_hex: "", nonce_hex: "", ciphertext_hex: "" }
+            assert(!got_blob.ciphertext_hex.contains("ENCRYPTED-DESIGN-ASSET"))
+            let opened: Vec<u8> = sync.blob.open_blob(ws_key, blob_ref, got_blob)?
+            assert((std.text.from_utf8_slice(opened.view_of()) catch { _ => "" }) == "ENCRYPTED-DESIGN-ASSET-BINARY-PAYLOAD")
+        }
+    }
+    }
+}

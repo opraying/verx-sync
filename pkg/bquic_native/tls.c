@@ -21,14 +21,7 @@
 #include <string.h>
 #include <time.h>
 
-/* The manifest cannot name a library for one processor only, and the linker stops at one that is for another. */
-#if defined(__linux__) && defined(__x86_64__)
-#pragma comment(lib, "ssl-x86_64")
-#pragma comment(lib, "crypto-x86_64")
-#elif defined(__linux__) && defined(__aarch64__)
-#pragma comment(lib, "ssl-arm64")
-#pragma comment(lib, "crypto-arm64")
-#endif
+/* System OpenSSL is linked via package.blood (libs: ["ssl", "crypto"]) on both macOS and Linux. */
 
 enum { MESSAGE = 1, READ_SECRET = 2, WRITE_SECRET = 3, PARAMS = 4, ALERT = 5, TROUBLE = 6, REMEMBERED = 7, TICKET = 8 };
 

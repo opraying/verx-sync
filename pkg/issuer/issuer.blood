@@ -41,7 +41,22 @@ pub enum IssueError {
     DeviceRevoked(str)
     SwapCooldown { next_allowed_ms: u64 }
     SwapQuotaExceeded { max_swaps: u64, window_ms: u64 }
+    InvalidSwap(str)
     DecodeError(str)
+}
+
+/// Entitlement snapshot exported from verx-cloud (`cloud.billing.SyncEntitlementGrant`).
+@derive(Eq, Show, std.Json)
+pub struct CloudEntitlementGrant {
+    pub license_id: str
+    pub org_id: str
+    pub app_id: str
+    pub cloud_sync_enabled: bool
+    pub max_seats: u64
+    pub active_device_ids: Vec<str>
+    pub expires_at_ms: u64
+    pub offline_grace_ms: u64
+    pub status: str
 }
 
 /// Persisted per-account seat registry enforcing `max_seats` on registered device pubkeys.
@@ -187,8 +202,17 @@ pub fn SeatRegistry.swap_seat(
     new_alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
 ) -> u64 fails { IssueError } {
+    if remove_device_pubkey == new_device_pubkey {
+        fail IssueError.InvalidSwap("cannot swap device with itself")
+    }
     if r.is_revoked(new_device_pubkey.clone()) {
         fail IssueError.DeviceRevoked(new_device_pubkey.clone())
+    }
+    if r.is_seated(new_device_pubkey.clone()) {
+        fail IssueError.InvalidSwap("replacement device is already seated")
+    }
+    if !r.is_seated(remove_device_pubkey.clone()) {
+        fail IssueError.SeatNotFound(remove_device_pubkey.clone())
     }
     // Check cooldown against most recent swap
     if r.swap_history.len() > 0u64 {
@@ -219,6 +243,56 @@ pub fn SeatRegistry.swap_seat(
         added_device: new_device_pubkey.clone(),
     })
     epoch
+}
+
+/// Reconcile a `verx-cloud` `CloudEntitlementGrant` into this `SeatRegistry`.
+/// - When `cloud_sync_enabled == false` or `max_seats == 0`, immediately revokes all active seats
+///   and bumps `seat_epoch` so even devices holding still-valid offline leases are cut off on the server.
+/// - Otherwise updates `max_seats` and revokes any currently seated device not listed in `grant.active_device_ids`,
+///   bumping `seat_epoch` whenever any seat is revoked.
+pub fn SeatRegistry.reconcile_cloud_grant(
+    mut r: SeatRegistry,
+    grant: CloudEntitlementGrant,
+) -> u64 {
+    if !grant.cloud_sync_enabled || grant.max_seats == 0u64 {
+        let changed: bool = r.max_seats != 0u64 || r.seats.len() > 0u64
+        for s in r.seats {
+            if !r.is_revoked(s.device_pubkey.clone()) {
+                r.revoked_devices.push(s.device_pubkey.clone())
+            }
+        }
+        r.seats = Vec.new<SeatRecord>()
+        r.max_seats = 0u64
+        if changed {
+            r.seat_epoch += 1u64
+        }
+        return r.seat_epoch
+    }
+    r.max_seats = grant.max_seats
+    let kept: Vec<SeatRecord> = Vec.new<SeatRecord>()
+    let removed_any: bool = false
+    for s in r.seats {
+        let still_active: bool = false
+        for id in grant.active_device_ids {
+            if id == s.device_pubkey {
+                still_active = true
+                break
+            }
+        }
+        if still_active && kept.len() < grant.max_seats {
+            kept.push(s.clone())
+        } else {
+            removed_any = true
+            if !r.is_revoked(s.device_pubkey.clone()) {
+                r.revoked_devices.push(s.device_pubkey.clone())
+            }
+        }
+    }
+    r.seats = kept
+    if removed_any {
+        r.seat_epoch += 1u64
+    }
+    r.seat_epoch
 }
 
 /// Unified 3-channel Entitlement Issuer.
@@ -500,4 +574,64 @@ test "issuer_three_channels_2seat_limit_swap_quota_and_epoch_bump" {
         }
         .None => assert(false),
     }
+}
+
+
+test "issuer_atomic_invalid_swap_and_cloud_grant_reconciliation" {
+    let reg: SeatRegistry = SeatRegistry.new("acct-cloud", "ws-cloud", "pro", ["cloud_sync", "relay"], 2u64)
+    let _ = reg.admit_device("dev-mac", "Mac", .Ed25519, 1000u64)?
+    let _ = reg.admit_device("dev-ipad", "iPad", .P256, 1100u64)?
+    assert(reg.seat_epoch == 1u64)
+
+    // Same-device swap must fail atomically without revoking dev-mac or bumping epoch
+    let self_swap_err: bool = try {
+        let _ = reg.swap_seat("dev-mac", "dev-mac", "Mac", .Ed25519, 2000u64)?
+        false
+    } catch {
+        IssueError.InvalidSwap(_) => true
+        _ => false
+    }
+    assert(self_swap_err)
+    assert(reg.is_seated("dev-mac") && !reg.is_revoked("dev-mac") && reg.seat_epoch == 1u64)
+
+    // Swapping to an already-seated device must fail atomically
+    let dup_swap_err: bool = try {
+        let _ = reg.swap_seat("dev-mac", "dev-ipad", "iPad", .P256, 2100u64)?
+        false
+    } catch {
+        IssueError.InvalidSwap(_) => true
+        _ => false
+    }
+    assert(dup_swap_err)
+    assert(reg.seats.len() == 2u64 && reg.seat_epoch == 1u64)
+
+    // Reconcile verx-cloud reseat: dev-ipad removed from active_device_ids
+    let ep2: u64 = reg.reconcile_cloud_grant(CloudEntitlementGrant {
+        license_id: "lic_1",
+        org_id: "org_1",
+        app_id: "app_1",
+        cloud_sync_enabled: true,
+        max_seats: 2u64,
+        active_device_ids: ["dev-mac", "dev-iphone"],
+        expires_at_ms: 9_000_000u64,
+        offline_grace_ms: 600_000u64,
+        status: "active",
+    })
+    assert(ep2 == 2u64)
+    assert(reg.is_seated("dev-mac") && !reg.is_seated("dev-ipad") && reg.is_revoked("dev-ipad"))
+
+    // Reconcile verx-cloud license revocation: cloud_sync_enabled = false cuts off all seats
+    let ep3: u64 = reg.reconcile_cloud_grant(CloudEntitlementGrant {
+        license_id: "lic_1",
+        org_id: "org_1",
+        app_id: "app_1",
+        cloud_sync_enabled: false,
+        max_seats: 0u64,
+        active_device_ids: [],
+        expires_at_ms: 9_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "revoked",
+    })
+    assert(ep3 == 3u64)
+    assert(reg.max_seats == 0u64 && reg.seats.len() == 0u64 && reg.is_revoked("dev-mac"))
 }

@@ -1,0 +1,900 @@
+/// Plain-SQL SQLite persistence layers for verx-sync.
+/// Built on Blood's official bsqlite package with WAL mode, foreign_keys = ON,
+/// 5000ms busy_timeout, and parameterized queries throughout.
+namespace sync.sqlite
+
+@derive(Eq, Show)
+pub enum SyncSqliteError {
+    DbError(str)
+    NotFound(str)
+    InvalidData(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StoredEnvelope {
+    pub seq: u64
+    pub idempotency_key: str
+    pub created_at_ms: u64
+    pub env: sync.gateway.RelayEnvelope
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WrappedEpochKeyRecord {
+    pub epoch: u64
+    pub recipient_pubkey_hex: str
+    pub nonce_hex: str
+    pub wrapped_key_hex: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome {
+    Stored(u64)
+    Duplicate(u64)
+}
+
+/// Shareable SQLite database service (aligned with verx/data/database_sqlite Mutex + defer lifecycle).
+pub shareable service SqliteDb {
+    fn exec(sql: str) -> bool
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet>
+}
+
+/// Complete plain-SQL DDL for all verx-sync tables:
+/// - 4 projection tables from sync.projection (records, record_tags, records_fts, sync_meta)
+/// - sync_envelopes (blind E2EE relay log with per-workspace monotonic seq & idempotency dedupe)
+/// - sync_cursors (per-device monotonic pull checkpoints)
+/// - sync_registries, sync_seats, sync_revoked_devices, sync_swap_history (normalized 2-seat registry + CASCADE)
+/// - sync_wrapped_keys (per-epoch wrapped workspace keys)
+/// - sync_sealed_blobs (opaque E2EE ciphertext blobs)
+pub fn full_schema_ddl() -> Vec<str> {
+    let out: Vec<str> = sync.projection.schema_ddl()
+    out.push("CREATE TABLE IF NOT EXISTS sync_envelopes (workspace_id TEXT NOT NULL, seq INTEGER NOT NULL, doc_id TEXT NOT NULL, key_epoch INTEGER NOT NULL, sender_pubkey TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hex TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (workspace_id, seq), UNIQUE (workspace_id, idempotency_key))")
+    out.push("CREATE INDEX IF NOT EXISTS idx_sync_envelopes_ws_doc ON sync_envelopes(workspace_id, doc_id, seq)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_cursors (workspace_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, last_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (workspace_id, device_pubkey))")
+    out.push("CREATE TABLE IF NOT EXISTS sync_registries (account_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, features_json TEXT NOT NULL, max_seats INTEGER NOT NULL, seat_epoch INTEGER NOT NULL, max_swaps_per_window INTEGER NOT NULL, swap_window_ms INTEGER NOT NULL, swap_cooldown_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_seats (account_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, device_name TEXT NOT NULL, device_key_alg TEXT NOT NULL, registered_at_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, PRIMARY KEY (account_id, device_pubkey), FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_revoked_devices (account_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, revoked_at_ms INTEGER NOT NULL, PRIMARY KEY (account_id, device_pubkey), FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_swap_history (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, at_ms INTEGER NOT NULL, removed_device TEXT NOT NULL, added_device TEXT NOT NULL, FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_sync_swap_history_acct ON sync_swap_history(account_id, id)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_wrapped_keys (workspace_id TEXT NOT NULL, epoch INTEGER NOT NULL, recipient_pubkey_hex TEXT NOT NULL, nonce_hex TEXT NOT NULL, wrapped_key_hex TEXT NOT NULL, PRIMARY KEY (workspace_id, epoch, recipient_pubkey_hex))")
+    out.push("CREATE TABLE IF NOT EXISTS sync_sealed_blobs (sha256_hex TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, ciphertext_hex TEXT NOT NULL, created_at_ms INTEGER NOT NULL)")
+    out
+}
+
+/// Apply all verx-sync schema DDL statements idempotently on the active SqliteDb.
+/// Falls back to a plain-SQL `records_fts` table if the linked SQLite build lacks FTS5.
+pub fn apply_schema() needs { SqliteDb } fails { SyncSqliteError } {
+    for ddl in full_schema_ddl() {
+        if !SqliteDb.exec(ddl.clone()) {
+            if ddl.contains("USING fts5") {
+                if !SqliteDb.exec("CREATE TABLE IF NOT EXISTS records_fts (doc_id TEXT NOT NULL, table_name TEXT NOT NULL, rec_id TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL)") {
+                    fail .DbError("sqlite_ddl_fts_fallback_failed")
+                }
+            } else {
+                fail .DbError("sqlite_ddl_failed")
+            }
+        }
+    }
+}
+
+priv fn open_mu(path: str) -> std.sync.Mutex<Option<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if path == ":memory:" {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(path)?
+    }
+    db.set_busy_timeout(std.time.millis(5_000))
+    let _ = try db.exec("PRAGMA journal_mode = WAL")
+    let _ = try db.exec("PRAGMA foreign_keys = ON")
+    for ddl in full_schema_ddl() {
+        let ok = (try db.exec(ddl.clone())).is_ok()
+        if !ok {
+            if ddl.contains("USING fts5") {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS records_fts (doc_id TEXT NOT NULL, table_name TEXT NOT NULL, rec_id TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL)") catch { e => { db.close(); fail e } }
+            } else {
+                let _ = db.exec(ddl.clone()) catch { e => { db.close(); fail e } }
+            }
+        }
+    }
+    std.sync.Mutex.new<Option<bsqlite.Database>>(.Some(move db))
+}
+
+priv fn open_mem_mu() -> std.sync.Mutex<Option<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    db.set_busy_timeout(std.time.millis(5_000))
+    let _ = try db.exec("PRAGMA foreign_keys = ON")
+    for ddl in full_schema_ddl() {
+        let ok = (try db.exec(ddl.clone())).is_ok()
+        if !ok {
+            if ddl.contains("USING fts5") {
+                let _ = db.exec("CREATE TABLE IF NOT EXISTS records_fts (doc_id TEXT NOT NULL, table_name TEXT NOT NULL, rec_id TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL)") catch { e => { db.close(); fail e } }
+            } else {
+                let _ = db.exec(ddl.clone()) catch { e => { db.close(); fail e } }
+            }
+        }
+    }
+    std.sync.Mutex.new<Option<bsqlite.Database>>(.Some(move db))
+}
+
+priv fn close_mu(move mu: std.sync.Mutex<Option<bsqlite.Database>>) needs { std.sys.Fs } {
+    match move std.sync.Mutex.into_inner(move mu) {
+        .Some(d) => d.close()
+        .None => {}
+    }
+}
+
+priv fn put_back(mut slot: Option<bsqlite.Database>, move d: bsqlite.Database) needs { std.sys.Fs } {
+    match move std.mem.replace(mut slot, .Some(move d)) {
+        .None => {}
+        .Some(old) => old.close()
+    }
+}
+
+/// File-backed (or ":memory:") SqliteDb layer with WAL, foreign_keys = ON, and 5000ms busy_timeout.
+pub layer SqliteDb.Open(path: str): SqliteDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mu: std.sync.Mutex<Option<bsqlite.Database>> = open_mu(path)?
+    defer close_mu(move mu)
+
+    fn exec(sql: str) -> bool {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let ok = (try d.exec(sql)).is_ok()
+                    put_back(mut slot, move d)
+                    ok
+                }
+                .None => false
+            }
+        }
+    }
+
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64 {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = d.exec_params(sql, params) catch { _ => -1 }
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => -1
+            }
+        }
+    }
+
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = (try d.query_params(sql, params)).ok()
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// In-memory SqliteDb layer (requires no Fs capability).
+pub layer SqliteDb.Memory: SqliteDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mu: std.sync.Mutex<Option<bsqlite.Database>> = open_mem_mu()?
+    defer close_mu(move mu)
+
+    fn exec(sql: str) -> bool {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let ok = (try d.exec(sql)).is_ok()
+                    put_back(mut slot, move d)
+                    ok
+                }
+                .None => false
+            }
+        }
+    }
+
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64 {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = d.exec_params(sql, params) catch { _ => -1 }
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => -1
+            }
+        }
+    }
+
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = (try d.query_params(sql, params)).ok()
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+// --- Row decoding & value helpers ---
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n: i64 = cell_i64(rs, row, col)
+    if n <= 0 { 0u64 } else { n.to_u64() }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn alg_to_str(a: sync.entitle.DeviceKeyAlg) -> str {
+    match a {
+        .Ed25519 => "Ed25519"
+        .P256 => "P256"
+    }
+}
+
+priv fn str_to_alg(s: str) -> sync.entitle.DeviceKeyAlg {
+    if s == "P256" { .P256 } else { .Ed25519 }
+}
+
+/// Deterministic content-based idempotency key for blind E2EE relay envelopes.
+pub fn derive_envelope_idempotency_key(env: sync.gateway.RelayEnvelope) -> str {
+    let payload_hex: str = std.enc.hex_str(env.payload_bin.view_of())
+    let raw: str = "${env.workspace_id}|${env.doc_id}|${env.key_epoch}|${env.sender_pubkey}|${payload_hex}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(raw).view_of())
+    std.enc.hex_str(digest[..])
+}
+
+// =========================================================================
+// 1. SqlSinkSqlite — Live SQLite executor for sync.projection.SqlSink
+// =========================================================================
+
+pub layer SqlSinkSqlite: sync.projection.SqlSink needs { SqliteDb } {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<sync.projection.SqlStmt>>> =
+        std.sync.Shared.new_mutex(Vec.new<sync.projection.SqlStmt>())
+
+    fn exec(stmt: sync.projection.SqlStmt) fails { sync.projection.ProjectionError } {
+        let params: Vec<bsqlite.OwnedVal> = Vec.new<bsqlite.OwnedVal>()
+        for p in stmt.params {
+            match p {
+                .Text(s) => params.push(val_text(s.clone()))
+                .Int(i) => params.push(.Int(i))
+                .Bool(b) => params.push(.Int(if b { 1 } else { 0 }))
+                .Null => params.push(.Null)
+            }
+        }
+        let n: i64 = SqliteDb.exec_params(stmt.sql.clone(), params.view_of())
+        if n < 0 {
+            fail sync.projection.ProjectionError.SinkError("sqlite_projection_exec_failed")
+        }
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.push(stmt.clone())
+        }
+    }
+
+    fn executed_count() -> u64 {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.len()
+        }
+    }
+
+    fn executed_stmts() -> Vec<sync.projection.SqlStmt> {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            xs.clone()
+        }
+    }
+}
+
+// =========================================================================
+// 2. EnvelopeStore — Persistent blind E2EE relay log with monotonic seq & dedupe
+// =========================================================================
+
+pub shareable service EnvelopeStore {
+    fn push_idempotent(env: sync.gateway.RelayEnvelope, idempotency_key: str, now_ms: u64) -> PushOutcome fails { SyncSqliteError }
+    fn pull_since(workspace_id: str, since_seq: u64) -> Vec<StoredEnvelope> fails { SyncSqliteError }
+    fn latest_seq(workspace_id: str) -> u64 fails { SyncSqliteError }
+}
+
+pub layer EnvelopeStore.Memory: EnvelopeStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<StoredEnvelope>>> =
+        std.sync.Shared.new_mutex(Vec.new<StoredEnvelope>())
+
+    fn push_idempotent(env: sync.gateway.RelayEnvelope, idempotency_key: str, now_ms: u64) -> PushOutcome fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let max_seq: u64 = 0u64
+            for r in xs {
+                if r.env.workspace_id == env.workspace_id {
+                    if r.idempotency_key == idempotency_key {
+                        return .Duplicate(r.seq)
+                    }
+                    if r.seq > max_seq { max_seq = r.seq }
+                }
+            }
+            let next_seq: u64 = max_seq + 1u64
+            xs.push(StoredEnvelope {
+                seq: next_seq,
+                idempotency_key: idempotency_key.clone(),
+                created_at_ms: now_ms,
+                env: env.clone(),
+            })
+            .Stored(next_seq)
+        }
+    }
+
+    fn pull_since(workspace_id: str, since_seq: u64) -> Vec<StoredEnvelope> fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let out: Vec<StoredEnvelope> = Vec.new<StoredEnvelope>()
+            for r in xs {
+                if r.env.workspace_id == workspace_id && r.seq > since_seq {
+                    out.push(r.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn latest_seq(workspace_id: str) -> u64 fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let max_seq: u64 = 0u64
+            for r in xs {
+                if r.env.workspace_id == workspace_id && r.seq > max_seq {
+                    max_seq = r.seq
+                }
+            }
+            max_seq
+        }
+    }
+}
+
+pub layer EnvelopeStoreSqlite: EnvelopeStore needs { SqliteDb } {
+    fn push_idempotent(env: sync.gateway.RelayEnvelope, idempotency_key: str, now_ms: u64) -> PushOutcome fails { SyncSqliteError } {
+        let existing_rs = match SqliteDb.query_params(
+            "SELECT seq FROM sync_envelopes WHERE workspace_id = ?1 AND idempotency_key = ?2",
+            [val_text(env.workspace_id.clone()), val_text(idempotency_key.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_envelope_lookup")
+        }
+        if !existing_rs.is_empty() {
+            return .Duplicate(cell_u64(existing_rs, 0u64, 0u64))
+        }
+
+        let seq_rs = match SqliteDb.query_params(
+            "SELECT COALESCE(MAX(seq), 0) FROM sync_envelopes WHERE workspace_id = ?1",
+            [val_text(env.workspace_id.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_envelope_max_seq")
+        }
+        let next_seq: u64 = cell_u64(seq_rs, 0u64, 0u64) + 1u64
+        let payload_hex: str = std.enc.hex_str(env.payload_bin.view_of())
+
+        let ins: i64 = SqliteDb.exec_params(
+            "INSERT INTO sync_envelopes (workspace_id, seq, doc_id, key_epoch, sender_pubkey, idempotency_key, payload_hex, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(workspace_id, idempotency_key) DO NOTHING",
+            [
+                val_text(env.workspace_id.clone()),
+                .Int(next_seq.to_i64()),
+                val_text(env.doc_id.clone()),
+                .Int(env.key_epoch.to_i64()),
+                val_text(env.sender_pubkey.clone()),
+                val_text(idempotency_key.clone()),
+                val_text(payload_hex),
+                .Int(now_ms.to_i64()),
+            ]
+        )
+        if ins < 0 {
+            fail .DbError("sqlite_envelope_insert")
+        }
+        if ins == 0 {
+            let recheck = match SqliteDb.query_params(
+                "SELECT seq FROM sync_envelopes WHERE workspace_id = ?1 AND idempotency_key = ?2",
+                [val_text(env.workspace_id.clone()), val_text(idempotency_key.clone())]
+            ) {
+                .Some(r) => r
+                .None => fail .DbError("sqlite_envelope_recheck")
+            }
+            if !recheck.is_empty() {
+                return .Duplicate(cell_u64(recheck, 0u64, 0u64))
+            }
+        }
+        .Stored(next_seq)
+    }
+
+    fn pull_since(workspace_id: str, since_seq: u64) -> Vec<StoredEnvelope> fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT seq, doc_id, key_epoch, sender_pubkey, idempotency_key, payload_hex, created_at_ms FROM sync_envelopes WHERE workspace_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            [val_text(workspace_id.clone()), .Int(since_seq.to_i64())]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_envelope_pull")
+        }
+        let out: Vec<StoredEnvelope> = Vec.new<StoredEnvelope>()
+        let rows: u64 = rs.len()
+        let i: u64 = 0u64
+        while i < rows {
+            let hex_str: str = cell_str(rs, i, 5u64)
+            let payload_bin: Vec<u8> = std.enc.hex_decode_vec(hex_str) catch {
+                _ => fail .InvalidData("corrupt envelope payload_hex")
+            }
+            out.push(StoredEnvelope {
+                seq: cell_u64(rs, i, 0u64),
+                idempotency_key: cell_str(rs, i, 4u64),
+                created_at_ms: cell_u64(rs, i, 6u64),
+                env: sync.gateway.RelayEnvelope {
+                    workspace_id: workspace_id.clone(),
+                    doc_id: cell_str(rs, i, 1u64),
+                    key_epoch: cell_u64(rs, i, 2u64),
+                    sender_pubkey: cell_str(rs, i, 3u64),
+                    payload_bin: payload_bin,
+                },
+            })
+            i += 1u64
+        }
+        out
+    }
+
+    fn latest_seq(workspace_id: str) -> u64 fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT COALESCE(MAX(seq), 0) FROM sync_envelopes WHERE workspace_id = ?1",
+            [val_text(workspace_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_envelope_latest_seq")
+        }
+        if rs.is_empty() { 0u64 } else { cell_u64(rs, 0u64, 0u64) }
+    }
+}
+
+/// Drop-in persistent blind E2EE sync.gateway.RelayStore backed by EnvelopeStore.
+/// Chains cleanly under sync.gateway.RelayAuthMiddleware with automatic content-hash idempotency.
+pub layer RelayStoreFromEnvelopes: sync.gateway.RelayStore needs { EnvelopeStore } {
+    fn push(env: sync.gateway.RelayEnvelope) fails { sync.gateway.GatewayError } {
+        let idem: str = derive_envelope_idempotency_key(env.clone())
+        let _ = EnvelopeStore.push_idempotent(env, idem, 0u64) catch {
+            e => fail sync.gateway.GatewayError.StorageError(std.text.show(e))
+        }
+    }
+
+    fn pull(workspace_id: str) -> Vec<sync.gateway.RelayEnvelope> fails { sync.gateway.GatewayError } {
+        let rows: Vec<StoredEnvelope> = EnvelopeStore.pull_since(workspace_id, 0u64) catch {
+            e => fail sync.gateway.GatewayError.StorageError(std.text.show(e))
+        }
+        let out: Vec<sync.gateway.RelayEnvelope> = Vec.new<sync.gateway.RelayEnvelope>()
+        for r in rows {
+            out.push(r.env.clone())
+        }
+        out
+    }
+}
+
+// =========================================================================
+// 3. CursorStore — Per-device monotonic sync checkpoints
+// =========================================================================
+
+pub shareable service CursorStore {
+    fn get_cursor(workspace_id: str, device_pubkey: str) -> u64 fails { SyncSqliteError }
+    fn advance_cursor(workspace_id: str, device_pubkey: str, seq: u64, now_ms: u64) -> u64 fails { SyncSqliteError }
+}
+
+pub layer CursorStore.Memory: CursorStore {
+    let cursors: std.sync.Shared<std.sync.Mutex<Map<str, u64>>> =
+        std.sync.Shared.new_mutex(Map.new<str, u64>())
+
+    fn get_cursor(workspace_id: str, device_pubkey: str) -> u64 fails { SyncSqliteError } {
+        let key: str = "${workspace_id}|${device_pubkey}"
+        std.sync.Shared.with_mutex(cursors) { mut m =>
+            m.lookup(key) ?? 0u64
+        }
+    }
+
+    fn advance_cursor(workspace_id: str, device_pubkey: str, seq: u64, _now_ms: u64) -> u64 fails { SyncSqliteError } {
+        let key: str = "${workspace_id}|${device_pubkey}"
+        std.sync.Shared.with_mutex(cursors) { mut m =>
+            let cur: u64 = m.lookup(key.clone()) ?? 0u64
+            let next: u64 = if seq > cur { seq } else { cur }
+            m.insert(key, next)
+            next
+        }
+    }
+}
+
+pub layer CursorStoreSqlite: CursorStore needs { SqliteDb } {
+    fn get_cursor(workspace_id: str, device_pubkey: str) -> u64 fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT last_seq FROM sync_cursors WHERE workspace_id = ?1 AND device_pubkey = ?2",
+            [val_text(workspace_id), val_text(device_pubkey)]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_cursor_get")
+        }
+        if rs.is_empty() { 0u64 } else { cell_u64(rs, 0u64, 0u64) }
+    }
+
+    fn advance_cursor(workspace_id: str, device_pubkey: str, seq: u64, now_ms: u64) -> u64 fails { SyncSqliteError } {
+        let n: i64 = SqliteDb.exec_params(
+            "INSERT INTO sync_cursors (workspace_id, device_pubkey, last_seq, updated_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(workspace_id, device_pubkey) DO UPDATE SET last_seq = CASE WHEN excluded.last_seq > sync_cursors.last_seq THEN excluded.last_seq ELSE sync_cursors.last_seq END, updated_at_ms = excluded.updated_at_ms",
+            [
+                val_text(workspace_id.clone()),
+                val_text(device_pubkey.clone()),
+                .Int(seq.to_i64()),
+                .Int(now_ms.to_i64()),
+            ]
+        )
+        if n < 0 { fail .DbError("sqlite_cursor_advance") }
+        let rs = match SqliteDb.query_params(
+            "SELECT last_seq FROM sync_cursors WHERE workspace_id = ?1 AND device_pubkey = ?2",
+            [val_text(workspace_id), val_text(device_pubkey)]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_cursor_readback")
+        }
+        if rs.is_empty() { seq } else { cell_u64(rs, 0u64, 0u64) }
+    }
+}
+
+// =========================================================================
+// 4. SeatRegistryStore — Normalized 4-table persistence with ON DELETE CASCADE
+// =========================================================================
+
+pub shareable service SeatRegistryStore {
+    fn put_registry(reg: sync.issuer.SeatRegistry, now_ms: u64) fails { SyncSqliteError }
+    fn get_by_account(account_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError }
+    fn get_by_workspace(workspace_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError }
+    fn delete_registry(account_id: str) fails { SyncSqliteError }
+}
+
+pub layer SeatRegistryStore.Memory: SeatRegistryStore {
+    let regs: std.sync.Shared<std.sync.Mutex<Map<str, sync.issuer.SeatRegistry>>> =
+        std.sync.Shared.new_mutex(Map.new<str, sync.issuer.SeatRegistry>())
+
+    fn put_registry(reg: sync.issuer.SeatRegistry, _now_ms: u64) fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(regs) { mut m =>
+            m.insert(reg.account_id.clone(), reg.clone())
+        }
+    }
+
+    fn get_by_account(account_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(regs) { mut m =>
+            m.lookup(account_id)
+        }
+    }
+
+    fn get_by_workspace(workspace_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(regs) { mut m =>
+            for (_, reg) in m.entries() {
+                if reg.workspace_id == workspace_id {
+                    return .Some(reg.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn delete_registry(account_id: str) fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(regs) { mut m =>
+            let _ = m.remove(account_id)
+        }
+    }
+}
+
+priv fn load_registry_by_account(account_id: str) -> Option<sync.issuer.SeatRegistry> needs { SqliteDb } fails { SyncSqliteError } {
+    let rs = match SqliteDb.query_params(
+        "SELECT account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms FROM sync_registries WHERE account_id = ?1",
+        [val_text(account_id.clone())]
+    ) {
+        .Some(r) => r
+        .None => fail .DbError("sqlite_registry_get")
+    }
+    if rs.is_empty() { return .None }
+
+    let features: Vec<str> = std.json.decode<Vec<str>>(cell_str(rs, 0u64, 3u64)) catch {
+        _ => fail .InvalidData("corrupt features_json")
+    }
+
+    // Load active seats
+    let seats_rs = match SqliteDb.query_params(
+        "SELECT device_pubkey, device_name, device_key_alg, registered_at_ms, last_seen_ms FROM sync_seats WHERE account_id = ?1 ORDER BY registered_at_ms ASC, device_pubkey ASC",
+        [val_text(account_id.clone())]
+    ) {
+        .Some(r) => r
+        .None => fail .DbError("sqlite_seats_get")
+    }
+    let seats: Vec<sync.issuer.SeatRecord> = Vec.new<sync.issuer.SeatRecord>()
+    let s_rows: u64 = seats_rs.len()
+    let si: u64 = 0u64
+    while si < s_rows {
+        seats.push(sync.issuer.SeatRecord {
+            device_pubkey: cell_str(seats_rs, si, 0u64),
+            device_name: cell_str(seats_rs, si, 1u64),
+            device_key_alg: str_to_alg(cell_str(seats_rs, si, 2u64)),
+            registered_at_ms: cell_u64(seats_rs, si, 3u64),
+            last_seen_ms: cell_u64(seats_rs, si, 4u64),
+        })
+        si += 1u64
+    }
+
+    // Load revoked devices
+    let rev_rs = match SqliteDb.query_params(
+        "SELECT device_pubkey FROM sync_revoked_devices WHERE account_id = ?1 ORDER BY revoked_at_ms ASC, device_pubkey ASC",
+        [val_text(account_id.clone())]
+    ) {
+        .Some(r) => r
+        .None => fail .DbError("sqlite_revoked_get")
+    }
+    let revoked: Vec<str> = Vec.new<str>()
+    let r_rows: u64 = rev_rs.len()
+    let ri: u64 = 0u64
+    while ri < r_rows {
+        revoked.push(cell_str(rev_rs, ri, 0u64))
+        ri += 1u64
+    }
+
+    // Load swap history
+    let swap_rs = match SqliteDb.query_params(
+        "SELECT at_ms, removed_device, added_device FROM sync_swap_history WHERE account_id = ?1 ORDER BY id ASC",
+        [val_text(account_id)]
+    ) {
+        .Some(r) => r
+        .None => fail .DbError("sqlite_swaps_get")
+    }
+    let swaps: Vec<sync.issuer.SwapEvent> = Vec.new<sync.issuer.SwapEvent>()
+    let sw_rows: u64 = swap_rs.len()
+    let swi: u64 = 0u64
+    while swi < sw_rows {
+        swaps.push(sync.issuer.SwapEvent {
+            at_ms: cell_u64(swap_rs, swi, 0u64),
+            removed_device: cell_str(swap_rs, swi, 1u64),
+            added_device: cell_str(swap_rs, swi, 2u64),
+        })
+        swi += 1u64
+    }
+
+    .Some(sync.issuer.SeatRegistry {
+        account_id: cell_str(rs, 0u64, 0u64),
+        workspace_id: cell_str(rs, 0u64, 1u64),
+        plan: cell_str(rs, 0u64, 2u64),
+        features: features,
+        max_seats: cell_u64(rs, 0u64, 4u64),
+        seat_epoch: cell_u64(rs, 0u64, 5u64),
+        seats: seats,
+        revoked_devices: revoked,
+        swap_history: swaps,
+        max_swaps_per_window: cell_u64(rs, 0u64, 6u64),
+        swap_window_ms: cell_u64(rs, 0u64, 7u64),
+        swap_cooldown_ms: cell_u64(rs, 0u64, 8u64),
+    })
+}
+
+pub layer SeatRegistryStoreSqlite: SeatRegistryStore needs { SqliteDb } {
+    fn put_registry(reg: sync.issuer.SeatRegistry, now_ms: u64) fails { SyncSqliteError } {
+        let feat_json: str = std.json.encode(reg.features)
+        let up: i64 = SqliteDb.exec_params(
+            "INSERT INTO sync_registries (account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(account_id) DO UPDATE SET workspace_id=excluded.workspace_id, plan=excluded.plan, features_json=excluded.features_json, max_seats=excluded.max_seats, seat_epoch=excluded.seat_epoch, max_swaps_per_window=excluded.max_swaps_per_window, swap_window_ms=excluded.swap_window_ms, swap_cooldown_ms=excluded.swap_cooldown_ms, updated_at_ms=excluded.updated_at_ms",
+            [
+                val_text(reg.account_id.clone()),
+                val_text(reg.workspace_id.clone()),
+                val_text(reg.plan.clone()),
+                val_text(feat_json),
+                .Int(reg.max_seats.to_i64()),
+                .Int(reg.seat_epoch.to_i64()),
+                .Int(reg.max_swaps_per_window.to_i64()),
+                .Int(reg.swap_window_ms.to_i64()),
+                .Int(reg.swap_cooldown_ms.to_i64()),
+                .Int(now_ms.to_i64()),
+            ]
+        )
+        if up < 0 { fail .DbError("sqlite_registry_upsert") }
+
+        if SqliteDb.exec_params("DELETE FROM sync_seats WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+            fail .DbError("sqlite_seats_clear")
+        }
+        for s in reg.seats {
+            let ins: i64 = SqliteDb.exec_params(
+                "INSERT INTO sync_seats (account_id, device_pubkey, device_name, device_key_alg, registered_at_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [
+                    val_text(reg.account_id.clone()),
+                    val_text(s.device_pubkey.clone()),
+                    val_text(s.device_name.clone()),
+                    val_text(alg_to_str(s.device_key_alg)),
+                    .Int(s.registered_at_ms.to_i64()),
+                    .Int(s.last_seen_ms.to_i64()),
+                ]
+            )
+            if ins < 0 { fail .DbError("sqlite_seats_insert") }
+        }
+
+        if SqliteDb.exec_params("DELETE FROM sync_revoked_devices WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+            fail .DbError("sqlite_revoked_clear")
+        }
+        for dev in reg.revoked_devices {
+            let ins: i64 = SqliteDb.exec_params(
+                "INSERT INTO sync_revoked_devices (account_id, device_pubkey, revoked_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                [val_text(reg.account_id.clone()), val_text(dev.clone()), .Int(now_ms.to_i64())]
+            )
+            if ins < 0 { fail .DbError("sqlite_revoked_insert") }
+        }
+
+        if SqliteDb.exec_params("DELETE FROM sync_swap_history WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+            fail .DbError("sqlite_swaps_clear")
+        }
+        for ev in reg.swap_history {
+            let ins: i64 = SqliteDb.exec_params(
+                "INSERT INTO sync_swap_history (account_id, at_ms, removed_device, added_device) VALUES (?1, ?2, ?3, ?4)",
+                [
+                    val_text(reg.account_id.clone()),
+                    .Int(ev.at_ms.to_i64()),
+                    val_text(ev.removed_device.clone()),
+                    val_text(ev.added_device.clone()),
+                ]
+            )
+            if ins < 0 { fail .DbError("sqlite_swaps_insert") }
+        }
+    }
+
+    fn get_by_account(account_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError } {
+        load_registry_by_account(account_id)?
+    }
+
+    fn get_by_workspace(workspace_id: str) -> Option<sync.issuer.SeatRegistry> fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT account_id FROM sync_registries WHERE workspace_id = ?1",
+            [val_text(workspace_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_registry_by_ws")
+        }
+        if rs.is_empty() { return .None }
+        load_registry_by_account(cell_str(rs, 0u64, 0u64))?
+    }
+
+    fn delete_registry(account_id: str) fails { SyncSqliteError } {
+        let n: i64 = SqliteDb.exec_params(
+            "DELETE FROM sync_registries WHERE account_id = ?1",
+            [val_text(account_id)]
+        )
+        if n < 0 { fail .DbError("sqlite_registry_delete") }
+    }
+}
+
+// =========================================================================
+// 5. VaultMetaStore — Wrapped epoch keys & opaque E2EE SealedBlobs
+// =========================================================================
+
+pub shareable service VaultMetaStore {
+    fn put_wrapped_key(workspace_id: str, key: WrappedEpochKeyRecord) fails { SyncSqliteError }
+    fn list_wrapped_keys(workspace_id: str, epoch: u64) -> Vec<WrappedEpochKeyRecord> fails { SyncSqliteError }
+    fn put_sealed_blob(blob: sync.blob.SealedBlob, now_ms: u64) fails { SyncSqliteError }
+    fn get_sealed_blob(sha256_hex: str) -> Option<sync.blob.SealedBlob> fails { SyncSqliteError }
+}
+
+pub layer VaultMetaStore.Memory: VaultMetaStore {
+    let keys: std.sync.Shared<std.sync.Mutex<Map<str, WrappedEpochKeyRecord>>> =
+        std.sync.Shared.new_mutex(Map.new<str, WrappedEpochKeyRecord>())
+    let blobs: std.sync.Shared<std.sync.Mutex<Map<str, sync.blob.SealedBlob>>> =
+        std.sync.Shared.new_mutex(Map.new<str, sync.blob.SealedBlob>())
+
+    fn put_wrapped_key(workspace_id: str, key: WrappedEpochKeyRecord) fails { SyncSqliteError } {
+        let k: str = "${workspace_id}|${key.epoch}|${key.recipient_pubkey_hex}"
+        std.sync.Shared.with_mutex(keys) { mut m =>
+            m.insert(k, key.clone())
+        }
+    }
+
+    fn list_wrapped_keys(workspace_id: str, epoch: u64) -> Vec<WrappedEpochKeyRecord> fails { SyncSqliteError } {
+        let prefix: str = "${workspace_id}|${epoch}|"
+        std.sync.Shared.with_mutex(keys) { mut m =>
+            let out: Vec<WrappedEpochKeyRecord> = Vec.new<WrappedEpochKeyRecord>()
+            for (k, v) in m.entries() {
+                if k.starts_with(prefix.clone()) {
+                    out.push(v.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn put_sealed_blob(blob: sync.blob.SealedBlob, _now_ms: u64) fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(blobs) { mut m =>
+            m.insert(blob.sha256_hex.clone(), blob.clone())
+        }
+    }
+
+    fn get_sealed_blob(sha256_hex: str) -> Option<sync.blob.SealedBlob> fails { SyncSqliteError } {
+        std.sync.Shared.with_mutex(blobs) { mut m =>
+            m.lookup(sha256_hex)
+        }
+    }
+}
+
+pub layer VaultMetaStoreSqlite: VaultMetaStore needs { SqliteDb } {
+    fn put_wrapped_key(workspace_id: str, key: WrappedEpochKeyRecord) fails { SyncSqliteError } {
+        let n: i64 = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO sync_wrapped_keys (workspace_id, epoch, recipient_pubkey_hex, nonce_hex, wrapped_key_hex) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [
+                val_text(workspace_id),
+                .Int(key.epoch.to_i64()),
+                val_text(key.recipient_pubkey_hex.clone()),
+                val_text(key.nonce_hex.clone()),
+                val_text(key.wrapped_key_hex.clone()),
+            ]
+        )
+        if n < 0 { fail .DbError("sqlite_wrapped_key_put") }
+    }
+
+    fn list_wrapped_keys(workspace_id: str, epoch: u64) -> Vec<WrappedEpochKeyRecord> fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT epoch, recipient_pubkey_hex, nonce_hex, wrapped_key_hex FROM sync_wrapped_keys WHERE workspace_id = ?1 AND epoch = ?2 ORDER BY recipient_pubkey_hex ASC",
+            [val_text(workspace_id), .Int(epoch.to_i64())]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_wrapped_key_list")
+        }
+        let out: Vec<WrappedEpochKeyRecord> = Vec.new<WrappedEpochKeyRecord>()
+        let rows: u64 = rs.len()
+        let i: u64 = 0u64
+        while i < rows {
+            out.push(WrappedEpochKeyRecord {
+                epoch: cell_u64(rs, i, 0u64),
+                recipient_pubkey_hex: cell_str(rs, i, 1u64),
+                nonce_hex: cell_str(rs, i, 2u64),
+                wrapped_key_hex: cell_str(rs, i, 3u64),
+            })
+            i += 1u64
+        }
+        out
+    }
+
+    fn put_sealed_blob(blob: sync.blob.SealedBlob, now_ms: u64) fails { SyncSqliteError } {
+        let n: i64 = SqliteDb.exec_params(
+            "INSERT OR IGNORE INTO sync_sealed_blobs (sha256_hex, nonce_hex, ciphertext_hex, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            [
+                val_text(blob.sha256_hex.clone()),
+                val_text(blob.nonce_hex.clone()),
+                val_text(blob.ciphertext_hex.clone()),
+                .Int(now_ms.to_i64()),
+            ]
+        )
+        if n < 0 { fail .DbError("sqlite_sealed_blob_put") }
+    }
+
+    fn get_sealed_blob(sha256_hex: str) -> Option<sync.blob.SealedBlob> fails { SyncSqliteError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT sha256_hex, nonce_hex, ciphertext_hex FROM sync_sealed_blobs WHERE sha256_hex = ?1",
+            [val_text(sha256_hex)]
+        ) {
+            .Some(r) => r
+            .None => fail .DbError("sqlite_sealed_blob_get")
+        }
+        if rs.is_empty() { return .None }
+        .Some(sync.blob.SealedBlob {
+            sha256_hex: cell_str(rs, 0u64, 0u64),
+            nonce_hex: cell_str(rs, 0u64, 1u64),
+            ciphertext_hex: cell_str(rs, 0u64, 2u64),
+        })
+    }
+}
