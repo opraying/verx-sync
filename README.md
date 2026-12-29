@@ -15,7 +15,7 @@ Local-first E2EE CRDT sync, host-delegated transport, shallow snapshot compactio
 | --- | --- | --- | --- |
 | `sync_core` | `pkg/core` | `[]` | CRDT-native state-vector delta sync, compaction, ChaCha20-Poly1305 blind cloud envelopes |
 | `sync_state` | `pkg/state` | `[]` | App state SDK: LWW settings/profile, OR-Set tags, PN-Counters, `MovableList`, cycle-free `MovableTree`, `RichText` + local-aware undo/redo, `EphemeralStore` (LWW + TTL), `QueryIndex`, binary `"FIBW"`/`"FIBR"` wire codec |
-| `sync_vault` | `pkg/vault` | `.Fs, .Net, .Clock, ...` | Multi-doc E2EE vault manager, `key_epoch` workspace key rotation, shallow snapshot compaction & restart reload, end-to-end showcase |
+| `sync_vault` | `pkg/vault` | `.Fs, .Net, .Clock` | Pure library: multi-doc E2EE vault manager, `key_epoch` workspace key rotation, shallow snapshot compaction & restart reload, host-delegated `Link` sync |
 | `sync_blob` | `pkg/blob` | `[]` | Content-addressed E2EE blob framing & chunking |
 | `sync_blob_fs` | `pkg/blob_fs` | `.Fs` | Disk-backed E2EE `BlobStore` |
 
@@ -58,26 +58,26 @@ Add the packages you need directly in your `package.blood` using Blood's `.Git` 
 ```blood
 deps: [
     // Pure CRDT state & E2EE sync core (caps: [])
-    Dep { name: "sync_core", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/core" } }
-    Dep { name: "sync_state", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/state" } }
-    Dep { name: "sync_blob", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/blob" } }
-    Dep { name: "sync_license", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/license" } }
+    Dep { name: "sync_core", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/core" } }
+    Dep { name: "sync_state", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/state" } }
+    Dep { name: "sync_blob", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/blob" } }
+    Dep { name: "sync_license", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/license" } }
 
     // Host-delegated transport, plain-SQL projection, and Elm UI adapter (caps: [])
-    Dep { name: "sync_transport", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/transport" } }
-    Dep { name: "sync_projection", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/projection" } }
-    Dep { name: "sync_ui", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/ui" } }
+    Dep { name: "sync_transport", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/transport" } }
+    Dep { name: "sync_projection", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/projection" } }
+    Dep { name: "sync_ui", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/ui" } }
 
     // Commercial 2-seat entitlement, policy, issuer, and relay gateway (caps: [])
-    Dep { name: "sync_entitle", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/entitle" } }
-    Dep { name: "sync_policy", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/policy" } }
-    Dep { name: "sync_issuer", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/issuer" } }
-    Dep { name: "sync_gateway", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/gateway" } }
+    Dep { name: "sync_entitle", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/entitle" } }
+    Dep { name: "sync_policy", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/policy" } }
+    Dep { name: "sync_issuer", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/issuer" } }
+    Dep { name: "sync_gateway", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/gateway" } }
 
     // Optional native/networked layers:
-    Dep { name: "sync_transport_ws", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/transport_ws" }, caps: [.Net] }
-    Dep { name: "sync_relay", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/relay" }, caps: [.Net, .Scheduler] }
-    Dep { name: "sync_transport_bquic", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.0", path: "pkg/transport_bquic" }, caps: [.Net, .Clock], allow_ffi: true }
+    Dep { name: "sync_transport_ws", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/transport_ws" }, caps: [.Net] }
+    Dep { name: "sync_relay", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/relay" }, caps: [.Net, .Scheduler] }
+    Dep { name: "sync_transport_bquic", source: .Git { url: "https://github.com/opraying/verx-sync.git", tag: "v0.1.1", path: "pkg/transport_bquic" }, caps: [.Net, .Clock], allow_ffi: true }
 ]
 ```
 
@@ -85,10 +85,33 @@ deps: [
 
 ---
 
+## Examples
+
+Runnable examples live in the top-level `examples/` directory (workspace members `examples/*`). `pkg/vault` is a pure library package with no executable entry.
+
+```bash
+# Minimal in-memory tour: two peers sync settings, records + tags, concurrent
+# MovableList / MovableTree moves, RichText + undo_local, presence, sync_ui dirty
+# tracking, and sync_projection plain-SQL deltas over binary "FIBW" wire frames
+blood run example_quickstart.main
+
+# Full end-to-end showcase: 2-seat issuer + swap + key rotation + RelayAuthMiddleware,
+# Link.Memory + live QUIC v1 + live WebSocket blind relay, shallow snapshot reload,
+# and plain-SQL projection
+blood run example_vault_sync.main
+```
+
+| Example | Path | Description |
+| --- | --- | --- |
+| `example_quickstart` | `examples/quickstart` | Small, self-contained in-memory walkthrough of `sync_state`, `sync_ui`, and `sync_projection` |
+| `example_vault_sync` | `examples/vault_sync` | Five-stage end-to-end showcase built on the `sync_vault` library |
+
+---
+
 ## Development & Verification
 
 ```bash
-# Type-check all 28 packages
+# Type-check all 28 library packages plus the examples
 blood check
 
 # Run the full test suite (unit tests, QUIC v1 & WebSocket relay tests, 4-replica chaos suite)

@@ -1,0 +1,125 @@
+/// example_quickstart — Minimal in-memory tour of verx-sync:
+/// two peers ("mac" & "ipad") exchange compact binary "FIBW" wire frames and converge on
+/// settings, records + OR-Set tags, concurrent MovableList / MovableTree moves,
+/// RichText + undo_local, and EphemeralStore presence; then sync_ui dirty tracking
+/// and sync_projection plain-SQL deltas are shown. No disk, no network.
+namespace example_quickstart
+
+priv fn join(items: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out = "${out}, " }
+        out = "${out}${items[i]}"
+        i += 1u64
+    }
+    "[${out}]"
+}
+
+/// Exchange the ops each peer is missing, going through the binary wire codec both ways.
+priv fn sync_pair(mut mac: sync_state.StateDoc, mut ipad: sync_state.StateDoc) -> u64 fails { sync_state.WireCodecError } {
+    let to_ipad: Vec<u8> = sync_state.encode_state_batch_binary(mac.doc_id.clone(), mac.sv, mac.missing_ops_for(ipad.sv))
+    let to_mac: Vec<u8> = sync_state.encode_state_batch_binary(ipad.doc_id.clone(), ipad.sv, ipad.missing_ops_for(mac.sv))
+    let (_, _, ops_for_ipad) = sync_state.decode_state_batch_binary(to_ipad.view_of())?
+    let (_, _, ops_for_mac) = sync_state.decode_state_batch_binary(to_mac.view_of())?
+    let _ = ipad.apply_remote_ops(ops_for_ipad)
+    let _ = mac.apply_remote_ops(ops_for_mac)
+    to_ipad.len() + to_mac.len()
+}
+
+priv fn run() -> bool needs { std.sys.Stdio } {
+    let mac: sync_state.StateDoc = sync_state.StateDoc.new("notes", 1u32)
+    let ipad: sync_state.StateDoc = sync_state.StateDoc.new("notes", 2u32)
+    let wire_bytes: u64 = 0u64
+
+    // 1. Settings/toggles, structured records + OR-Set tags, list + tree seeds, rich text
+    let _ = mac.set_bool("ui.dark", true)
+    let _ = mac.set_str("ui.locale", "zh-HK")
+    mac.upsert_record("todo", "t1", "Ship sync", "open", 10i64, 1000i64, "binary wire")
+    let _ = mac.add_record_tag("todo", "t1", "p0")
+    mac.upsert_record("todo", "t2", "Write docs", "open", 5i64, 1100i64, "examples")
+    let _ = mac.order_insert_at("kanban", 0u64, "t1")
+    let _ = mac.order_insert_at("kanban", 1u64, "t2")
+    let _ = mac.order_insert_at("kanban", 2u64, "t3")
+    let _ = mac.tree_move("folders", "X", sync_state.TREE_ROOT, 0u64, "Folder X")
+    let _ = mac.tree_move("folders", "Y", sync_state.TREE_ROOT, 1u64, "Folder Y")
+    let _ = mac.insert_text(0u64, "verx local-first")
+    wire_bytes += sync_pair(mut mac, mut ipad) catch { _ => return false }
+
+    // 2. Concurrent edits while "offline": both move "t2", and X/Y move under each other
+    mac.order_move_to("kanban", "t2", 0u64)
+    ipad.order_move_to("kanban", "t2", 2u64)
+    let _ = mac.tree_move("folders", "X", "Y", 0u64, "Folder X")
+    let _ = ipad.tree_move("folders", "Y", "X", 0u64, "Folder Y")
+    let _ = ipad.add_record_tag("todo", "t2", "docs")
+
+    // 3. RichText: mac deletes "local-first" and undoes it; the restore must reach ipad
+    let _ = mac.delete_text(5u64, 11u64)
+    let _ = mac.undo_local()
+    wire_bytes += sync_pair(mut mac, mut ipad) catch { _ => return false }
+
+    let kanban_ok: bool = mac.order_ids("kanban") == ipad.order_ids("kanban") && mac.order_ids("kanban").len() == 3u64
+    let tree_ok: bool = mac.tree_is_cycle_free("folders") && ipad.tree_is_cycle_free("folders")
+        && mac.tree_parent("folders", "X") == ipad.tree_parent("folders", "X")
+        && mac.tree_parent("folders", "Y") == ipad.tree_parent("folders", "Y")
+    let text_ok: bool = mac.plain_text() == ipad.plain_text() && ipad.plain_text() == "verx local-first"
+
+    // 4. EphemeralStore presence (LWW + TTL, never persisted) over its own binary encoding
+    let now_ms: u64 = 1_766_900_000_000u64
+    let eph_mac: sync_state.EphemeralStore = sync_state.EphemeralStore.new()
+    let _ = eph_mac.set("mac", "cursor", "notes:16", now_ms)
+    let eph_ipad: sync_state.EphemeralStore = sync_state.EphemeralStore.new()
+    let presence: Vec<sync_state.EphemeralEntry> = sync_state.decode_ephemeral_binary(eph_mac.encode_binary().view_of()) catch { _ => return false }
+    let presence_changed: u64 = eph_ipad.merge(presence)
+
+    // 5. sync_ui LiveAdapter: prefix-scoped dirty tracking for Elm-style views
+    let live: sync_ui.LiveAdapter = sync_ui.LiveAdapter.new()
+    live.register("settings", ["ui."], false)
+    live.register("board", ["todo:", "list:", "tree:"], false)
+    live.register("editor", ["richtext"], true)
+    let batch: sync_ui.SyncBatch = live.drain_doc(mut ipad, presence_changed > 0u64)
+
+    // 6. sync_projection: drained QueryIndex deltas -> parameterized plain SQL
+    let deltas: Vec<sync_state.ProjectionDelta> = ipad.index.drain_deltas()
+    let stmts: Vec<sync_projection.SqlStmt> = sync_projection.project_deltas("notes", deltas, ipad.sv)
+
+    let dark: bool = ipad.get_bool("ui.dark", false)
+    let locale: str = ipad.get_str("ui.locale", "")
+    let kanban_mac: str = join(mac.order_ids("kanban"))
+    let kanban_ipad: str = join(ipad.order_ids("kanban"))
+    let kanban_msg: str = if kanban_ok { "converged, no duplicates" } else { "DIVERGED" }
+    let roots: str = join(ipad.tree_children("folders", sync_state.TREE_ROOT))
+    let tree_msg: str = if tree_ok { "cycle-free, converged" } else { "DIVERGED" }
+    let text: str = ipad.plain_text()
+    let text_msg: str = if text_ok { "converged" } else { "DIVERGED" }
+    let cursor: str = match eph_ipad.get("mac", "cursor", now_ms + 1000u64, 5000u64) {
+        .Some(v) => v,
+        .None => "(none)",
+    }
+    let dirty: str = join(batch.dirty_views)
+    let editor_waits: str = live.waits_key("editor")
+    let ddl_n: u64 = sync_projection.schema_ddl().len()
+
+    std.sys.Stdio.write_out("=== verx-sync quickstart (mac <-> ipad, in-memory binary wire) ===\n") catch { _ => () }
+    std.sys.Stdio.write_out("[1] settings: ui.dark=${dark} ui.locale=${locale}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[2] kanban after concurrent move: mac=${kanban_mac} ipad=${kanban_ipad} -> ${kanban_msg}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[3] folders after concurrent cyclic move: roots=${roots} -> ${tree_msg}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[4] rich text after delete + undo_local: \"${text}\" -> ${text_msg}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[5] presence on ipad: mac cursor = ${cursor}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[6] sync_ui dirty views: ${dirty} (${batch.event_count} events), editor waits=${editor_waits}\n") catch { _ => () }
+    std.sys.Stdio.write_out("[7] sync_projection: ${ddl_n} DDL tables, ${deltas.len()} deltas -> ${stmts.len()} SQL statements\n") catch { _ => () }
+    std.sys.Stdio.write_out("    wire bytes exchanged: ${wire_bytes}\n") catch { _ => () }
+    let ok: bool = kanban_ok && tree_ok && text_ok
+    std.sys.Stdio.write_out(if ok { "=== QUICKSTART OK ===\n" } else { "=== QUICKSTART FAILED ===\n" }) catch { _ => () }
+    ok
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    if run() { 0u8 } else { 1u8 }
+}
+
+test "example_quickstart_runs_cleanly" {
+    provide { std.sys.Host } {
+        assert(run())
+    }
+}

@@ -1,17 +1,14 @@
-/// sync_vault — Multi-doc local-first vault manager with epoch-tagged per-doc E2EE key rotation,
-/// shallow snapshot compaction, restart reload, host-delegated Link transport (Memory & bquic QUIC),
-/// unified 2-seat commercial licensing & gateway middleware, and plain-SQL projection.
+/// sync_vault — Multi-doc local-first vault library with epoch-tagged per-doc E2EE key rotation,
+/// shallow snapshot compaction, restart reload, and host-delegated Link transport (Memory & bquic QUIC).
+/// Pure library package: runnable demos live under examples/.
 Package {
     name: "sync_vault"
     version: "0.3.0"
-    entry: "sync_vault.main"
-    caps: [.Fs, .Net, .Clock, .Stdio, .Random, .Scheduler]
+    caps: [.Fs, .Net, .Clock]
     ffi: .Some { value: Ffi { symbols: [] } }
-    test_caps: [.Fs, .Env, .Net, .Clock, .Stdio, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Net, .Clock]
     deps: [
-        Dep { name: "bquic", allow_ffi: true }
         Dep { name: "bquic_native", allow_ffi: true }
-        Dep { name: "bquic_wire", allow_ffi: true }
         Dep { name: "sync_license" }
         Dep { name: "sync_blob" }
         Dep { name: "sync_blob_fs", caps: [.Fs] }
@@ -19,13 +16,8 @@ Package {
         Dep { name: "sync_state" }
         Dep { name: "sync_transport" }
         Dep { name: "sync_transport_bquic", allow_ffi: true, caps: [.Net, .Clock] }
-        Dep { name: "sync_entitle" }
-        Dep { name: "sync_policy" }
         Dep { name: "sync_issuer" }
         Dep { name: "sync_gateway" }
         Dep { name: "sync_projection" }
-        Dep { name: "sync_transport_ws", caps: [.Net] }
-        Dep { name: "sync_relay", caps: [.Net, .Scheduler] }
-        Dep { name: "sync_ui" }
     ]
 }

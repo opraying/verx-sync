@@ -8,3 +8,5 @@ target/
 .DS_Store
 __pycache__/
 *.pyc
+/example_quickstart
+/example_vault_sync

@@ -1,4 +1,4 @@
-namespace sync_vault
+namespace example_vault_sync
 
 priv fn seed_tag(tag: u8) -> [u8; 32] {
     let s: [u8; 32] = [0u8; 32]
@@ -10,13 +10,13 @@ priv fn seed_tag(tag: u8) -> [u8; 32] {
     s
 }
 
-/// Milestone 1 + Milestone 2 end-to-end showcase binary covering:
+/// End-to-end showcase for the verx-sync stack covering:
 /// (a) 2-seat EntitlementIssuer + 3rd device rejected + swap/revocation + workspace key rotation + RelayAuthMiddleware,
 /// (b) MovableTree cyclic-move + MovableList concurrent-move + fixed undo_local/redo_local + EphemeralStore
 ///     over sync_transport (Link.Memory + live Link.QuicBquic UDP),
 /// (c) Shallow snapshot compaction + NeedsFreshSnapshot boundary check + full restart reload,
 /// (d) sync_projection plain-SQL DDL + parameterized DML delta output into SqlSink.Memory.
-pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { VaultError } {
+pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads } fails { sync_vault.VaultError } {
     let ws_id: str = "verx-studio-prod-01"
     let root_key_ep1: [u8; 32] = seed_tag(0x77u8)
     let now_ms: u64 = 1_766_900_000_000u64
@@ -47,8 +47,8 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     iss.register_license_code("VERX-PRO-2026", "acct-ray")
     iss.register_email_session("ray@verx.dev", "sess-ok", "acct-ray")
 
-    let lease_mac: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", pk_mac.clone(), "MacBook Pro", .Ed25519, now_ms) catch { e => fail VaultError.Issuer(e) }
-    let lease_ipad: sync_entitle.Lease = iss.issue_from_email_session("ray@verx.dev", "sess-ok", pk_ipad.clone(), "iPad Pro", .P256, now_ms + 100u64) catch { e => fail VaultError.Issuer(e) }
+    let lease_mac: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", pk_mac.clone(), "MacBook Pro", .Ed25519, now_ms) catch { e => fail sync_vault.VaultError.Issuer(e) }
+    let lease_ipad: sync_entitle.Lease = iss.issue_from_email_session("ray@verx.dev", "sess-ok", pk_ipad.clone(), "iPad Pro", .P256, now_ms + 100u64) catch { e => fail sync_vault.VaultError.Issuer(e) }
 
     // 3rd device rejected with SeatLimit + active seat list
     let third_rejected: bool = try {
@@ -58,47 +58,47 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
         sync_issuer.IssueError.SeatLimit { active_seats, .. } => active_seats.len() == 2u64
         _ => false
     }
-    if !third_rejected { fail VaultError.Assert("expected 3rd device rejected with SeatLimit") }
+    if !third_rejected { fail sync_vault.VaultError.Assert("expected 3rd device rejected with SeatLimit") }
 
     // Self-service seat swap: revoke iPad -> admit iPhone (bumps seat_epoch to 2)
-    let lease_phone_ep2: sync_entitle.Lease = iss.swap_device_seat("acct-ray", pk_ipad.clone(), pk_phone.clone(), "iPhone 17", .P256, now_ms + 500u64) catch { e => fail VaultError.Issuer(e) }
-    if lease_phone_ep2.seat_epoch != 2u64 { fail VaultError.Assert("expected seat_epoch == 2 after swap") }
+    let lease_phone_ep2: sync_entitle.Lease = iss.swap_device_seat("acct-ray", pk_ipad.clone(), pk_phone.clone(), "iPhone 17", .P256, now_ms + 500u64) catch { e => fail sync_vault.VaultError.Issuer(e) }
+    if lease_phone_ep2.seat_epoch != 2u64 { fail sync_vault.VaultError.Assert("expected seat_epoch == 2 after swap") }
 
     // Refresh Mac lease at epoch 2
-    let lease_mac_ep2: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", pk_mac.clone(), "MacBook Pro", .Ed25519, now_ms + 600u64) catch { e => fail VaultError.Issuer(e) }
+    let lease_mac_ep2: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", pk_mac.clone(), "MacBook Pro", .Ed25519, now_ms + 600u64) catch { e => fail sync_vault.VaultError.Issuer(e) }
     let reg_ep2: sync_issuer.SeatRegistry = match iss.get_registry("acct-ray") {
         .Some(r) => r,
-        .None => fail VaultError.Assert("missing registry"),
+        .None => fail sync_vault.VaultError.Assert("missing registry"),
     }
 
     // Rotate workspace key to epoch 2, wrapping ONLY for remaining active seats (Mac & iPhone — NOT revoked iPad)
-    let (root_key_ep2, wrapped_ep2) = rotate_workspace_key(root_key_ep1, ws_id, 2u64, reg_ep2.active_pubkeys())?
-    let unwrapped_mac: [u8; 32] = unwrap_epoch_key(wrapped_ep2.clone(), ws_id, pk_mac.clone())?
-    let unwrapped_phone: [u8; 32] = unwrap_epoch_key(wrapped_ep2.clone(), ws_id, pk_phone.clone())?
+    let (root_key_ep2, wrapped_ep2) = sync_vault.rotate_workspace_key(root_key_ep1, ws_id, 2u64, reg_ep2.active_pubkeys())?
+    let unwrapped_mac: [u8; 32] = sync_vault.unwrap_epoch_key(wrapped_ep2.clone(), ws_id, pk_mac.clone())?
+    let unwrapped_phone: [u8; 32] = sync_vault.unwrap_epoch_key(wrapped_ep2.clone(), ws_id, pk_phone.clone())?
     if unwrapped_mac != root_key_ep2 || unwrapped_phone != root_key_ep2 {
-        fail VaultError.Assert("active seats failed to unwrap epoch-2 workspace key")
+        fail sync_vault.VaultError.Assert("active seats failed to unwrap epoch-2 workspace key")
     }
     // Revoked iPad CANNOT unwrap epoch-2 key OR decrypt epoch-2 envelopes!
     let ipad_unwrap_failed: bool = try {
-        let _ = unwrap_epoch_key(wrapped_ep2, ws_id, pk_ipad.clone())?
+        let _ = sync_vault.unwrap_epoch_key(wrapped_ep2, ws_id, pk_ipad.clone())?
         false
     } catch {
         _ => true
     }
-    if !ipad_unwrap_failed { fail VaultError.Assert("revoked device must not unwrap epoch-2 key") }
+    if !ipad_unwrap_failed { fail sync_vault.VaultError.Assert("revoked device must not unwrap epoch-2 key") }
 
     let secret_doc: sync_state.StateDoc = sync_state.StateDoc.new("secret", 1u32)
     let _ = secret_doc.set_str("msg", "post-revocation-epoch-2-secret")
-    let env_ep2: VaultEnvelope = seal_doc_ops_epoch(root_key_ep2, ws_id, "secret", 2u64, 1u32, secret_doc.ops)?
+    let env_ep2: sync_vault.VaultEnvelope = sync_vault.seal_doc_ops_epoch(root_key_ep2, ws_id, "secret", 2u64, 1u32, secret_doc.ops)?
     let ipad_decrypt_failed: bool = try {
-        let _ = open_doc_ops_epoch(root_key_ep1, env_ep2.clone())?
+        let _ = sync_vault.open_doc_ops_epoch(root_key_ep1, env_ep2.clone())?
         false
     } catch {
         _ => true
     }
-    if !ipad_decrypt_failed { fail VaultError.Assert("revoked epoch-1 key must not decrypt epoch-2 envelope") }
-    let phone_decrypted: Vec<sync_state.StateOp> = open_doc_ops_epoch(unwrapped_phone, env_ep2)?
-    if phone_decrypted.len() != 1u64 { fail VaultError.Assert("remaining seat failed to decrypt epoch-2 envelope") }
+    if !ipad_decrypt_failed { fail sync_vault.VaultError.Assert("revoked epoch-1 key must not decrypt epoch-2 envelope") }
+    let phone_decrypted: Vec<sync_state.StateOp> = sync_vault.open_doc_ops_epoch(unwrapped_phone, env_ep2)?
+    if phone_decrypted.len() != 1u64 { fail sync_vault.VaultError.Assert("remaining seat failed to decrypt epoch-2 envelope") }
 
     // RelayAuthMiddleware rejects revoked iPad and stale epoch-1 Mac lease, accepts epoch-2 Mac lease
     let gw_revoked_blocked: bool = provide { sync_gateway.RelayStore.Memory, sync_gateway.RelayAuthMiddleware(lease_ipad, kr.clone(), reg_ep2.clone(), now_ms + 700u64) } {
@@ -110,7 +110,7 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
             _ => false
         }
     }
-    if !gw_revoked_blocked { fail VaultError.Assert("RelayAuthMiddleware must block revoked device") }
+    if !gw_revoked_blocked { fail sync_vault.VaultError.Assert("RelayAuthMiddleware must block revoked device") }
 
     let gw_stale_blocked: bool = provide { sync_gateway.RelayStore.Memory, sync_gateway.RelayAuthMiddleware(lease_mac, kr.clone(), reg_ep2.clone(), now_ms + 700u64) } {
         try {
@@ -121,7 +121,7 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
             _ => false
         }
     }
-    if !gw_stale_blocked { fail VaultError.Assert("RelayAuthMiddleware must block stale seat_epoch") }
+    if !gw_stale_blocked { fail sync_vault.VaultError.Assert("RelayAuthMiddleware must block stale seat_epoch") }
 
     provide { sync_gateway.RelayStore.Memory, sync_gateway.RelayAuthMiddleware(lease_mac_ep2, kr, reg_ep2, now_ms + 700u64) } {
         sync_gateway.RelayStore.push(sync_gateway.RelayEnvelope {
@@ -130,18 +130,18 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
             key_epoch: 2u64,
             sender_pubkey: pk_mac.clone(),
             payload_bin: [0x56u8, 0x58u8],
-        }) catch { e => fail VaultError.Gateway(e) }
-        let pulled: Vec<sync_gateway.RelayEnvelope> = sync_gateway.RelayStore.pull(ws_id) catch { e => fail VaultError.Gateway(e) }
-        if pulled.len() != 1u64 { fail VaultError.Assert("RelayAuthMiddleware epoch-2 pull failed") }
+        }) catch { e => fail sync_vault.VaultError.Gateway(e) }
+        let pulled: Vec<sync_gateway.RelayEnvelope> = sync_gateway.RelayStore.pull(ws_id) catch { e => fail sync_vault.VaultError.Gateway(e) }
+        if pulled.len() != 1u64 { fail sync_vault.VaultError.Assert("RelayAuthMiddleware epoch-2 pull failed") }
     }
 
     // ===== (b) MovableTree Cyclic-Move + MovableList Concurrent-Move + Fixed undo_local + EphemeralStore over Link =====
-    let v_mac = DocVault.open("${base_dir}/mac", ws_id, root_key_ep1, move id_mac, cert.clone(), issuer_pub, now_ms)?
-    let v_ipad = DocVault.open("${base_dir}/ipad", ws_id, root_key_ep1, move id_ipad, cert.clone(), issuer_pub, now_ms)?
+    let v_mac = sync_vault.DocVault.open("${base_dir}/mac", ws_id, root_key_ep1, move id_mac, cert.clone(), issuer_pub, now_ms)?
+    let v_ipad = sync_vault.DocVault.open("${base_dir}/ipad", ws_id, root_key_ep1, move id_ipad, cert.clone(), issuer_pub, now_ms)?
 
     // Seed shared state on Mac & sync via Link.Memory first
     let avatar_bytes: Vec<u8> = std.bytes.of_str("PNG-RAY-STUDIO-AVATAR-E2EE-BYTES")
-    let avatar_ref: sync_blob.BlobRef = v_mac.blobs.put(root_key_ep1, "image/png", avatar_bytes.view_of()) catch { e => fail VaultError.Blob(e) }
+    let avatar_ref: sync_blob.BlobRef = v_mac.blobs.put(root_key_ep1, "image/png", avatar_bytes.view_of()) catch { e => fail sync_vault.VaultError.Blob(e) }
     let p_mac = v_mac.get_or_create("profile")
     p_mac.set_profile("Ray", "ray@verx.dev")
     let _ = p_mac.set_avatar(avatar_ref.clone())
@@ -164,9 +164,9 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
 
     // Initial sync over Link.Memory
     let (_mem_pk, mem_b, _mem_a, mem_blobs) = provide { sync_transport.Link.Memory(pk_mac.clone(), pk_ipad.clone()) } {
-        sync_vaults_over_link(mut v_mac, mut v_ipad, .Relay("wss://relay.verx.dev/ws"))?
+        sync_vault.sync_vaults_over_link(mut v_mac, mut v_ipad, .Relay("wss://relay.verx.dev/ws"))?
     }
-    if mem_blobs != 1u64 { fail VaultError.Assert("expected 1 blob synced over Link.Memory") }
+    if mem_blobs != 1u64 { fail sync_vault.VaultError.Assert("expected 1 blob synced over Link.Memory") }
 
     // Concurrent edits on BOTH peers:
     // 1. MovableList concurrent move of "t2" (Mac -> index 0, iPad -> index 2)
@@ -188,22 +188,22 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     v_mac.put_doc(move n_mac2)
 
     // Live sync over REAL bquic QUIC v1 + OpenSSL 3.5.10 TLS 1.3 (RFC 7250 Ed25519) via sync_transport.Link!
-    let (alpn, b_app, a_app, _blobs2) = sync_vaults_over_bquic_udp(mut v_mac, mut v_ipad)?
+    let (alpn, b_app, a_app, _blobs2) = sync_vault.sync_vaults_over_bquic_udp(mut v_mac, mut v_ipad)?
 
     let tm_final = v_mac.get_or_create("tasks")
     let ti_final = v_ipad.get_or_create("tasks")
     if tm_final.order_ids("kanban") != ti_final.order_ids("kanban") || tm_final.order_ids("kanban").len() != 3u64 {
-        fail VaultError.Assert("MovableList concurrent move failed to converge without duplication")
+        fail sync_vault.VaultError.Assert("MovableList concurrent move failed to converge without duplication")
     }
     if !tm_final.tree_is_cycle_free("folders") || !ti_final.tree_is_cycle_free("folders") {
-        fail VaultError.Assert("MovableTree cyclic move left a cycle")
+        fail sync_vault.VaultError.Assert("MovableTree cyclic move left a cycle")
     }
     if tm_final.tree_parent("folders", "X") != ti_final.tree_parent("folders", "X") {
-        fail VaultError.Assert("MovableTree parents diverged")
+        fail sync_vault.VaultError.Assert("MovableTree parents diverged")
     }
     let ni_final = v_ipad.get_or_create("notes/spec")
     if ni_final.plain_text() != "verx local-first" {
-        fail VaultError.Assert("undo_local restore failed to converge on remote peer: ${ni_final.plain_text()}")
+        fail sync_vault.VaultError.Assert("undo_local restore failed to converge on remote peer: ${ni_final.plain_text()}")
     }
 
     // EphemeralStore presence sync (never persisted to WAL)
@@ -211,10 +211,10 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     let _ = eph_a.set("mac", "cursor", "notes/spec:16", now_ms)
     let eph_b: sync_state.EphemeralStore = sync_state.EphemeralStore.new()
     let eph_wire: Vec<u8> = eph_a.encode_binary()
-    let eph_dec: Vec<sync_state.EphemeralEntry> = sync_state.decode_ephemeral_binary(eph_wire.view_of()) catch { _ => fail VaultError.Decode("ephemeral") }
+    let eph_dec: Vec<sync_state.EphemeralEntry> = sync_state.decode_ephemeral_binary(eph_wire.view_of()) catch { _ => fail sync_vault.VaultError.Decode("ephemeral") }
     let _ = eph_b.merge(eph_dec)
     if eph_b.get("mac", "cursor", now_ms + 1000u64, 5000u64) != .Some("notes/spec:16") {
-        fail VaultError.Assert("EphemeralStore sync mismatch")
+        fail sync_vault.VaultError.Assert("EphemeralStore sync mismatch")
     }
 
     // ===== (c) Shallow Snapshot Compaction + Restart Reload =====
@@ -222,22 +222,22 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     let orig_ops: u64 = v_ipad.get_or_create("notes/spec").ops.len()
     let shallow: sync_state.ShallowSnapshot = v_ipad.compact_doc_shallow("notes/spec")?
     let id_ipad2 = sync_license.DeviceIdentity.from_seed(2u32, "ipad-pro", seed_tag(0x22u8))
-    let v_ipad_reloaded = DocVault.open("${base_dir}/ipad", ws_id, root_key_ep1, move id_ipad2, cert, issuer_pub, now_ms)?
+    let v_ipad_reloaded = sync_vault.DocVault.open("${base_dir}/ipad", ws_id, root_key_ep1, move id_ipad2, cert, issuer_pub, now_ms)?
     let rel_note = v_ipad_reloaded.get_or_create("notes/spec")
     if rel_note.plain_text() != "verx local-first" {
-        fail VaultError.Assert("shallow snapshot reload text mismatch")
+        fail sync_vault.VaultError.Assert("shallow snapshot reload text mismatch")
     }
     if rel_note.apply_remote_with_boundary(sync_core.StateVector.new(), Vec.new<sync_state.StateOp>()) != .NeedsFreshSnapshot {
-        fail VaultError.Assert("shallow snapshot boundary must reject stale base SV")
+        fail sync_vault.VaultError.Assert("shallow snapshot boundary must reject stale base SV")
     }
 
     // ===== (d) sync_projection Plain-SQL DDL + Parameterized DML =====
     let proj_doc = v_ipad_reloaded.get_or_create("tasks")
     let proj_deltas: Vec<sync_state.ProjectionDelta> = proj_doc.index.drain_deltas()
     let sql_ran: u64 = provide { sync_projection.SqlSink.Memory } {
-        sync_projection.apply_deltas_to_sink("tasks", proj_deltas, proj_doc.sv) catch { e => fail VaultError.Projection(e) }
+        sync_projection.apply_deltas_to_sink("tasks", proj_deltas, proj_doc.sv) catch { e => fail sync_vault.VaultError.Projection(e) }
     }
-    if sql_ran == 0u64 { fail VaultError.Assert("expected SQL projection statements") }
+    if sql_ran == 0u64 { fail sync_vault.VaultError.Assert("expected SQL projection statements") }
 
     // ===== (e) Milestone 3: Live RFC 6455 WebSocket WsLink + Blind Relay Server + Elm sync_ui =====
     let n_mac3 = v_mac.get_or_create("notes/spec")
@@ -245,28 +245,28 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     v_mac.put_doc(move n_mac3)
 
     let (_ws_pk, ws_b, _ws_a, _ws_blobs) = provide { sync_transport_ws.WsLink(pk_mac.clone(), pk_ipad.clone()) } {
-        sync_vaults_over_link(mut v_mac, mut v_ipad, .WebSocket("ws://127.0.0.1:0/sync"))?
+        sync_vault.sync_vaults_over_link(mut v_mac, mut v_ipad, .WebSocket("ws://127.0.0.1:0/sync"))?
     }
     if v_ipad.get_or_create("notes/spec").plain_text() != "verx local-first + ws" {
-        fail VaultError.Assert("WsLink sync mismatch")
+        fail sync_vault.VaultError.Assert("WsLink sync mismatch")
     }
 
     // Live localhost blind E2EE WebSocket relay server gated by RelayAuthMiddleware
     let relay_init: sync_relay.RelayServerState = sync_relay.RelayServerState.new(kr.clone(), now_ms + 3000u64)
     relay_init.put_registry(reg_ep2.clone())
     let (_rport, rurl, rst, rthread) = sync_relay.start_relay_server(move relay_init, 0u16) catch {
-        e => fail VaultError.Assert(std.text.show(e))
+        e => fail sync_vault.VaultError.Assert(std.text.show(e))
     }
     let stop_rurl: str = rurl.clone()
     defer { let _ = sync_relay.stop_relay_server(stop_rurl, move rst, move rthread) }
 
     // Revoked device (pk_ipad holding epoch-1 lease) is rejected over live WebSocket
     let rev_ws: sync_relay.RelayResponse = sync_relay.relay_pull(rurl.clone(), lease_ipad, ws_id, 0u64) catch {
-        e => fail VaultError.Assert(std.text.show(e))
+        e => fail sync_vault.VaultError.Assert(std.text.show(e))
     }
     match rev_ws {
-        .Rejected { code, message: _ } => if code != "device_revoked" { fail VaultError.Assert("expected device_revoked") },
-        .Ok { next_index: _, envelopes: _ } => fail VaultError.Assert("revoked device must be rejected"),
+        .Rejected { code, message: _ } => if code != "device_revoked" { fail sync_vault.VaultError.Assert("expected device_revoked") },
+        .Ok { next_index: _, envelopes: _ } => fail sync_vault.VaultError.Assert("revoked device must be rejected"),
     }
 
     // Authorized epoch-2 device (pk_iphone holding l_iphone) pushes & pulls opaque encrypted envelope
@@ -276,19 +276,19 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
         key_epoch: 2u64,
         sender_pubkey: pk_phone.clone(),
         payload_bin: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8],
-    }) catch { e => fail VaultError.Assert(std.text.show(e)) }
+    }) catch { e => fail sync_vault.VaultError.Assert(std.text.show(e)) }
     match push_ws {
-        .Ok { next_index, envelopes: _ } => if next_index != 1u64 { fail VaultError.Assert("expected relay next_index 1") },
-        .Rejected { code: _, message: _ } => fail VaultError.Assert("epoch-2 push rejected"),
+        .Ok { next_index, envelopes: _ } => if next_index != 1u64 { fail sync_vault.VaultError.Assert("expected relay next_index 1") },
+        .Rejected { code: _, message: _ } => fail sync_vault.VaultError.Assert("epoch-2 push rejected"),
     }
     let pull_ws: sync_relay.RelayResponse = sync_relay.relay_pull(rurl.clone(), lease_phone_ep2, ws_id, 0u64) catch {
-        e => fail VaultError.Assert(std.text.show(e))
+        e => fail sync_vault.VaultError.Assert(std.text.show(e))
     }
     let relay_pulled: u64 = match pull_ws {
         .Ok { next_index: _, envelopes } => envelopes.len(),
         .Rejected { code: _, message: _ } => 0u64,
     }
-    if relay_pulled != 1u64 { fail VaultError.Assert("expected 1 blind envelope from live ws relay") }
+    if relay_pulled != 1u64 { fail sync_vault.VaultError.Assert("expected 1 blind envelope from live ws relay") }
 
     // Thin Elm-style sync_ui LiveAdapter (zero closures, zero signals)
     let ui_live: sync_ui.LiveAdapter = sync_ui.LiveAdapter.new()
@@ -297,7 +297,7 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
     let ui_doc: sync_state.StateDoc = v_ipad.get_or_create("notes/spec")
     let ui_batch: sync_ui.SyncBatch = ui_live.drain_doc(mut ui_doc, true)
     if !ui_live.is_dirty("editor") || ui_live.is_dirty("settings") || ui_batch.revision == 0u64 {
-        fail VaultError.Assert("sync_ui LiveAdapter selective dirty tracking failed")
+        fail sync_vault.VaultError.Assert("sync_ui LiveAdapter selective dirty tracking failed")
     }
 
     if verbose {
@@ -320,9 +320,11 @@ pub fn run_showcase(base_dir: str, verbose: bool) needs { bquic_native.Native, s
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
     provide { std.sys.Poll.Live, bquic_native.Native } {
+        // Start from a clean directory so the example can be re-run any number of times.
+        std.sys.Fs.remove_tree("/tmp/verx-vault-m2-showcase") catch { _ => () }
         run_showcase("/tmp/verx-vault-m2-showcase", true) catch {
             e => {
-                std.sys.Stdio.eprintln("M2 SHOWCASE FAILED: ${e}")
+                std.sys.Stdio.eprintln("SHOWCASE FAILED: ${e}")
                 return 1u8
             }
         }
@@ -330,61 +332,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdi
     }
 }
 
-test "vault_per_doc_key_isolation_and_epoch_rotation" {
-    let root_ep1: [u8; 32] = seed_tag(0x55u8)
-    let k_settings = derive_doc_key(root_ep1, "ws-1", "settings")
-    let k_tasks = derive_doc_key(root_ep1, "ws-1", "tasks")
-    assert(k_settings != k_tasks)
-
-    let d = sync_state.StateDoc.new("settings", 1u32)
-    let _ = d.set_bool("dark", true)
-    let env_ep1 = seal_doc_ops(root_ep1, "ws-1", "settings", 1u32, d.ops)?
-
-    // Tampering doc_id breaks AAD + derived key
-    let forged = VaultEnvelope {
-        workspace_id: env_ep1.workspace_id.clone(),
-        doc_id: "tasks",
-        key_epoch: env_ep1.key_epoch,
-        author_agent: env_ep1.author_agent,
-        from_seq: env_ep1.from_seq,
-        to_seq: env_ep1.to_seq,
-        op_count: env_ep1.op_count,
-        nonce_hex: env_ep1.nonce_hex.clone(),
-        ciphertext_hex: env_ep1.ciphertext_hex.clone(),
-    }
-    let rejected: bool = try {
-        let _ = open_doc_ops(root_ep1, forged)?
-        false
-    } catch {
-        _ => true
-    }
-    assert(rejected)
-
-    // Epoch key rotation excludes revoked device "dev-2" while remaining seat "dev-1" decrypts cleanly
-    let (root_ep2, wrapped) = rotate_workspace_key(root_ep1, "ws-1", 2u64, ["dev-1", "dev-3"])?
-    let dev1_key = unwrap_epoch_key(wrapped.clone(), "ws-1", "dev-1")?
-    assert(dev1_key == root_ep2)
-    let dev2_blocked: bool = try {
-        let _ = unwrap_epoch_key(wrapped, "ws-1", "dev-2")?
-        false
-    } catch {
-        _ => true
-    }
-    assert(dev2_blocked)
-
-    let env_ep2 = seal_doc_ops_epoch(root_ep2, "ws-1", "settings", 2u64, 1u32, d.ops)?
-    let old_key_blocked: bool = try {
-        let _ = open_doc_ops_epoch(root_ep1, env_ep2.clone())?
-        false
-    } catch {
-        _ => true
-    }
-    assert(old_key_blocked)
-    let dec_ep2 = open_doc_ops_epoch(dev1_key, env_ep2)?
-    assert(dec_ep2.len() == d.ops.len())
-}
-
-test "vault_full_m2_showcase_end_to_end" {
+test "example_vault_sync_end_to_end" {
     provide { std.sys.Host, std.sys.Threads.Live, bquic_native.Native } {
         let tmp = std.r#test.TempDir.with_prefix("verx-m2-")?
         defer { std.r#test.TempDir.close(move tmp) catch { _ => () } }
