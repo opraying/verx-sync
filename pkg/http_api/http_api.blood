@@ -1,0 +1,380 @@
+/// Native Blood built-in `http.App` adapter for `verx-sync`.
+///
+/// Composes cleanly on `verx/server/serving` via `http.Exchange.FromApp` and uses non-overlapping
+/// route IDs (`200..210`) so it can share a single `http.RouterBuilder` with `auth.http_api` (`1..79`)
+/// and `cloud.http_api` (`101..189`).
+namespace sync.http_api
+
+/// Configuration for `SyncRelayApp` and `handle_http_request`.
+pub struct SyncHttpConfig {
+    pub issuer_keyring: sync.entitle.IssuerKeyRing
+    pub cloud_grant_verifying_pubkey_b64u: str
+    /// Current wall-clock timestamp in Unix milliseconds (injected for deterministic tests or server clock).
+    pub now_ms: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PushResponse {
+    pub ok: bool
+    pub seq: u64
+    pub duplicate: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PullResponse {
+    pub ok: bool
+    pub workspace_id: str
+    pub latest_seq: u64
+    pub envelopes: Vec<sync.sqlite.StoredEnvelope>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeatsResponse {
+    pub ok: bool
+    pub account_id: str
+    pub workspace_id: str
+    pub plan: str
+    pub max_seats: u64
+    pub seat_epoch: u64
+    pub active_seats: u64
+    pub seats: Vec<sync.issuer.SeatRecord>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReconcileResponse {
+    pub ok: bool
+    pub account_id: str
+    pub workspace_id: str
+    pub seat_epoch: u64
+    pub max_seats: u64
+    pub active_seats: u64
+    pub cloud_sync_enabled: bool
+}
+
+/// Register all `verx-sync` HTTP routes including `GET /healthz` (route IDs `200..205`).
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/healthz", 200u32)?
+    register_routes_without_healthz(mut b)?
+}
+
+/// Register `verx-sync` HTTP routes without `/healthz` (for `verx/server/serving`, which auto-registers `/healthz` & `/readyz`).
+pub fn register_routes_without_healthz(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/sync/v1/healthz", 201u32)?
+    b.add(.Post, "/sync/v1/push", 202u32)?
+    b.add(.Get, "/sync/v1/pull", 203u32)?
+    b.add(.Get, "/sync/v1/seats", 204u32)?
+    b.add(.Post, "/sync/v1/entitlement/reconcile", 205u32)?
+}
+
+/// Returns true when path belongs to the `verx-sync` HTTP route space.
+pub fn is_sync_path(path: str) -> bool {
+    path == "/sync" || path.starts_with("/sync/")
+}
+
+/// Encode a `sync.entitle.Lease` as an unpadded base64url header value for `X-Verx-Lease`.
+pub fn encode_lease_header(lease: sync.entitle.Lease) -> str {
+    let raw = std.json.encode(lease)
+    sync.issuer.b64url_encode(std.bytes.of_str(raw).view_of())
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn error_json(status: u16, code: str) -> http.Response {
+    json_response(status, "{\"ok\":false,\"error\":\"${code}\"}")
+}
+
+priv fn gateway_error_response(e: sync.gateway.GatewayError) -> http.Response {
+    match e {
+        .InvalidLease(_) => error_json(401u16, "invalid_lease")
+        .LeaseExpired => error_json(401u16, "lease_expired")
+        .StaleSeatEpoch { .. } => error_json(403u16, "stale_seat_epoch")
+        .DeviceRevoked(_) => error_json(403u16, "device_revoked")
+        .DeviceNotSeated(_) => error_json(403u16, "device_not_seated")
+        .WorkspaceMismatch => error_json(403u16, "workspace_mismatch")
+        .AccountMismatch { .. } => error_json(403u16, "account_mismatch")
+        .SenderMismatch { .. } => error_json(403u16, "sender_mismatch")
+        .SeatLimitExceeded { .. } => error_json(403u16, "seat_limit_exceeded")
+        .StorageError(_) => error_json(500u16, "storage_error")
+    }
+}
+
+priv fn parse_u64_default(s: str, def: u64) -> u64 {
+    let t = s.trim()
+    if t.is_empty() { return def }
+    let bytes = std.bytes.of_str(t)
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return def }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+priv fn query_param(raw_query: str, key: str) -> Option<str> {
+    if raw_query.is_empty() { return .None }
+    for pair in raw_query.split("&") {
+        if pair.is_empty() { continue }
+        match (try pair.find("=")).ok() {
+            .Some(eq_i) => {
+                let k = pair[0..eq_i].clone()
+                if k == key {
+                    return .Some(pair[(eq_i + 1u64)..pair.len()].clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn extract_lease_from_request(req: http.Request) -> Option<sync.entitle.Lease> {
+    let raw_val: str = if req.header("x-verx-lease") is .Some(h) {
+        h.trim().clone()
+    } else if req.header("authorization") is .Some(auth) {
+        let t = auth.trim()
+        if t.starts_with("Lease ") || t.starts_with("lease ") {
+            t[6..t.len()].trim().clone()
+        } else if t.starts_with("Bearer ") || t.starts_with("bearer ") {
+            t[7..t.len()].trim().clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    if raw_val.is_empty() { return .None }
+    let json_str: str = if raw_val.starts_with("{") {
+        raw_val
+    } else {
+        let dec = sync.issuer.b64url_decode(raw_val) catch { _ => return .None }
+        std.text.from_utf8_lossy(dec.view_of())
+    }
+    let lease: sync.entitle.Lease = std.json.decode<sync.entitle.Lease>(json_str) catch { _ => return .None }
+    .Some(lease)
+}
+
+priv fn handle_push(
+    cfg: SyncHttpConfig,
+    req: http.Request,
+) -> http.Response needs {
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    let lease = match extract_lease_from_request(req) {
+        .Some(l) => l
+        .None => return error_json(401u16, "missing_or_invalid_lease")
+    }
+    let body_str = std.text.from_utf8_lossy(req.body_bytes())
+    let env: sync.gateway.RelayEnvelope = std.json.decode<sync.gateway.RelayEnvelope>(body_str) catch {
+        _ => return error_json(400u16, "invalid_envelope_json")
+    }
+    if env.workspace_id.trim().is_empty() {
+        return error_json(400u16, "missing_workspace_id")
+    }
+    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_workspace(env.workspace_id.clone()) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let reg = match reg_opt {
+        .Some(r) => r
+        .None => return error_json(403u16, "workspace_not_registered")
+    }
+    let ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, env.workspace_id.clone(), cfg.now_ms) catch {
+        e => return gateway_error_response(e)
+    }
+    if env.sender_pubkey != ctx.device_pubkey {
+        return error_json(403u16, "sender_mismatch")
+    }
+    let idem_key: str = match req.header("x-idempotency-key") {
+        .Some(k) => if !k.trim().is_empty() { k.trim().clone() } else { sync.sqlite.derive_envelope_idempotency_key(env.clone()) }
+        .None => sync.sqlite.derive_envelope_idempotency_key(env.clone())
+    }
+    let outcome = sync.sqlite.EnvelopeStore.push_idempotent(env, idem_key, cfg.now_ms) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let resp = match outcome {
+        .Stored(seq) => PushResponse { ok: true, seq, duplicate: false }
+        .Duplicate(seq) => PushResponse { ok: true, seq, duplicate: true }
+    }
+    json_response(200u16, std.json.encode(resp))
+}
+
+priv fn handle_pull(
+    cfg: SyncHttpConfig,
+    req: http.Request,
+) -> http.Response needs {
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    let lease = match extract_lease_from_request(req) {
+        .Some(l) => l
+        .None => return error_json(401u16, "missing_or_invalid_lease")
+    }
+    let raw_query = std.text.from_utf8_lossy(req.query())
+    let workspace_id = match query_param(raw_query.clone(), "workspace_id") {
+        .Some(w) => if !w.trim().is_empty() { w.trim().clone() } else { return error_json(400u16, "missing_workspace_id") }
+        .None => return error_json(400u16, "missing_workspace_id")
+    }
+    let after_seq: u64 = match query_param(raw_query.clone(), "after_seq") {
+        .Some(s) => parse_u64_default(s, 0u64)
+        .None => 0u64
+    }
+    let raw_limit: u64 = match query_param(raw_query, "limit") {
+        .Some(s) => parse_u64_default(s, 100u64)
+        .None => 100u64
+    }
+    let limit: u64 = if raw_limit == 0u64 { 1u64 } else if raw_limit > 500u64 { 500u64 } else { raw_limit }
+
+    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_workspace(workspace_id.clone()) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let reg = match reg_opt {
+        .Some(r) => r
+        .None => return error_json(403u16, "workspace_not_registered")
+    }
+    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, workspace_id.clone(), cfg.now_ms) catch {
+        e => return gateway_error_response(e)
+    }
+    let all = sync.sqlite.EnvelopeStore.pull_since(workspace_id.clone(), after_seq) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let latest = sync.sqlite.EnvelopeStore.latest_seq(workspace_id.clone()) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let sliced: Vec<sync.sqlite.StoredEnvelope> = Vec.new<sync.sqlite.StoredEnvelope>()
+    let i: u64 = 0u64
+    while i < all.len() && i < limit {
+        sliced.push(all[i].clone())
+        i = i + 1u64
+    }
+    json_response(200u16, std.json.encode(PullResponse {
+        ok: true,
+        workspace_id,
+        latest_seq: latest,
+        envelopes: sliced,
+    }))
+}
+
+priv fn handle_seats(
+    cfg: SyncHttpConfig,
+    req: http.Request,
+) -> http.Response needs {
+    sync.sqlite.SeatRegistryStore,
+} {
+    let lease = match extract_lease_from_request(req) {
+        .Some(l) => l
+        .None => return error_json(401u16, "missing_or_invalid_lease")
+    }
+    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(lease.account_id.clone()) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let reg = match reg_opt {
+        .Some(r) => r
+        .None => return error_json(403u16, "account_not_registered")
+    }
+    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg.clone(), reg.workspace_id.clone(), cfg.now_ms) catch {
+        e => return gateway_error_response(e)
+    }
+    json_response(200u16, std.json.encode(SeatsResponse {
+        ok: true,
+        account_id: reg.account_id,
+        workspace_id: reg.workspace_id,
+        plan: reg.plan,
+        max_seats: reg.max_seats,
+        seat_epoch: reg.seat_epoch,
+        active_seats: reg.seats.len(),
+        seats: reg.seats,
+    }))
+}
+
+priv fn handle_reconcile(
+    cfg: SyncHttpConfig,
+    req: http.Request,
+) -> http.Response needs {
+    sync.sqlite.SeatRegistryStore,
+} {
+    let body_str = std.text.from_utf8_lossy(req.body_bytes())
+    let signed: sync.issuer.SignedCloudGrant = std.json.decode<sync.issuer.SignedCloudGrant>(body_str) catch {
+        _ => return error_json(400u16, "invalid_signed_grant_json")
+    }
+    let now_s: i64 = (cfg.now_ms / 1000u64).to_i64()
+    let grant = sync.issuer.verify_signed_cloud_grant(
+        signed.clone(),
+        cfg.cloud_grant_verifying_pubkey_b64u,
+        now_s,
+    ) catch {
+        e => match e {
+            .InvalidGrantSignature(_) => return error_json(401u16, "invalid_grant_signature")
+            .GrantExpired { .. } => return error_json(403u16, "grant_expired")
+            _ => return error_json(400u16, "invalid_grant")
+        }
+    }
+    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(signed.account_id.clone()) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    let reg = match reg_opt {
+        .Some(r) => r
+        .None => return error_json(404u16, "account_not_found")
+    }
+    let new_epoch = reg.reconcile_cloud_grant(grant.clone())
+    sync.sqlite.SeatRegistryStore.put_registry(reg.clone(), cfg.now_ms) catch {
+        _ => return error_json(500u16, "storage_error")
+    }
+    json_response(200u16, std.json.encode(ReconcileResponse {
+        ok: true,
+        account_id: reg.account_id,
+        workspace_id: reg.workspace_id,
+        seat_epoch: new_epoch,
+        max_seats: reg.max_seats,
+        active_seats: reg.seats.len(),
+        cloud_sync_enabled: grant.cloud_sync_enabled,
+    }))
+}
+
+/// Dispatch any Blood `http.Request` against the `verx-sync` HTTP relay router.
+pub fn handle_http_request(cfg: SyncHttpConfig, mut req: http.Request) -> http.Response needs {
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    let method = http.method_name(req.method())
+    let path = std.text.from_utf8_lossy(req.path())
+    if path.contains("..") {
+        return error_json(400u16, "invalid_path")
+    }
+    if method == "GET" && (path == "/healthz" || path == "/sync/v1/healthz") {
+        return json_response(200u16, "{\"ok\":true,\"service\":\"verx-sync\",\"version\":\"0.1.0\"}")
+    }
+    if method == "POST" && path == "/sync/v1/push" {
+        return handle_push(cfg, req)
+    }
+    if method == "GET" && path == "/sync/v1/pull" {
+        return handle_pull(cfg, req)
+    }
+    if method == "GET" && path == "/sync/v1/seats" {
+        return handle_seats(cfg, req)
+    }
+    if method == "POST" && path == "/sync/v1/entitlement/reconcile" {
+        return handle_reconcile(cfg, req)
+    }
+    error_json(404u16, "not_found")
+}
+
+/// Native `http.App` layer wrapping `verx-sync`, ready for `http.Exchange.FromApp` and `verx/server/serving`.
+pub layer SyncRelayApp(cfg: SyncHttpConfig): http.App needs {
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request(cfg.clone(), mut req)
+    }
+}

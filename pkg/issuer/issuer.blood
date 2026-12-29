@@ -42,6 +42,8 @@ pub enum IssueError {
     SwapCooldown { next_allowed_ms: u64 }
     SwapQuotaExceeded { max_swaps: u64, window_ms: u64 }
     InvalidSwap(str)
+    InvalidGrantSignature(str)
+    GrantExpired { expires_at: i64, offline_grace_s: i64, now_s: i64 }
     DecodeError(str)
 }
 
@@ -634,4 +636,284 @@ test "issuer_atomic_invalid_swap_and_cloud_grant_reconciliation" {
     })
     assert(ep3 == 3u64)
     assert(reg.max_seats == 0u64 && reg.seats.len() == 0u64 && reg.is_revoked("dev-mac"))
+}
+
+// ============================================================================
+// Ed25519 SignedCloudGrant Verifier (aligned with verx-cloud cloud.billing)
+// ============================================================================
+
+/// Ed25519-signed sync entitlement grant exported by verx-cloud (`cloud.billing.SignedSyncGrant`).
+@derive(Eq, Show, std.Json)
+pub struct SignedCloudGrant {
+    pub account_id: str
+    pub license_id: str
+    pub org_id: str
+    pub app_id: str
+    pub plan: str
+    pub cloud_sync_enabled: bool
+    pub max_seats: i64
+    pub active_device_ids: Vec<str>
+    pub revoked: bool
+    pub status: str
+    pub issued_at: i64
+    pub expires_at: i64
+    pub offline_grace_s: i64
+    pub key_id: str
+    pub signature_b64u: str
+}
+
+/// Unpadded base64url encoding (RFC 4648 §5), matching verx-cloud's `cloud.core.b64url_encode`.
+pub fn b64url_encode(data: [u8]) -> str {
+    let tbl = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(tbl[((triple >> 18u32) & 0x3Fu32).to_u64()])
+        out.push(tbl[((triple >> 12u32) & 0x3Fu32).to_u64()])
+        if i + 1u64 < n {
+            out.push(tbl[((triple >> 6u32) & 0x3Fu32).to_u64()])
+        }
+        if i + 2u64 < n {
+            out.push(tbl[(triple & 0x3Fu32).to_u64()])
+        }
+        i = i + 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn b64url_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52 }
+    if c == '-' { return 62 }
+    if c == '_' { return 63 }
+    -1
+}
+
+/// Unpadded base64url decoding (RFC 4648 §5), matching verx-cloud's `cloud.core.b64url_decode`.
+pub fn b64url_decode(encoded: str) -> Vec<u8> fails { IssueError } {
+    let raw = std.bytes.of_str(encoded.trim())
+    let n = raw.len()
+    if n == 0u64 || n % 4u64 == 1u64 {
+        fail IssueError.InvalidGrantSignature("invalid base64url length")
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < n {
+        let v0 = b64url_val(raw[i])
+        let v1 = b64url_val(raw[i + 1u64])
+        if v0 < 0 || v1 < 0 {
+            fail IssueError.InvalidGrantSignature("invalid base64url character")
+        }
+        let rem = n - i
+        if rem == 2u64 {
+            let v: u32 = ((v0.to_u32()) << 6u32) | (v1.to_u32())
+            out.push(((v >> 4u32) & 0xFFu32).to_u8())
+            i = i + 2u64
+        } else if rem == 3u64 {
+            let v2 = b64url_val(raw[i + 2u64])
+            if v2 < 0 { fail IssueError.InvalidGrantSignature("invalid base64url character") }
+            let v: u32 = ((v0.to_u32()) << 12u32) | ((v1.to_u32()) << 6u32) | (v2.to_u32())
+            out.push(((v >> 10u32) & 0xFFu32).to_u8())
+            out.push(((v >> 2u32) & 0xFFu32).to_u8())
+            i = i + 3u64
+        } else {
+            let v2 = b64url_val(raw[i + 2u64])
+            let v3 = b64url_val(raw[i + 3u64])
+            if v2 < 0 || v3 < 0 { fail IssueError.InvalidGrantSignature("invalid base64url character") }
+            let v: u32 = ((v0.to_u32()) << 18u32) | ((v1.to_u32()) << 12u32) | ((v2.to_u32()) << 6u32) | (v3.to_u32())
+            out.push(((v >> 16u32) & 0xFFu32).to_u8())
+            out.push(((v >> 8u32) & 0xFFu32).to_u8())
+            out.push((v & 0xFFu32).to_u8())
+            i = i + 4u64
+        }
+    }
+    out
+}
+
+/// Exact length-prefixed canonical envelope matching `cloud.core.canonical_envelope`.
+pub fn canonical_cloud_envelope(domain: str, fields: Vec<(str, str)>) -> str {
+    let out: str = "vxc1|${domain.len()}:${domain}"
+    for (k, v) in fields {
+        out = "${out}|${k.len()}:${k}=${v.len()}:${v}"
+    }
+    out
+}
+
+/// Exact canonical signing payload matching `cloud.billing.sync_grant_signing_payload`.
+pub fn signed_cloud_grant_payload(grant: SignedCloudGrant) -> str {
+    let fields: Vec<(str, str)> = [
+        ("account_id", grant.account_id.clone()),
+        ("license_id", grant.license_id.clone()),
+        ("org_id", grant.org_id.clone()),
+        ("app_id", grant.app_id.clone()),
+        ("plan", grant.plan.clone()),
+        ("cloud_sync_enabled", if grant.cloud_sync_enabled { "true" } else { "false" }),
+        ("max_seats", "${grant.max_seats}"),
+        ("device_count", "${grant.active_device_ids.len()}"),
+    ]
+    let i: u64 = 0u64
+    while i < grant.active_device_ids.len() {
+        fields.push(("device_${i}", grant.active_device_ids[i].clone()))
+        i = i + 1u64
+    }
+    fields.push(("revoked", if grant.revoked { "true" } else { "false" }))
+    fields.push(("status", grant.status.clone()))
+    fields.push(("issued_at", "${grant.issued_at}"))
+    fields.push(("expires_at", "${grant.expires_at}"))
+    fields.push(("offline_grace_s", "${grant.offline_grace_s}"))
+    fields.push(("key_id", grant.key_id.clone()))
+    canonical_cloud_envelope("sync_grant", fields)
+}
+
+/// Sign a `SignedCloudGrant` with Ed25519 (exact match with `cloud.billing.sign_sync_entitlement_grant`).
+pub fn sign_cloud_grant(grant: SignedCloudGrant, signing_seed: [u8; 32]) -> SignedCloudGrant {
+    let payload = signed_cloud_grant_payload(grant.clone())
+    let sig = std.crypto.ed25519_sign_bytes(signing_seed, std.bytes.of_str(payload).view_of())
+    SignedCloudGrant {
+        account_id: grant.account_id.clone(),
+        license_id: grant.license_id.clone(),
+        org_id: grant.org_id.clone(),
+        app_id: grant.app_id.clone(),
+        plan: grant.plan.clone(),
+        cloud_sync_enabled: grant.cloud_sync_enabled,
+        max_seats: grant.max_seats,
+        active_device_ids: grant.active_device_ids.clone(),
+        revoked: grant.revoked,
+        status: grant.status.clone(),
+        issued_at: grant.issued_at,
+        expires_at: grant.expires_at,
+        offline_grace_s: grant.offline_grace_s,
+        key_id: grant.key_id.clone(),
+        signature_b64u: b64url_encode(sig[..]),
+    }
+}
+
+/// Verify an Ed25519-signed `SignedCloudGrant` from `verx-cloud`, reject expired or tampered grants,
+/// and return a validated `CloudEntitlementGrant` ready for `SeatRegistry.reconcile_cloud_grant`.
+pub fn verify_signed_cloud_grant(
+    grant: SignedCloudGrant,
+    verifying_pubkey_b64u: str,
+    now_s: i64,
+) -> CloudEntitlementGrant fails { IssueError } {
+    if grant.max_seats < 0 || grant.offline_grace_s < 0 {
+        fail IssueError.InvalidGrantSignature("negative grant bounds")
+    }
+    let pk_vec = b64url_decode(verifying_pubkey_b64u)?
+    if pk_vec.len() != 32u64 {
+        fail IssueError.InvalidGrantSignature("invalid verifying pubkey length")
+    }
+    let pk: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        pk[i] = pk_vec[i]
+        i = i + 1u64
+    }
+    let sig_vec = b64url_decode(grant.signature_b64u.clone())?
+    if sig_vec.len() != 64u64 {
+        fail IssueError.InvalidGrantSignature("invalid signature length")
+    }
+    let sig: [u8; 64] = [0u8; 64]
+    let j: u64 = 0u64
+    while j < 64u64 {
+        sig[j] = sig_vec[j]
+        j = j + 1u64
+    }
+    let payload = signed_cloud_grant_payload(grant.clone())
+    if std.crypto.ed25519_verify_bytes(pk, std.bytes.of_str(payload).view_of(), sig) != .Valid {
+        fail IssueError.InvalidGrantSignature("ed25519 signature verification failed")
+    }
+    if grant.expires_at > 0 && now_s > grant.expires_at + grant.offline_grace_s {
+        fail IssueError.GrantExpired {
+            expires_at: grant.expires_at,
+            offline_grace_s: grant.offline_grace_s,
+            now_s,
+        }
+    }
+    let effective_enabled = grant.cloud_sync_enabled && !grant.revoked && grant.status != "revoked"
+    let effective_seats: u64 = if effective_enabled && grant.max_seats > 0 {
+        grant.max_seats.to_u64()
+    } else {
+        0u64
+    }
+    CloudEntitlementGrant {
+        license_id: grant.license_id.clone(),
+        org_id: grant.org_id.clone(),
+        app_id: grant.app_id.clone(),
+        cloud_sync_enabled: effective_enabled,
+        max_seats: effective_seats,
+        active_device_ids: grant.active_device_ids.clone(),
+        expires_at_ms: if grant.expires_at > 0 { grant.expires_at.to_u64() * 1000u64 } else { 0u64 },
+        offline_grace_ms: if grant.offline_grace_s > 0 { grant.offline_grace_s.to_u64() * 1000u64 } else { 0u64 },
+        status: grant.status.clone(),
+    }
+}
+
+test "verify_signed_cloud_grant_matches_verx_cloud_canonical_payload_and_rejects_tampering_or_expiry" {
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-billing-signing-seed").view_of())
+    let pk = std.crypto.ed25519_public(seed)
+    let pk_b64u = b64url_encode(pk[..])
+
+    let unsigned = SignedCloudGrant {
+        account_id: "ray@studio.dev",
+        license_id: "lic_001",
+        org_id: "org_studio",
+        app_id: "app_notes",
+        plan: "pro",
+        cloud_sync_enabled: true,
+        max_seats: 2,
+        active_device_ids: ["pk-mac", "pk-ipad"],
+        revoked: false,
+        status: "active",
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_003_600,
+        offline_grace_s: 600,
+        key_id: "kid_cloud_v1",
+        signature_b64u: "",
+    }
+    // Cross-format canonical payload test vector matching verx-cloud cloud.billing.sync_grant_signing_payload
+    let payload = signed_cloud_grant_payload(unsigned.clone())
+    assert(payload == "vxc1|10:sync_grant|10:account_id=14:ray@studio.dev|10:license_id=7:lic_001|6:org_id=10:org_studio|6:app_id=9:app_notes|4:plan=3:pro|18:cloud_sync_enabled=4:true|9:max_seats=1:2|12:device_count=1:2|8:device_0=6:pk-mac|8:device_1=7:pk-ipad|7:revoked=5:false|6:status=6:active|9:issued_at=10:1700000000|10:expires_at=10:1700003600|15:offline_grace_s=3:600|6:key_id=12:kid_cloud_v1")
+
+    let signed = sign_cloud_grant(unsigned, seed)
+
+    // 1. Valid within expiry + offline grace
+    let grant = verify_signed_cloud_grant(signed.clone(), pk_b64u.clone(), 1_700_004_200)?
+    assert(grant.cloud_sync_enabled)
+    assert(grant.max_seats == 2u64)
+    assert(grant.active_device_ids.len() == 2u64)
+
+    // 2. Expired past offline grace -> GrantExpired
+    let exp_res: Result<CloudEntitlementGrant, IssueError> = try verify_signed_cloud_grant(signed.clone(), pk_b64u.clone(), 1_700_004_201)
+    assert(exp_res == .Err(.GrantExpired { expires_at: 1_700_003_600, offline_grace_s: 600, now_s: 1_700_004_201 }))
+
+    // 3. Tampered max_seats -> InvalidGrantSignature
+    let mut_seats = SignedCloudGrant { max_seats: 10, ..signed.clone() }
+    assert((try verify_signed_cloud_grant(mut_seats, pk_b64u.clone(), 1_700_000_100)).is_err())
+
+    // 4. Tampered cloud_sync_enabled -> InvalidGrantSignature
+    let mut_sync = SignedCloudGrant { cloud_sync_enabled: false, ..signed.clone() }
+    assert((try verify_signed_cloud_grant(mut_sync, pk_b64u.clone(), 1_700_000_100)).is_err())
+
+    // 5. Tampered active_device_ids -> InvalidGrantSignature
+    let mut_devs = SignedCloudGrant { active_device_ids: ["pk-mac", "pk-evil"], ..signed.clone() }
+    assert((try verify_signed_cloud_grant(mut_devs, pk_b64u.clone(), 1_700_000_100)).is_err())
+
+    // 6. Tampered revoked -> InvalidGrantSignature
+    let mut_rev = SignedCloudGrant { revoked: true, ..signed.clone() }
+    assert((try verify_signed_cloud_grant(mut_rev, pk_b64u.clone(), 1_700_000_100)).is_err())
+
+    // 7. Reconciles directly into SeatRegistry and revokes non-listed device
+    let reg = SeatRegistry.new("ray@studio.dev", "ws-notes", "pro", ["cloud_sync"], 2u64)
+    let _ = reg.admit_device("pk-mac", "Mac", .Ed25519, 1_700_000_000_000u64)?
+    let _ = reg.admit_device("pk-old", "Old", .Ed25519, 1_700_000_000_100u64)?
+    let new_epoch = reg.reconcile_cloud_grant(grant)
+    assert(new_epoch == 2u64)
+    assert(reg.is_seated("pk-mac"))
+    assert(reg.is_revoked("pk-old"))
 }

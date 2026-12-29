@@ -1,0 +1,15 @@
+/// sync.http_api — Native Blood built-in http (source: .Blood) adapter for verx-sync blind-cloud relay & entitlement reconciliation.
+Package {
+    name: "sync.http_api"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.entitle" }
+        Dep { name: "sync.issuer" }
+        Dep { name: "sync.gateway" }
+        Dep { name: "sync.sqlite", caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

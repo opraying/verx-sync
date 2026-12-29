@@ -27,6 +27,7 @@ Local-first E2EE CRDT sync, host-delegated transport, shallow snapshot compactio
 | `sync.transport.ws` | `pkg/transport_ws` | `.Net` | Lightweight RFC 6455 WebSocket + HTTP/1.1 Upgrade client/server over `std.sys.Net` |
 | `sync.transport.bquic` | `pkg/transport_bquic` | `.Net, .Clock` (FFI) | Native QUIC v1 + OpenSSL TLS 1.3 (RFC 7250 Ed25519 raw-key) `Link` layer |
 | `sync.relay` | `pkg/relay` | `.Net, .Scheduler` | Blind E2EE WebSocket relay + catch-up server wired through `sync.gateway.RelayAuthMiddleware` with sender-spoof prevention |
+| `sync.http_api` | `pkg/http_api` | `http`, `bsqlite` | Native Blood `http.App` (`SyncRelayApp`) exposing `/sync/v1/{healthz,push,pull,seats,entitlement/reconcile}` on route IDs `200..205` (with `register_routes_without_healthz` for `verx/server/serving`) |
 
 ### Commercial Seat Licensing & Edge Enforcement
 | Package | Path | Caps | Description |
@@ -34,7 +35,7 @@ Local-first E2EE CRDT sync, host-delegated transport, shallow snapshot compactio
 | `sync.license` | `pkg/license` | `[]` | Ed25519 signed offline license & device capability tokens |
 | `sync.entitle` | `pkg/entitle` | `[]` | Canonical `Lease` (`Ed25519` default, `P256` Secure Enclave tag), multi-`issuer_kid` verification, offline grace state machine, monotonic `ClockGuard` |
 | `sync.policy` | `pkg/policy` | `[]` | Local `SyncPolicy` hooks (`before_sync`, `before_push`, `before_pull`, `feature`, `accept_peer`) |
-| `sync.issuer` | `pkg/issuer` | `[]` | Unified `EntitlementIssuer` (license code / email session / StoreKit 2 JWS hook), persistent 2-seat `SeatRegistry` with swap quota & cooldown, and **`CloudEntitlementGrant` reconciliation** with `opraying/verx-cloud` (immediate seat sync & revocation propagation) |
+| `sync.issuer` | `pkg/issuer` | `[]` | Unified `EntitlementIssuer` (license code / email session / StoreKit 2 JWS hook), persistent 2-seat `SeatRegistry` with swap quota & cooldown, and **`SignedCloudGrant` Ed25519 offline verifier (`verify_signed_cloud_grant`) & `CloudEntitlementGrant` reconciliation** with `opraying/verx-cloud` (canonical `"sync_grant"` payload verification, expiry/grace checks, immediate seat sync & revocation propagation) |
 | `sync.gateway` | `pkg/gateway` | `[]` | `RelayAuthMiddleware` hard edge enforcement (signature, expiry, `seat_epoch`, revocation, active seat membership, sender identity verification) |
 
 ### Projection, UI & Verification
