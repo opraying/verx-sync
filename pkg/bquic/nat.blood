@@ -8,7 +8,7 @@ namespace bquic
 
 /// How often one address is asked in a round, and the time from the first to the second question. Both are iroh's.
 priv const QUESTIONS: u64 = 9
-priv const FIRST_PAUSE: u64 = bquic_recovery.INITIAL_RTT / 10
+priv const FIRST_PAUSE: u64 = bquic.recovery.INITIAL_RTT / 10
 priv const LONGEST_PAUSE: u64 = 2_000_000_000
 /// Questions we remember, in case the peer makes us send ever more.
 priv const ASKED_MOST: u64 = 1_024
@@ -85,7 +85,7 @@ fn Nat.on_answer(mut n: Nat, data: u64, here: std.sys.SocketAddr, there: std.sys
 }
 
 /// A question for `addr`. Gives what the answer has to say.
-fn Nat.ask(mut n: Nat, addr: std.sys.SocketAddr) -> u64 needs { bquic_native.Native } {
+fn Nat.ask(mut n: Nat, addr: std.sys.SocketAddr) -> u64 needs { bquic.native.Native } {
     let data = std.bytes.load_u64_le(random16(), 0)
     if n.asked.len() < ASKED_MOST { n.asked.push(Asked { data, addr }) }
     data
@@ -155,7 +155,7 @@ pub fn Connection.seen_at(c: Connection) -> Option<std.sys.SocketAddr> { c.ways[
 fn Connection.tells(c: Connection) -> bool { c.config.send_observed && c.peer.address_role is .Some(.Receives | .Both) }
 
 /// Opens paths where there was an answer. What finds no number or id yet waits.
-fn Connection.open_found(mut c: Connection, now: u64) needs { bquic_native.Native } {
+fn Connection.open_found(mut c: Connection, now: u64) needs { bquic.native.Native } {
     for f in std.mem.replace(mut c.nat.found, []) {
         let known = false
         for w in c.ways { if w.stage == .Open && w.remote == f.remote && w.local == f.local { known = true } }

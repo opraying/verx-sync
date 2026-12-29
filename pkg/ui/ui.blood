@@ -1,10 +1,10 @@
-/// sync_ui — Thin Elm-style UI state adapter (zero closures, zero signals, caps: []).
+/// sync.ui — Thin Elm-style UI state adapter (zero closures, zero signals, caps: []).
 ///
-/// Registers named views/queries against `sync_state.ChangeEvent` key prefixes
+/// Registers named views/queries against `sync.state.ChangeEvent` key prefixes
 /// (e.g. "ui.", "todo:", "richtext", "tree:", "list:", "presence:") and drains
 /// local/remote CRDT events + `EphemeralStore` presence changes into a `SyncBatch`
 /// plus per-view `waits_key()` strings mirroring host `database.Live.waits()`.
-namespace sync_ui
+namespace sync.ui
 
 @derive(Eq, Show)
 pub struct ViewBinding {
@@ -84,7 +84,7 @@ priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
 /// Advances global and per-view revisions only for views actually affected.
 pub fn LiveAdapter.ingest(
     mut a: LiveAdapter,
-    events: Vec<sync_state.ChangeEvent>,
+    events: Vec<sync.state.ChangeEvent>,
     presence_changed: bool,
 ) -> SyncBatch {
     let has_local: bool = false
@@ -139,10 +139,10 @@ pub fn LiveAdapter.ingest(
 /// Convenience helper: drain `doc.drain_events()` and ingest directly.
 pub fn LiveAdapter.drain_doc(
     mut a: LiveAdapter,
-    mut doc: sync_state.StateDoc,
+    mut doc: sync.state.StateDoc,
     presence_changed: bool,
 ) -> SyncBatch {
-    let evs: Vec<sync_state.ChangeEvent> = doc.drain_events()
+    let evs: Vec<sync.state.ChangeEvent> = doc.drain_events()
     a.ingest(evs, presence_changed)
 }
 
@@ -192,13 +192,13 @@ pub fn LiveAdapter.all_waits_keys(a: LiveAdapter) -> Vec<str> {
 @derive(Eq, Show)
 enum DemoMsg {
     ToggleDark
-    RemoteSync(Vec<sync_state.StateOp>)
-    RemotePresence(Vec<sync_state.EphemeralEntry>)
+    RemoteSync(Vec<sync.state.StateOp>)
+    RemotePresence(Vec<sync.state.EphemeralEntry>)
 }
 
 struct DemoModel {
-    pub doc: sync_state.StateDoc
-    pub eph: sync_state.EphemeralStore
+    pub doc: sync.state.StateDoc
+    pub eph: sync.state.EphemeralStore
     pub live: LiveAdapter
     pub last_settings_key: str
     pub last_todos_key: str
@@ -254,8 +254,8 @@ test "elm_update_wants_view_loop_dirty_tracking_and_presence" {
     live.register("editor", ["richtext"], true)
 
     let m: DemoModel = DemoModel {
-        doc: sync_state.StateDoc.new("doc-ui", 1u32),
-        eph: sync_state.EphemeralStore.new(),
+        doc: sync.state.StateDoc.new("doc-ui", 1u32),
+        eph: sync.state.EphemeralStore.new(),
         live: live,
         last_settings_key: "",
         last_todos_key: "",
@@ -277,10 +277,10 @@ test "elm_update_wants_view_loop_dirty_tracking_and_presence" {
     assert(m.settings_renders == 2u64 && m.todos_renders == 1u64 && m.editor_renders == 1u64)
 
     // 2) Remote peer edits a todo record + richtext -> "todos" and "editor" dirty, "settings" untouched!
-    let peer: sync_state.StateDoc = sync_state.StateDoc.new("doc-ui", 2u32)
+    let peer: sync.state.StateDoc = sync.state.StateDoc.new("doc-ui", 2u32)
     peer.upsert_record("todo", "t1", "Ship M3", "open", 10i64, 100i64, "notes")
     let _ = peer.insert_text(0u64, "hello")
-    let remote_ops: Vec<sync_state.StateOp> = peer.missing_ops_for(m.doc.sv)
+    let remote_ops: Vec<sync.state.StateOp> = peer.missing_ops_for(m.doc.sv)
 
     let b2: SyncBatch = demo_update(mut m, .RemoteSync(remote_ops))
     assert(b2.has_remote && !b2.has_local)
@@ -289,7 +289,7 @@ test "elm_update_wants_view_loop_dirty_tracking_and_presence" {
     assert(m.settings_renders == 2u64 && m.todos_renders == 2u64 && m.editor_renders == 2u64)
 
     // 3) Remote EphemeralStore cursor/presence update -> ONLY "editor" (watch_presence = true) re-renders!
-    let peer_eph: sync_state.EphemeralStore = sync_state.EphemeralStore.new()
+    let peer_eph: sync.state.EphemeralStore = sync.state.EphemeralStore.new()
     let _ = peer_eph.set("peer-2", "cursor", "line:1,col:5", 5000u64)
     let b3: SyncBatch = demo_update(mut m, .RemotePresence(peer_eph.entries.clone()))
     assert(b3.presence_changed && b3.dirty_views.len() == 1u64 && b3.dirty_views[0] == "editor")

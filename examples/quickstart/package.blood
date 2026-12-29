@@ -1,14 +1,14 @@
-/// example_quickstart — Minimal in-memory tour of sync_state, sync_ui and sync_projection.
+/// example.quickstart — Minimal in-memory tour of sync.state, sync.ui and sync.projection.
 Package {
-    name: "example_quickstart"
+    name: "example.quickstart"
     version: "0.1.0"
-    entry: "example_quickstart.main"
+    entry: "example.quickstart.main"
     caps: [.Stdio]
     test_caps: [.Stdio]
     deps: [
-        Dep { name: "sync_core" }
-        Dep { name: "sync_state" }
-        Dep { name: "sync_ui" }
-        Dep { name: "sync_projection" }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.ui" }
+        Dep { name: "sync.projection" }
     ]
 }

@@ -1,6 +1,6 @@
-/// sync_state — Compact binary wire codec built on upstream `fibrine_sync` ("FIBW")
-/// and `fibrine_store` ("FIBR") columnar op-log encoding (caps: []).
-namespace sync_state
+/// sync.state — Compact binary wire codec built on upstream `fibrine.sync` ("FIBW")
+/// and `fibrine.store` ("FIBR") columnar op-log encoding (caps: []).
+namespace sync.state
 
 @derive(Copy, Eq, Show)
 pub enum WireCodecError {
@@ -8,8 +8,8 @@ pub enum WireCodecError {
     BadVersion
     Truncated
     UnknownTag(u8)
-    FibrineWire(fibrine_sync.WireError)
-    FibrineStore(fibrine_store.StoreError)
+    FibrineWire(fibrine.sync.WireError)
+    FibrineStore(fibrine.store.StoreError)
 }
 
 pub fn push_str_bin(mut b: std.bytes.Bytes, s: str) {
@@ -58,17 +58,17 @@ pub fn read_str_bin(bytes: [u8], mut pos: u64) -> str fails { WireCodecError } {
     std.bytes.to_str(out.view_of()) catch { _ => fail WireCodecError.Truncated }
 }
 
-priv fn push_wire_op_id(mut b: std.bytes.Bytes, id: sync_core.WireOpId) {
+priv fn push_wire_op_id(mut b: std.bytes.Bytes, id: sync.core.WireOpId) {
     b.push_u64_le(id.time)
     b.push_u32_le(id.agent)
     b.push_u64_le(id.seq)
 }
 
-priv fn read_wire_op_id(bytes: [u8], mut pos: u64) -> sync_core.WireOpId fails { WireCodecError } {
+priv fn read_wire_op_id(bytes: [u8], mut pos: u64) -> sync.core.WireOpId fails { WireCodecError } {
     let time: u64 = read_u64_bin(bytes, mut pos)?
     let agent: u32 = read_u32_bin(bytes, mut pos)?
     let seq: u64 = read_u64_bin(bytes, mut pos)?
-    sync_core.WireOpId { time: time, agent: agent, seq: seq }
+    sync.core.WireOpId { time: time, agent: agent, seq: seq }
 }
 
 priv fn push_dots(mut b: std.bytes.Bytes, dots: Vec<WireDot>) {
@@ -274,7 +274,7 @@ pub fn decode_payload_bin(bytes: [u8]) -> StatePayload fails { WireCodecError } 
             let wrapped_key_hex: str = read_str_bin(bytes, mut pos)?
             .SetBlobRef {
                 key: key,
-                blob: sync_blob.BlobRef {
+                blob: sync.blob.BlobRef {
                     sha256_hex: sha256_hex,
                     size_bytes: size_bytes,
                     mime: mime,
@@ -344,40 +344,40 @@ pub fn decode_payload_bin(bytes: [u8]) -> StatePayload fails { WireCodecError } 
         }
         14u8 => {
             let list_name: str = read_str_bin(bytes, mut pos)?
-            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let id: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
-            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let origin: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let token: u32 = read_u32_bin(bytes, mut pos)?
             let item_id: str = read_str_bin(bytes, mut pos)?
             .OrderInsert { list_name: list_name, id: id, has_origin: has_origin, origin: origin, token: token, item_id: item_id }
         }
         15u8 => {
             let list_name: str = read_str_bin(bytes, mut pos)?
-            let target: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let target: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             .OrderDelete { list_name: list_name, target: target }
         }
         16u8 => {
-            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let id: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
-            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let origin: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let ch: u32 = read_u32_bin(bytes, mut pos)?
             .TextInsert { id: id, has_origin: has_origin, origin: origin, ch: ch }
         }
         17u8 => {
-            let target: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let target: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             .TextDelete { target: target }
         }
         18u8 => {
-            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let id: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let kind: str = read_str_bin(bytes, mut pos)?
-            let start: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
-            let end: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let start: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let end: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             .RichMark { id: id, kind: kind, start: start, end: end }
         }
         19u8 => {
-            let id: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let id: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let has_origin: bool = read_u8_bin(bytes, mut pos)? != 0u8
-            let origin: sync_core.WireOpId = read_wire_op_id(bytes, mut pos)?
+            let origin: sync.core.WireOpId = read_wire_op_id(bytes, mut pos)?
             let ch: u32 = read_u32_bin(bytes, mut pos)?
             .TextRestore { id: id, has_origin: has_origin, origin: origin, ch: ch }
         }
@@ -411,24 +411,24 @@ pub fn decode_payload_bin(bytes: [u8]) -> StatePayload fails { WireCodecError } 
 }
 
 /// Encode a StateOp batch into a compact binary frame:
-/// `"VXSW" (4B) | v1 (1B) | doc_id (u32 len + utf8) | fibrine_sync "FIBW" SyncMessage bytes`.
+/// `"VXSW" (4B) | v1 (1B) | doc_id (u32 len + utf8) | fibrine.sync "FIBW" SyncMessage bytes`.
 pub fn encode_state_batch_binary(
     doc_id: str,
-    sv: sync_core.StateVector,
+    sv: sync.core.StateVector,
     ops: Vec<StateOp>,
 ) -> Vec<u8> {
-    let fib_sv: fibrine_sync.StateVector = fibrine_sync.StateVector.new()
+    let fib_sv: fibrine.sync.StateVector = fibrine.sync.StateVector.new()
     for e in sv.entries {
-        fibrine_sync.StateVector.observe(mut fib_sv, e.agent_id, e.max_seq)
+        fibrine.sync.StateVector.observe(mut fib_sv, e.agent_id, e.max_seq)
     }
-    let records: Vec<fibrine_sync.OpRecord> = Vec.new<fibrine_sync.OpRecord>()
+    let records: Vec<fibrine.sync.OpRecord> = Vec.new<fibrine.sync.OpRecord>()
     for op in ops {
-        records.push(fibrine_sync.OpRecord {
-            id: fibrine_core.OpId.new(op.agent_id, op.lamport_time, op.seq),
+        records.push(fibrine.sync.OpRecord {
+            id: fibrine.core.OpId.new(op.agent_id, op.lamport_time, op.seq),
             payload: encode_payload_bin(op.payload),
         })
     }
-    let fib_bytes: Vec<u8> = fibrine_sync.encode_sync_message(fibrine_sync.SyncMessage {
+    let fib_bytes: Vec<u8> = fibrine.sync.encode_sync_message(fibrine.sync.SyncMessage {
         from_state: fib_sv,
         ops: records,
     })
@@ -444,7 +444,7 @@ pub fn encode_state_batch_binary(
 }
 
 /// Decode a compact binary StateOp batch frame.
-pub fn decode_state_batch_binary(bytes: [u8]) -> (str, sync_core.StateVector, Vec<StateOp>) fails { WireCodecError } {
+pub fn decode_state_batch_binary(bytes: [u8]) -> (str, sync.core.StateVector, Vec<StateOp>) fails { WireCodecError } {
     if bytes.len() < 9u64 { fail WireCodecError.Truncated }
     if bytes[0] != 0x56u8 || bytes[1] != 0x58u8 || bytes[2] != 0x53u8 || bytes[3] != 0x57u8 {
         fail WireCodecError.BadMagic
@@ -452,10 +452,10 @@ pub fn decode_state_batch_binary(bytes: [u8]) -> (str, sync_core.StateVector, Ve
     if bytes[4] != 1u8 { fail WireCodecError.BadVersion }
     let pos: u64 = 5u64
     let doc_id: str = read_str_bin(bytes, mut pos)?
-    let msg: fibrine_sync.SyncMessage = fibrine_sync.decode_sync_message(bytes[pos..]) catch {
+    let msg: fibrine.sync.SyncMessage = fibrine.sync.decode_sync_message(bytes[pos..]) catch {
         e => fail WireCodecError.FibrineWire(e)
     }
-    let sv: sync_core.StateVector = sync_core.StateVector.new()
+    let sv: sync.core.StateVector = sync.core.StateVector.new()
     for c in msg.from_state.clocks {
         sv.observe(c.agent, c.seq)
     }
@@ -473,14 +473,14 @@ pub fn decode_state_batch_binary(bytes: [u8]) -> (str, sync_core.StateVector, Ve
     (doc_id, sv, ops)
 }
 
-/// Encode a StateDoc op log using upstream `fibrine_store` columnar SoA layout ("FIBR").
+/// Encode a StateDoc op log using upstream `fibrine.store` columnar SoA layout ("FIBR").
 pub fn encode_state_log_columnar(doc_id: str, ops: Vec<StateOp>) -> Vec<u8> {
-    let log: fibrine_sync.OpLog = fibrine_sync.OpLog.new()
+    let log: fibrine.sync.OpLog = fibrine.sync.OpLog.new()
     for op in ops {
-        let id: fibrine_core.OpId = fibrine_core.OpId.new(op.agent_id, op.lamport_time, op.seq)
-        fibrine_sync.OpLog.append(mut log, id, encode_payload_bin(op.payload))
+        let id: fibrine.core.OpId = fibrine.core.OpId.new(op.agent_id, op.lamport_time, op.seq)
+        fibrine.sync.OpLog.append(mut log, id, encode_payload_bin(op.payload))
     }
-    let fib_bytes: Vec<u8> = fibrine_store.encode_log(log)
+    let fib_bytes: Vec<u8> = fibrine.store.encode_log(log)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(0x56u8) // V
     out.push_byte(0x58u8) // X
@@ -501,7 +501,7 @@ pub fn decode_state_log_columnar(bytes: [u8]) -> (str, Vec<StateOp>) fails { Wir
     if bytes[4] != 1u8 { fail WireCodecError.BadVersion }
     let pos: u64 = 5u64
     let doc_id: str = read_str_bin(bytes, mut pos)?
-    let log: fibrine_sync.OpLog = fibrine_store.decode_log(bytes[pos..]) catch {
+    let log: fibrine.sync.OpLog = fibrine.store.decode_log(bytes[pos..]) catch {
         e => fail WireCodecError.FibrineStore(e)
     }
     let ops: Vec<StateOp> = Vec.new<StateOp>()

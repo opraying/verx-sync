@@ -1,11 +1,11 @@
-/// sync_projection — Plain-SQL DDL + parameterized DML generator from QueryIndex deltas (caps: []).
+/// sync.projection — Plain-SQL DDL + parameterized DML generator from QueryIndex deltas (caps: []).
 /// Shaped to drop straight into host `data/database` (`Changes`/`Live`) with zero ORM/codegen.
 Package {
-    name: "sync_projection"
+    name: "sync.projection"
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "sync_state" }
-        Dep { name: "sync_core" }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.core" }
     ]
 }

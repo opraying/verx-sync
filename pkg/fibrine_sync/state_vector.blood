@@ -1,8 +1,8 @@
-/// fibrine_sync — state vectors and the operation log.
+/// fibrine.sync — state vectors and the operation log.
 ///
 /// Every operation is `(agent, seq, payload)`. A state vector records, per agent, the greatest
 /// `seq` the holder has seen; the log holds the operations themselves, sorted by `(agent, seq)`.
-namespace fibrine_sync
+namespace fibrine.sync
 
 /// One agent's high-water mark: every operation with `seq <= seq` has been seen.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -65,14 +65,14 @@ pub fn StateVector.merge(a: StateVector, b: StateVector) -> StateVector {
 }
 
 /// Whether `id` is covered by the vector.
-pub fn StateVector.covers(sv: StateVector, id: fibrine_core.OpId) -> bool {
+pub fn StateVector.covers(sv: StateVector, id: fibrine.core.OpId) -> bool {
     id.seq <= StateVector.get(sv, id.agent)
 }
 
 /// One logged operation: its id and its opaque payload.
 @derive(Eq, Hash, Show)
 pub struct OpRecord {
-    pub id: fibrine_core.OpId
+    pub id: fibrine.core.OpId
     pub payload: Vec<u8>
 }
 
@@ -89,7 +89,7 @@ pub fn OpLog.new() -> OpLog {
 
 /// Order two operation ids by `(agent, seq)` — the log's canonical order, independent of OpId's
 /// Lamport-time ordering.
-priv fn opkey_cmp(a: fibrine_core.OpId, b: fibrine_core.OpId) -> std.Ordering {
+priv fn opkey_cmp(a: fibrine.core.OpId, b: fibrine.core.OpId) -> std.Ordering {
     let by_agent: std.Ordering = a.agent.cmp(b.agent)
     if by_agent != std.Ordering.Equal { return by_agent }
     a.seq.cmp(b.seq)
@@ -98,7 +98,7 @@ priv fn opkey_cmp(a: fibrine_core.OpId, b: fibrine_core.OpId) -> std.Ordering {
 /// Append an operation, keeping the log sorted by `(agent, seq)` and ignoring a duplicate id.
 /// Binary search for the first record whose key is `>= id`, reject an exact id duplicate in that
 /// equal-key run, then shift the tail right and place the record at the insertion point.
-pub fn OpLog.append(mut log: OpLog, id: fibrine_core.OpId, move payload: Vec<u8>) {
+pub fn OpLog.append(mut log: OpLog, id: fibrine.core.OpId, move payload: Vec<u8>) {
     let lo: u64 = 0u64
     let hi: u64 = log.ops.len()
     while lo < hi {
@@ -231,7 +231,7 @@ test "sync: oplog append and merge match the sorted reference (seeded random log
         s = sv_lcg(s)
         let agent: u32 = ((s >> 33u64) % 4u64).to_u32()
         let seq: u64 = (s >> 41u64) % 20u64
-        let id: fibrine_core.OpId = fibrine_core.OpId.new(agent, seq + 1u64, seq)
+        let id: fibrine.core.OpId = fibrine.core.OpId.new(agent, seq + 1u64, seq)
         let payload: Vec<u8> = std.bytes.of_str("op")
         if i % 2u64 == 0u64 {
             OpLog.append(mut a, id, payload)

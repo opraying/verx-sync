@@ -1,7 +1,7 @@
-/// sync_blob — Pure content-addressed E2EE blob core (caps: []).
+/// sync.blob — Pure content-addressed E2EE blob core (caps: []).
 /// Per-blob ChaCha20-Poly1305 AEAD encryption + SHA-256 integrity verification.
 Package {
-    name: "sync_blob"
+    name: "sync.blob"
     version: "0.1.0"
     caps: []
     deps: []

@@ -1,4 +1,4 @@
-/// fibrine_text — Fugue sequence: maximal non-interleaving collaborative text.
+/// fibrine.text — Fugue sequence: maximal non-interleaving collaborative text.
 ///
 /// Each character carries its left and right origins (the neighbours of the insertion point). The
 /// sequence is the in-order traversal of a tree derived from those origins:
@@ -14,14 +14,14 @@
 /// The tree and its traversal depend only on the set of nodes, so the canonical order is
 /// independent of arrival order — `merge` is commutative, idempotent and associative, and
 /// `fibrine.verify` proves it.
-namespace fibrine_text
+namespace fibrine.text
 
 /// One Fugue character node.
 @derive(Copy, Eq, Hash, Show)
 pub struct FugueChar {
-    pub id: fibrine_core.OpId
-    pub left: Option<fibrine_core.OpId>
-    pub right: Option<fibrine_core.OpId>
+    pub id: fibrine.core.OpId
+    pub left: Option<fibrine.core.OpId>
+    pub right: Option<fibrine.core.OpId>
     pub ch: u32
     pub deleted: bool
 }
@@ -29,8 +29,8 @@ pub struct FugueChar {
 /// One Fugue operation.
 @derive(Copy, Eq, Hash, Show)
 pub enum FugueOp {
-    Insert { id: fibrine_core.OpId, left: Option<fibrine_core.OpId>, right: Option<fibrine_core.OpId>, ch: u32 }
-    Delete { target: fibrine_core.OpId }
+    Insert { id: fibrine.core.OpId, left: Option<fibrine.core.OpId>, right: Option<fibrine.core.OpId>, ch: u32 }
+    Delete { target: fibrine.core.OpId }
 }
 
 /// A Fugue sequence, always in canonical order.
@@ -38,12 +38,12 @@ pub enum FugueOp {
 pub struct Fugue {
     pub chars: Vec<FugueChar>
     /// Ids deleted before their node arrived. Kept sorted; a node whose id is here is born dead.
-    pub tombstones: Vec<fibrine_core.OpId>
+    pub tombstones: Vec<fibrine.core.OpId>
 }
 
 /// An empty sequence.
 pub fn Fugue.new() -> Fugue {
-    Fugue { chars: Vec.new<FugueChar>(), tombstones: Vec.new<fibrine_core.OpId>() }
+    Fugue { chars: Vec.new<FugueChar>(), tombstones: Vec.new<fibrine.core.OpId>() }
 }
 
 /// An owned copy of `f` (all fields cloned).
@@ -52,7 +52,7 @@ pub fn Fugue.duplicate(f: Fugue) -> Fugue {
 }
 
 /// Whether `id` is in a tombstone list (kept sorted ascending).
-priv fn fugue_has_tombstone(tombstones: [fibrine_core.OpId], id: fibrine_core.OpId) -> bool {
+priv fn fugue_has_tombstone(tombstones: [fibrine.core.OpId], id: fibrine.core.OpId) -> bool {
     let lo: u64 = 0u64
     let hi: u64 = tombstones.len()
     while lo < hi {
@@ -67,14 +67,14 @@ priv fn fugue_has_tombstone(tombstones: [fibrine_core.OpId], id: fibrine_core.Op
 }
 
 /// Record a delete for `id`, sorted and deduplicated.
-priv fn fugue_add_tombstone(mut tombstones: Vec<fibrine_core.OpId>, id: fibrine_core.OpId) {
+priv fn fugue_add_tombstone(mut tombstones: Vec<fibrine.core.OpId>, id: fibrine.core.OpId) {
     if !tombstones.contains(id) {
         tombstones.push(id)
         tombstones.sort()
     }
 }
 
-priv fn fugue_index_of(nodes: [FugueChar], id: fibrine_core.OpId) -> Option<u64> {
+priv fn fugue_index_of(nodes: [FugueChar], id: fibrine.core.OpId) -> Option<u64> {
     for i in 0..nodes.len() {
         if nodes[i].id == id { return Option.Some(i) }
     }
@@ -82,7 +82,7 @@ priv fn fugue_index_of(nodes: [FugueChar], id: fibrine_core.OpId) -> Option<u64>
 }
 
 /// Index of `id` in `nodes` sorted by id descending. O(log n) for the canonical rebuild.
-priv fn fugue_find_desc(nodes: [FugueChar], id: fibrine_core.OpId) -> Option<u64> {
+priv fn fugue_find_desc(nodes: [FugueChar], id: fibrine.core.OpId) -> Option<u64> {
     let lo: u64 = 0u64
     let hi: u64 = nodes.len()
     while lo < hi {
@@ -98,7 +98,7 @@ priv fn fugue_find_desc(nodes: [FugueChar], id: fibrine_core.OpId) -> Option<u64
 
 /// Canonical order of a set of nodes: fold by id, derive the tree, traverse left children, node,
 /// right children — siblings by id descending.
-priv fn fugue_canonical(mut nodes: Vec<FugueChar>, tombstones: [fibrine_core.OpId]) -> Vec<FugueChar> {
+priv fn fugue_canonical(mut nodes: Vec<FugueChar>, tombstones: [fibrine.core.OpId]) -> Vec<FugueChar> {
     nodes.sort_by { a, b => b.id.cmp(a.id) }
     let uniq: Vec<FugueChar> = []
     for c in nodes {
@@ -199,7 +199,7 @@ priv fn fugue_insert_at(mut chars: Vec<FugueChar>, at: u64, c: FugueChar) {
 /// adding `c` re-parents that node). Anything else falls back to the canonical rebuild.
 pub fn Fugue.integrate(mut f: Fugue, c: FugueChar) {
     let n: u64 = f.chars.len()
-    let max_id: fibrine_core.OpId = if n > 0u64 { f.chars[0u64].id } else { c.id }
+    let max_id: fibrine.core.OpId = if n > 0u64 { f.chars[0u64].id } else { c.id }
     let l_idx: Option<u64> = Option.None
     let r_idx: Option<u64> = Option.None
     let referenced: bool = false
@@ -241,7 +241,7 @@ pub fn Fugue.integrate(mut f: Fugue, c: FugueChar) {
     }
     let nodes: Vec<FugueChar> = f.chars.clone()
     nodes.push(node)
-    let tombs: Vec<fibrine_core.OpId> = f.tombstones.clone()
+    let tombs: Vec<fibrine.core.OpId> = f.tombstones.clone()
     f.chars = fugue_canonical(mut nodes, tombs)
 }
 
@@ -263,7 +263,7 @@ pub fn Fugue.apply(mut f: Fugue, op: FugueOp) {
 pub fn Fugue.merge(a: Fugue, other: Fugue) -> Fugue {
     let nodes: Vec<FugueChar> = a.chars.clone()
     for c in other.chars { nodes.push(c) }
-    let tombs: Vec<fibrine_core.OpId> = []
+    let tombs: Vec<fibrine.core.OpId> = []
     for t in a.tombstones { fugue_add_tombstone(mut tombs, t) }
     for t in other.tombstones { fugue_add_tombstone(mut tombs, t) }
     Fugue { chars: fugue_canonical(mut nodes, tombs), tombstones: tombs }
@@ -310,19 +310,19 @@ pub fn Fugue.text(f: Fugue) -> str {
 @derive(Eq, Hash, Show)
 pub struct FugueReplica {
     pub agent: u32
-    pub clock: fibrine_core.Lamport
+    pub clock: fibrine.core.Lamport
     pub seq: u64
     pub fugue: Fugue
 }
 
 /// A fresh replica for `agent`.
 pub fn FugueReplica.new(agent: u32) -> FugueReplica {
-    FugueReplica { agent: agent, clock: fibrine_core.Lamport.new(), seq: 0u64, fugue: Fugue.new() }
+    FugueReplica { agent: agent, clock: fibrine.core.Lamport.new(), seq: 0u64, fugue: Fugue.new() }
 }
 
 /// The visible character ids, left to right.
-pub fn FugueReplica.visible_ids(r: FugueReplica) -> Vec<fibrine_core.OpId> {
-    let out: Vec<fibrine_core.OpId> = []
+pub fn FugueReplica.visible_ids(r: FugueReplica) -> Vec<fibrine.core.OpId> {
+    let out: Vec<fibrine.core.OpId> = []
     for c in r.fugue.chars {
         if !c.deleted { out.push(c.id) }
     }
@@ -336,8 +336,8 @@ pub fn FugueReplica.insert(mut r: FugueReplica, at: u64, text: str) -> Vec<Fugue
     let pos: u64 = if at > visible_n { visible_n } else { at }
     let left_idx: Option<u64> = if pos > 0u64 { Option.Some(pos - 1u64) } else { Option.None }
     let right_idx: Option<u64> = if pos < visible_n { Option.Some(pos) } else { Option.None }
-    let left0: Option<fibrine_core.OpId> = Option.None
-    let right0: Option<fibrine_core.OpId> = Option.None
+    let left0: Option<fibrine.core.OpId> = Option.None
+    let right0: Option<fibrine.core.OpId> = Option.None
     let seen: u64 = 0u64
     for c in r.fugue.chars {
         if !c.deleted {
@@ -346,14 +346,14 @@ pub fn FugueReplica.insert(mut r: FugueReplica, at: u64, text: str) -> Vec<Fugue
             seen += 1u64
         }
     }
-    let prev: Option<fibrine_core.OpId> = left0
+    let prev: Option<fibrine.core.OpId> = left0
     let anchor: Option<u64> = Option.None
     for cp: u32 in text.chars() {
-        r.clock = fibrine_core.Lamport.tick(mut r.clock)
+        r.clock = fibrine.core.Lamport.tick(mut r.clock)
         r.seq += 1u64
-        let id: fibrine_core.OpId = fibrine_core.OpId.new(r.agent, r.clock.time, r.seq)
-        let left: Option<fibrine_core.OpId> = prev
-        let right: Option<fibrine_core.OpId> = if prev == left0 { right0 } else { Option.None }
+        let id: fibrine.core.OpId = fibrine.core.OpId.new(r.agent, r.clock.time, r.seq)
+        let left: Option<fibrine.core.OpId> = prev
+        let right: Option<fibrine.core.OpId> = if prev == left0 { right0 } else { Option.None }
         ops.push(FugueOp.Insert { id: id, left: left, right: right, ch: cp })
         let node: FugueChar = FugueChar { id: id, left: left, right: right, ch: cp, deleted: false }
         match anchor {
@@ -401,11 +401,11 @@ pub fn FugueReplica.delete(mut r: FugueReplica, at: u64, count: u64) -> Vec<Fugu
 pub fn FugueReplica.apply_op(mut r: FugueReplica, op: FugueOp) {
     match op {
         FugueOp.Insert { id, .. } => {
-            r.clock = fibrine_core.Lamport.observe(mut r.clock, id.time)
+            r.clock = fibrine.core.Lamport.observe(mut r.clock, id.time)
             Fugue.apply(mut r.fugue, op)
         },
         FugueOp.Delete { target } => {
-            r.clock = fibrine_core.Lamport.observe(mut r.clock, target.time)
+            r.clock = fibrine.core.Lamport.observe(mut r.clock, target.time)
             Fugue.apply(mut r.fugue, op)
         },
     }
@@ -434,7 +434,7 @@ pub fn FugueReplica.len(r: FugueReplica) -> u64 {
 }
 
 /// Set the tombstone of one node (used by undo).
-pub fn Fugue.set_deleted(mut f: Fugue, id: fibrine_core.OpId, deleted: bool) {
+pub fn Fugue.set_deleted(mut f: Fugue, id: fibrine.core.OpId, deleted: bool) {
     match fugue_index_of(f.chars, id) {
         Option.Some(i) => { f.chars[i].deleted = deleted },
         Option.None => (),

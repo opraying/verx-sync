@@ -1,9 +1,9 @@
-/// fibrine_core — logical clocks and operation identity.
+/// fibrine.core — logical clocks and operation identity.
 ///
 /// Every operation in fibrine carries an [[OpId]]: the replica that made it, its Lamport time, and
 /// that replica's local sequence number. The triple is globally unique and totally ordered, which
 /// is what makes every merge below a pure function of its inputs.
-namespace fibrine_core
+namespace fibrine.core
 
 /// Globally unique identity of one operation.
 ///

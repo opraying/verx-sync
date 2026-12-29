@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 /// Every path has to carry this much (RFC 9000, section 14).
 pub const LEAST_PACKET: u64 = 1_200

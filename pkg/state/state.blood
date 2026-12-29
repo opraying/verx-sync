@@ -1,4 +1,4 @@
-namespace sync_state
+namespace sync.state
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ChangeSource {
@@ -55,7 +55,7 @@ pub struct RecordQuery {
 pub struct ProfileView {
     pub display_name: str
     pub email: str
-    pub avatar: Option<sync_blob.BlobRef>
+    pub avatar: Option<sync.blob.BlobRef>
     pub active_devices: Vec<str>
 }
 
@@ -70,7 +70,7 @@ pub enum StatePayload {
     SetBool { key: str, value: bool }
     SetStr { key: str, value: str }
     SetInt { key: str, value: i64 }
-    SetBlobRef { key: str, blob: sync_blob.BlobRef }
+    SetBlobRef { key: str, blob: sync.blob.BlobRef }
     OrSetAdd { set_name: str, elem: str, dot_agent: u32, dot_seq: u64 }
     OrSetRemove { set_name: str, elem: str, observed_dots: Vec<WireDot> }
     CounterInc { name: str, delta: u64 }
@@ -80,12 +80,12 @@ pub enum StatePayload {
     RecordSetBool { table: str, rec_id: str, field: str, value: bool }
     RecordTagAdd { table: str, rec_id: str, tag: str, dot_agent: u32, dot_seq: u64 }
     RecordTagRemove { table: str, rec_id: str, tag: str, observed_dots: Vec<WireDot> }
-    OrderInsert { list_name: str, id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, token: u32, item_id: str }
-    OrderDelete { list_name: str, target: sync_core.WireOpId }
-    TextInsert { id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, ch: u32 }
-    TextDelete { target: sync_core.WireOpId }
-    RichMark { id: sync_core.WireOpId, kind: str, start: sync_core.WireOpId, end: sync_core.WireOpId }
-    TextRestore { id: sync_core.WireOpId, has_origin: bool, origin: sync_core.WireOpId, ch: u32 }
+    OrderInsert { list_name: str, id: sync.core.WireOpId, has_origin: bool, origin: sync.core.WireOpId, token: u32, item_id: str }
+    OrderDelete { list_name: str, target: sync.core.WireOpId }
+    TextInsert { id: sync.core.WireOpId, has_origin: bool, origin: sync.core.WireOpId, ch: u32 }
+    TextDelete { target: sync.core.WireOpId }
+    RichMark { id: sync.core.WireOpId, kind: str, start: sync.core.WireOpId, end: sync.core.WireOpId }
+    TextRestore { id: sync.core.WireOpId, has_origin: bool, origin: sync.core.WireOpId, ch: u32 }
     ListUpsert { list_name: str, item_id: str, pos: str }
     ListMove { list_name: str, item_id: str, pos: str }
     ListDelete { list_name: str, item_id: str }
@@ -110,7 +110,7 @@ pub struct StateOpBatch {
 @derive(Eq, Show, std.Json)
 pub struct StateSnapshot {
     pub doc_id: str
-    pub sv: sync_core.StateVector
+    pub sv: sync.core.StateVector
     pub ops: Vec<StateOp>
 }
 
@@ -118,8 +118,8 @@ pub struct StateSnapshot {
 /// compacted away into a minimal state checkpoint.
 @derive(Eq, Show, std.Json)
 pub struct ShallowBoundary {
-    pub shallow_since_sv: sync_core.StateVector
-    pub frontier: Vec<sync_core.WireOpId>
+    pub shallow_since_sv: sync.core.StateVector
+    pub frontier: Vec<sync.core.WireOpId>
 }
 
 @derive(Eq, Show, std.Json)
@@ -137,14 +137,14 @@ pub enum ShallowApplyResult {
 
 /// RGA-backed ordered ID list (supports concurrent inserts and drag-and-drop moves).
 pub struct OrderedList {
-    pub rga: fibrine_text.Rga
+    pub rga: fibrine.text.Rga
     pub token_to_id: Map<u32, str>
     pub next_token: u32
 }
 
 pub fn OrderedList.new() -> OrderedList {
     OrderedList {
-        rga: fibrine_text.Rga.new(),
+        rga: fibrine.text.Rga.new(),
         token_to_id: Map.new<u32, str>(),
         next_token: 1u32,
     }
@@ -163,7 +163,7 @@ pub fn OrderedList.items(ol: OrderedList) -> Vec<str> {
     out
 }
 
-pub fn OrderedList.visible_op_id_at(ol: OrderedList, index: u64) -> Option<fibrine_core.OpId> {
+pub fn OrderedList.visible_op_id_at(ol: OrderedList, index: u64) -> Option<fibrine.core.OpId> {
     let seen: u64 = 0u64
     for ch in ol.rga.chars {
         if !ch.deleted {
@@ -176,7 +176,7 @@ pub fn OrderedList.visible_op_id_at(ol: OrderedList, index: u64) -> Option<fibri
     .None
 }
 
-pub fn OrderedList.find_op_id(ol: OrderedList, item_id: str) -> Option<fibrine_core.OpId> {
+pub fn OrderedList.find_op_id(ol: OrderedList, item_id: str) -> Option<fibrine.core.OpId> {
     for ch in ol.rga.chars {
         if !ch.deleted {
             match ol.token_to_id.lookup(ch.ch) {
@@ -255,21 +255,21 @@ pub struct StateDoc {
     pub agent_id: u32
     pub clock: u64
     pub next_seq: u64
-    pub sv: sync_core.StateVector
+    pub sv: sync.core.StateVector
     pub ops: Vec<StateOp>
-    pub map: fibrine_doc.DocMap
-    pub sets: Map<str, fibrine_core.OrSet<str>>
-    pub counters: Map<str, fibrine_core.PnCounter>
+    pub map: fibrine.doc.DocMap
+    pub sets: Map<str, fibrine.core.OrSet<str>>
+    pub counters: Map<str, fibrine.core.PnCounter>
     pub orders: Map<str, OrderedList>
     pub movable_lists: Map<str, MovableList>
     pub trees: Map<str, MovableTree>
-    pub shallow_since_sv: sync_core.StateVector
-    pub shallow_frontier: Vec<sync_core.WireOpId>
-    pub rich: fibrine_richtext.RichText
-    pub undo: fibrine_undo.UndoStack
+    pub shallow_since_sv: sync.core.StateVector
+    pub shallow_frontier: Vec<sync.core.WireOpId>
+    pub rich: fibrine.richtext.RichText
+    pub undo: fibrine.undo.UndoStack
     pub index: QueryIndex
     pub events: Vec<ChangeEvent>
-    pub blobs: Vec<sync_blob.BlobRef>
+    pub blobs: Vec<sync.blob.BlobRef>
 }
 
 pub fn StateDoc.new(doc_id: str, agent_id: u32) -> StateDoc {
@@ -278,21 +278,21 @@ pub fn StateDoc.new(doc_id: str, agent_id: u32) -> StateDoc {
         agent_id: agent_id,
         clock: 0u64,
         next_seq: 0u64,
-        sv: sync_core.StateVector.new(),
+        sv: sync.core.StateVector.new(),
         ops: Vec.new<StateOp>(),
-        map: fibrine_doc.DocMap.new(),
-        sets: Map.new<str, fibrine_core.OrSet<str>>(),
-        counters: Map.new<str, fibrine_core.PnCounter>(),
+        map: fibrine.doc.DocMap.new(),
+        sets: Map.new<str, fibrine.core.OrSet<str>>(),
+        counters: Map.new<str, fibrine.core.PnCounter>(),
         orders: Map.new<str, OrderedList>(),
         movable_lists: Map.new<str, MovableList>(),
         trees: Map.new<str, MovableTree>(),
-        shallow_since_sv: sync_core.StateVector.new(),
-        shallow_frontier: Vec.new<sync_core.WireOpId>(),
-        rich: fibrine_richtext.RichText.new_agent(agent_id),
-        undo: fibrine_undo.UndoStack.new(),
+        shallow_since_sv: sync.core.StateVector.new(),
+        shallow_frontier: Vec.new<sync.core.WireOpId>(),
+        rich: fibrine.richtext.RichText.new_agent(agent_id),
+        undo: fibrine.undo.UndoStack.new(),
         index: QueryIndex.new(),
         events: Vec.new<ChangeEvent>(),
-        blobs: Vec.new<sync_blob.BlobRef>(),
+        blobs: Vec.new<sync.blob.BlobRef>(),
     }
 }
 
@@ -311,7 +311,7 @@ priv fn StateDoc.has_op(d: StateDoc, agent_id: u32, seq: u64) -> bool {
     false
 }
 
-priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
+priv fn parse_mark(kind: str) -> fibrine.richtext.Mark {
     if kind == "bold" {
         return .Bold
     }
@@ -321,7 +321,7 @@ priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
     .Link { href: kind.clone() }
 }
 
-priv fn mark_name(m: fibrine_richtext.Mark) -> str {
+priv fn mark_name(m: fibrine.richtext.Mark) -> str {
     match m {
         .Bold => "bold",
         .Italic => "italic",
@@ -330,7 +330,7 @@ priv fn mark_name(m: fibrine_richtext.Mark) -> str {
     }
 }
 
-priv fn collect_observed_dots(s: fibrine_core.OrSet<str>, elem: str) -> Vec<WireDot> {
+priv fn collect_observed_dots(s: fibrine.core.OrSet<str>, elem: str) -> Vec<WireDot> {
     let out: Vec<WireDot> = Vec.new<WireDot>()
     for p in s.pairs {
         if p.elem == elem {
@@ -340,15 +340,15 @@ priv fn collect_observed_dots(s: fibrine_core.OrSet<str>, elem: str) -> Vec<Wire
     out
 }
 
-priv fn apply_orset_remove_dots(mut s: fibrine_core.OrSet<str>, elem: str, dots: Vec<WireDot>) {
-    // Build a minimal peer OrSet containing those tombstones and merge via fibrine_core.OrSet.merge
-    let tombed: fibrine_core.OrSet<str> = fibrine_core.OrSet.new<str>()
+priv fn apply_orset_remove_dots(mut s: fibrine.core.OrSet<str>, elem: str, dots: Vec<WireDot>) {
+    // Build a minimal peer OrSet containing those tombstones and merge via fibrine.core.OrSet.merge
+    let tombed: fibrine.core.OrSet<str> = fibrine.core.OrSet.new<str>()
     for wd in dots {
-        let d: fibrine_core.Dot = fibrine_core.Dot.new(wd.agent, wd.seq)
-        fibrine_core.OrSet.add(mut tombed, elem.clone(), d)
+        let d: fibrine.core.Dot = fibrine.core.Dot.new(wd.agent, wd.seq)
+        fibrine.core.OrSet.add(mut tombed, elem.clone(), d)
     }
-    fibrine_core.OrSet.remove(mut tombed, elem)
-    s = fibrine_core.OrSet.merge(s, tombed)
+    fibrine.core.OrSet.remove(mut tombed, elem)
+    s = fibrine.core.OrSet.merge(s, tombed)
 }
 
 priv fn rec_field_key(table: str, rec_id: str, field: str) -> str {
@@ -389,7 +389,7 @@ priv fn StateDoc.materialize_record(d: StateDoc, table: str, rec_id: str) -> Rec
     }
     let tname: str = rec_tag_set_name(table, rec_id)
     let tags: Vec<str> = match d.sets.lookup(tname) {
-        .Some(s) => fibrine_core.OrSet.elements(s),
+        .Some(s) => fibrine.core.OrSet.elements(s),
         .None => Vec.new<str>(),
     }
     Record {
@@ -412,7 +412,7 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
     if op.lamport_time > d.clock {
         d.clock = op.lamport_time
     }
-    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+    let stamp: fibrine.core.Stamp = fibrine.core.Stamp.new(op.lamport_time, op.agent_id)
     let ev_key: str = ""
     let ev_kind: str = ""
 
@@ -448,19 +448,19 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
             ev_kind = "blob.ref"
         }
         .OrSetAdd { set_name, elem, dot_agent, dot_seq } => {
-            let s: fibrine_core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
+            let s: fibrine.core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.OrSet.new<str>(),
+                .None => fibrine.core.OrSet.new<str>(),
             }
-            fibrine_core.OrSet.add(mut s, elem, fibrine_core.Dot.new(dot_agent, dot_seq))
+            fibrine.core.OrSet.add(mut s, elem, fibrine.core.Dot.new(dot_agent, dot_seq))
             d.sets.insert(set_name.clone(), move s)
             ev_key = set_name
             ev_kind = "set.add"
         }
         .OrSetRemove { set_name, elem, observed_dots } => {
-            let s: fibrine_core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
+            let s: fibrine.core.OrSet<str> = match d.sets.lookup(set_name.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.OrSet.new<str>(),
+                .None => fibrine.core.OrSet.new<str>(),
             }
             apply_orset_remove_dots(mut s, elem, observed_dots)
             d.sets.insert(set_name.clone(), move s)
@@ -468,21 +468,21 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
             ev_kind = "set.remove"
         }
         .CounterInc { name, delta } => {
-            let c: fibrine_core.PnCounter = match d.counters.lookup(name.clone()) {
+            let c: fibrine.core.PnCounter = match d.counters.lookup(name.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.PnCounter.new(),
+                .None => fibrine.core.PnCounter.new(),
             }
-            fibrine_core.PnCounter.inc(mut c, op.agent_id, delta)
+            fibrine.core.PnCounter.inc(mut c, op.agent_id, delta)
             d.counters.insert(name.clone(), move c)
             ev_key = name
             ev_kind = "counter.inc"
         }
         .CounterDec { name, delta } => {
-            let c: fibrine_core.PnCounter = match d.counters.lookup(name.clone()) {
+            let c: fibrine.core.PnCounter = match d.counters.lookup(name.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.PnCounter.new(),
+                .None => fibrine.core.PnCounter.new(),
             }
-            fibrine_core.PnCounter.dec(mut c, op.agent_id, delta)
+            fibrine.core.PnCounter.dec(mut c, op.agent_id, delta)
             d.counters.insert(name.clone(), move c)
             ev_key = name
             ev_kind = "counter.dec"
@@ -510,11 +510,11 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
         }
         .RecordTagAdd { table, rec_id, tag, dot_agent, dot_seq } => {
             let tname: str = rec_tag_set_name(table, rec_id)
-            let s: fibrine_core.OrSet<str> = match d.sets.lookup(tname.clone()) {
+            let s: fibrine.core.OrSet<str> = match d.sets.lookup(tname.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.OrSet.new<str>(),
+                .None => fibrine.core.OrSet.new<str>(),
             }
-            fibrine_core.OrSet.add(mut s, tag, fibrine_core.Dot.new(dot_agent, dot_seq))
+            fibrine.core.OrSet.add(mut s, tag, fibrine.core.Dot.new(dot_agent, dot_seq))
             d.sets.insert(move tname, move s)
             let rec: Record = d.materialize_record(table, rec_id)
             d.index.upsert(rec)
@@ -523,9 +523,9 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
         }
         .RecordTagRemove { table, rec_id, tag, observed_dots } => {
             let tname: str = rec_tag_set_name(table, rec_id)
-            let s: fibrine_core.OrSet<str> = match d.sets.lookup(tname.clone()) {
+            let s: fibrine.core.OrSet<str> = match d.sets.lookup(tname.clone()) {
                 .Some(existing) => existing,
-                .None => fibrine_core.OrSet.new<str>(),
+                .None => fibrine.core.OrSet.new<str>(),
             }
             apply_orset_remove_dots(mut s, tag, observed_dots)
             d.sets.insert(move tname, move s)
@@ -539,8 +539,8 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
                 .Some(existing) => existing,
                 .None => OrderedList.new(),
             }
-            let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
-            fibrine_text.Rga.apply(mut ol.rga, .Insert { id: id.to_core(), origin: orig, ch: token })
+            let orig: Option<fibrine.core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+            fibrine.text.Rga.apply(mut ol.rga, .Insert { id: id.to_core(), origin: orig, ch: token })
             ol.token_to_id.insert(token, item_id)
             if token >= ol.next_token {
                 ol.next_token = token + 1u32
@@ -554,24 +554,24 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
                 .Some(existing) => existing,
                 .None => OrderedList.new(),
             }
-            fibrine_text.Rga.apply(mut ol.rga, .Delete { target: target.to_core() })
+            fibrine.text.Rga.apply(mut ol.rga, .Delete { target: target.to_core() })
             d.orders.insert(list_name.clone(), move ol)
             ev_key = list_name
             ev_kind = "order.delete"
         }
         .TextInsert { id, has_origin, origin, ch } => {
-            let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
-            fibrine_richtext.RichText.apply_op(mut d.rich, .Insert { id: id.to_core(), origin: orig, ch: ch })
+            let orig: Option<fibrine.core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+            fibrine.richtext.RichText.apply_op(mut d.rich, .Insert { id: id.to_core(), origin: orig, ch: ch })
             ev_key = "richtext"
             ev_kind = "text.insert"
         }
         .TextDelete { target } => {
-            fibrine_richtext.RichText.apply_op(mut d.rich, .Delete { target: target.to_core() })
+            fibrine.richtext.RichText.apply_op(mut d.rich, .Delete { target: target.to_core() })
             ev_key = "richtext"
             ev_kind = "text.delete"
         }
         .RichMark { id, kind, start, end } => {
-            fibrine_richtext.RichText.apply_mark(mut d.rich, fibrine_richtext.MarkOp {
+            fibrine.richtext.RichText.apply_mark(mut d.rich, fibrine.richtext.MarkOp {
                 id: id.to_core(),
                 mark: parse_mark(kind),
                 start: start.to_core(),
@@ -582,23 +582,23 @@ priv fn StateDoc.apply_op_internal(mut d: StateDoc, op: StateOp, source: ChangeS
             ev_kind = "text.mark"
         }
         .TextRestore { id, has_origin, origin, ch } => {
-            let core_id: fibrine_core.OpId = id.to_core()
+            let core_id: fibrine.core.OpId = id.to_core()
             // Drop from tombstones so a stale delete cannot resurrect
-            let kept_tombs: Vec<fibrine_core.OpId> = Vec.new<fibrine_core.OpId>()
+            let kept_tombs: Vec<fibrine.core.OpId> = Vec.new<fibrine.core.OpId>()
             for t in d.rich.rga.tombstones {
                 if t != core_id {
                     kept_tombs.push(t)
                 }
             }
             d.rich.rga.tombstones = kept_tombs
-            let found_idx: Option<u64> = fibrine_text.Rga.position(d.rich.rga, core_id)
+            let found_idx: Option<u64> = fibrine.text.Rga.position(d.rich.rga, core_id)
             match found_idx {
                 .Some(idx) => {
                     d.rich.rga.chars[idx].deleted = false
                 }
                 .None => {
-                    let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
-                    fibrine_richtext.RichText.apply_op(mut d.rich, .Insert { id: core_id, origin: orig, ch: ch })
+                    let orig: Option<fibrine.core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                    fibrine.richtext.RichText.apply_op(mut d.rich, .Insert { id: core_id, origin: orig, ch: ch })
                 }
             }
             ev_key = "richtext"
@@ -678,7 +678,7 @@ priv fn StateDoc.emit_local(mut d: StateDoc, payload: StatePayload) -> StateOp {
     op
 }
 
-// ===== 1. Typed Settings & Toggles (LWW registers on fibrine_doc.DocMap) =====
+// ===== 1. Typed Settings & Toggles (LWW registers on fibrine.doc.DocMap) =====
 
 pub fn StateDoc.set_bool(mut d: StateDoc, key: str, value: bool) -> StateOp {
     d.emit_local(.SetBool { key: key.clone(), value: value })
@@ -716,15 +716,15 @@ pub fn StateDoc.get_i64(d: StateDoc, key: str, default_val: i64) -> i64 {
     }
 }
 
-pub fn StateDoc.set_blob(mut d: StateDoc, key: str, blob: sync_blob.BlobRef) -> StateOp {
+pub fn StateDoc.set_blob(mut d: StateDoc, key: str, blob: sync.blob.BlobRef) -> StateOp {
     d.emit_local(.SetBlobRef { key: key.clone(), blob: blob.clone() })
 }
 
-pub fn StateDoc.get_blob(d: StateDoc, key: str) -> Option<sync_blob.BlobRef> {
+pub fn StateDoc.get_blob(d: StateDoc, key: str) -> Option<sync.blob.BlobRef> {
     match d.map.get_str(key) {
         .Some(encoded) => {
-            let decoded: Option<sync_blob.BlobRef> = try {
-                .Some(std.json.decode<sync_blob.BlobRef>(encoded)?)
+            let decoded: Option<sync.blob.BlobRef> = try {
+                .Some(std.json.decode<sync.blob.BlobRef>(encoded)?)
             } catch {
                 _ => .None
             }
@@ -741,16 +741,16 @@ pub fn StateDoc.set_profile(mut d: StateDoc, display_name: str, email: str) {
     let _ = d.set_str("profile.email", email)
 }
 
-pub fn StateDoc.set_avatar(mut d: StateDoc, avatar: sync_blob.BlobRef) -> StateOp {
+pub fn StateDoc.set_avatar(mut d: StateDoc, avatar: sync.blob.BlobRef) -> StateOp {
     d.set_blob("profile.avatar", avatar)
 }
 
 pub fn StateDoc.register_device(
     mut d: StateDoc,
-    mut seats: sync_license.SeatGuard,
+    mut seats: sync.license.SeatGuard,
     device_pubkey_hex: str,
     now_ms: u64,
-) -> StateOp fails { sync_license.LicenseError } {
+) -> StateOp fails { sync.license.LicenseError } {
     seats.admit(device_pubkey_hex.clone(), now_ms)?
     d.tag_add("profile.devices", device_pubkey_hex)
 }
@@ -798,14 +798,14 @@ pub fn StateDoc.tag_remove(mut d: StateDoc, set_name: str, elem: str) -> StateOp
 
 pub fn StateDoc.tag_contains(d: StateDoc, set_name: str, elem: str) -> bool {
     match d.sets.lookup(set_name) {
-        .Some(s) => fibrine_core.OrSet.contains(s, elem),
+        .Some(s) => fibrine.core.OrSet.contains(s, elem),
         .None => false,
     }
 }
 
 pub fn StateDoc.tags(d: StateDoc, set_name: str) -> Vec<str> {
     match d.sets.lookup(set_name) {
-        .Some(s) => fibrine_core.OrSet.elements(s),
+        .Some(s) => fibrine.core.OrSet.elements(s),
         .None => Vec.new<str>(),
     }
 }
@@ -820,7 +820,7 @@ pub fn StateDoc.counter_dec(mut d: StateDoc, name: str, delta: u64) -> StateOp {
 
 pub fn StateDoc.counter_value(d: StateDoc, name: str) -> i64 {
     match d.counters.lookup(name) {
-        .Some(c) => fibrine_core.PnCounter.value(c),
+        .Some(c) => fibrine.core.PnCounter.value(c),
         .None => 0i64,
     }
 }
@@ -1050,19 +1050,19 @@ pub fn StateDoc.query_records(d: StateDoc, q: RecordQuery) -> Vec<Record> {
     matched
 }
 
-// ===== 5. Rich Text + Local-Aware Undo (fibrine_richtext + fibrine_undo) =====
+// ===== 5. Rich Text + Local-Aware Undo (fibrine.richtext + fibrine.undo) =====
 
 pub fn StateDoc.insert_text(mut d: StateDoc, pos: u64, text: str) -> Vec<StateOp> {
-    let raw_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.insert(mut d.rich, pos, text)
-    fibrine_undo.UndoStack.record_rga_insert(mut d.undo, raw_ops.clone())
+    let raw_ops: Vec<fibrine.text.TextOp> = fibrine.richtext.RichText.insert(mut d.rich, pos, text)
+    fibrine.undo.UndoStack.record_rga_insert(mut d.undo, raw_ops.clone())
     let emitted: Vec<StateOp> = Vec.new<StateOp>()
     for rop in raw_ops {
         match rop {
             .Insert { id, origin, ch } => {
                 let (seq, t) = d.next_stamp()
                 let (has_orig, wire_orig) = match origin {
-                    .Some(o) => (true, sync_core.WireOpId.from_core(o)),
-                    .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+                    .Some(o) => (true, sync.core.WireOpId.from_core(o)),
+                    .None => (false, sync.core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
                 }
                 let sop: StateOp = StateOp {
                     agent_id: d.agent_id,
@@ -1070,7 +1070,7 @@ pub fn StateDoc.insert_text(mut d: StateDoc, pos: u64, text: str) -> Vec<StateOp
                     lamport_time: t,
                     doc_id: d.doc_id.clone(),
                     payload: .TextInsert {
-                        id: sync_core.WireOpId.from_core(id),
+                        id: sync.core.WireOpId.from_core(id),
                         has_origin: has_orig,
                         origin: wire_orig,
                         ch: ch,
@@ -1093,10 +1093,10 @@ pub fn StateDoc.insert_text(mut d: StateDoc, pos: u64, text: str) -> Vec<StateOp
     emitted
 }
 
-pub fn StateDoc.mark_text(mut d: StateDoc, start_pos: u64, end_pos: u64, mark: fibrine_richtext.Mark) -> Option<StateOp> {
+pub fn StateDoc.mark_text(mut d: StateDoc, start_pos: u64, end_pos: u64, mark: fibrine.richtext.Mark) -> Option<StateOp> {
     let (mseq, mt) = d.next_stamp()
-    let mstamp: fibrine_core.Stamp = fibrine_core.Stamp.new(mt, d.agent_id)
-    let maybe_op: Option<fibrine_richtext.MarkOp> = fibrine_richtext.RichText.mark(mut d.rich, start_pos, end_pos, mark.clone(), mstamp)
+    let mstamp: fibrine.core.Stamp = fibrine.core.Stamp.new(mt, d.agent_id)
+    let maybe_op: Option<fibrine.richtext.MarkOp> = fibrine.richtext.RichText.mark(mut d.rich, start_pos, end_pos, mark.clone(), mstamp)
     match maybe_op {
         .Some(mop) => {
             let seq: u64 = mseq
@@ -1107,10 +1107,10 @@ pub fn StateDoc.mark_text(mut d: StateDoc, start_pos: u64, end_pos: u64, mark: f
                 lamport_time: t,
                 doc_id: d.doc_id.clone(),
                 payload: .RichMark {
-                    id: sync_core.WireOpId.from_core(mop.id),
+                    id: sync.core.WireOpId.from_core(mop.id),
                     kind: mark_name(mark),
-                    start: sync_core.WireOpId.from_core(mop.start),
-                    end: sync_core.WireOpId.from_core(mop.end),
+                    start: sync.core.WireOpId.from_core(mop.start),
+                    end: sync.core.WireOpId.from_core(mop.end),
                 },
             }
             d.sv.observe(sop.agent_id, sop.seq)
@@ -1129,8 +1129,8 @@ pub fn StateDoc.mark_text(mut d: StateDoc, start_pos: u64, end_pos: u64, mark: f
 }
 
 pub fn StateDoc.delete_text(mut d: StateDoc, pos: u64, count: u64) -> Vec<StateOp> {
-    let raw_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.delete(mut d.rich, pos, count)
-    fibrine_undo.UndoStack.record_rga_delete(mut d.undo, raw_ops.clone())
+    let raw_ops: Vec<fibrine.text.TextOp> = fibrine.richtext.RichText.delete(mut d.rich, pos, count)
+    fibrine.undo.UndoStack.record_rga_delete(mut d.undo, raw_ops.clone())
     let emitted: Vec<StateOp> = Vec.new<StateOp>()
     for rop in raw_ops {
         match rop {
@@ -1141,7 +1141,7 @@ pub fn StateDoc.delete_text(mut d: StateDoc, pos: u64, count: u64) -> Vec<StateO
                     seq: seq,
                     lamport_time: t,
                     doc_id: d.doc_id.clone(),
-                    payload: .TextDelete { target: sync_core.WireOpId.from_core(target) },
+                    payload: .TextDelete { target: sync.core.WireOpId.from_core(target) },
                 }
                 d.sv.observe(sop.agent_id, sop.seq)
                 d.events.push(ChangeEvent {
@@ -1160,29 +1160,29 @@ pub fn StateDoc.delete_text(mut d: StateDoc, pos: u64, count: u64) -> Vec<StateO
     emitted
 }
 
-priv fn StateDoc.emit_undo_redo_ops(mut d: StateDoc, touched: Vec<fibrine_core.OpId>, ev_kind: str) -> Vec<StateOp> {
+priv fn StateDoc.emit_undo_redo_ops(mut d: StateDoc, touched: Vec<fibrine.core.OpId>, ev_kind: str) -> Vec<StateOp> {
     let emitted: Vec<StateOp> = Vec.new<StateOp>()
     for id in touched {
         let (seq, t) = d.next_stamp()
-        let payload: StatePayload = match fibrine_text.Rga.position(d.rich.rga, id) {
+        let payload: StatePayload = match fibrine.text.Rga.position(d.rich.rga, id) {
             .Some(idx) => {
-                let node: fibrine_text.RgaChar = d.rich.rga.chars[idx]
+                let node: fibrine.text.RgaChar = d.rich.rga.chars[idx]
                 if node.deleted {
-                    .TextDelete { target: sync_core.WireOpId.from_core(id) }
+                    .TextDelete { target: sync.core.WireOpId.from_core(id) }
                 } else {
                     let (has_orig, wire_orig) = match node.origin {
-                        .Some(o) => (true, sync_core.WireOpId.from_core(o)),
-                        .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+                        .Some(o) => (true, sync.core.WireOpId.from_core(o)),
+                        .None => (false, sync.core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
                     }
                     .TextRestore {
-                        id: sync_core.WireOpId.from_core(node.id),
+                        id: sync.core.WireOpId.from_core(node.id),
                         has_origin: has_orig,
                         origin: wire_orig,
                         ch: node.ch,
                     }
                 }
             }
-            .None => .TextDelete { target: sync_core.WireOpId.from_core(id) },
+            .None => .TextDelete { target: sync.core.WireOpId.from_core(id) },
         }
         let sop: StateOp = StateOp {
             agent_id: d.agent_id,
@@ -1208,36 +1208,36 @@ priv fn StateDoc.emit_undo_redo_ops(mut d: StateDoc, touched: Vec<fibrine_core.O
 /// Local-aware undo: inverts ONLY this peer's most recent edit (never reverting remote peers).
 /// Emits TextDelete for tombstoned characters AND TextRestore for restored characters so remote peers converge!
 pub fn StateDoc.undo_local(mut d: StateDoc) -> Vec<StateOp> {
-    let rep: fibrine_text.TextReplica = fibrine_text.TextReplica {
+    let rep: fibrine.text.TextReplica = fibrine.text.TextReplica {
         agent: d.rich.agent,
         clock: d.rich.clock,
         seq: d.rich.seq,
         rga: d.rich.rga.clone(),
     }
-    let touched: Vec<fibrine_core.OpId> = fibrine_undo.UndoStack.undo(mut d.undo, mut rep)
+    let touched: Vec<fibrine.core.OpId> = fibrine.undo.UndoStack.undo(mut d.undo, mut rep)
     d.rich.rga = rep.rga
     d.emit_undo_redo_ops(touched, "text.undo")
 }
 
 /// Local-aware redo: re-applies this peer's most recently undone edit and emits proper remote sync ops.
 pub fn StateDoc.redo_local(mut d: StateDoc) -> Vec<StateOp> {
-    let rep: fibrine_text.TextReplica = fibrine_text.TextReplica {
+    let rep: fibrine.text.TextReplica = fibrine.text.TextReplica {
         agent: d.rich.agent,
         clock: d.rich.clock,
         seq: d.rich.seq,
         rga: d.rich.rga.clone(),
     }
-    let touched: Vec<fibrine_core.OpId> = fibrine_undo.UndoStack.redo(mut d.undo, mut rep)
+    let touched: Vec<fibrine.core.OpId> = fibrine.undo.UndoStack.redo(mut d.undo, mut rep)
     d.rich.rga = rep.rga
     d.emit_undo_redo_ops(touched, "text.redo")
 }
 
 pub fn StateDoc.plain_text(d: StateDoc) -> str {
-    fibrine_richtext.RichText.text(d.rich)
+    fibrine.richtext.RichText.text(d.rich)
 }
 
-pub fn StateDoc.mark_spans(d: StateDoc) -> Vec<fibrine_richtext.Span> {
-    fibrine_richtext.RichText.spans(d.rich)
+pub fn StateDoc.mark_spans(d: StateDoc) -> Vec<fibrine.richtext.Span> {
+    fibrine.richtext.RichText.spans(d.rich)
 }
 
 // ===== 6. Reactive Watch & Delta Sync & Snapshot =====
@@ -1260,7 +1260,7 @@ pub fn StateDoc.watch_prefix(mut d: StateDoc, prefix: str, on_event: (ChangeEven
     fired
 }
 
-pub fn StateDoc.missing_ops_for(d: StateDoc, remote_sv: sync_core.StateVector) -> Vec<StateOp> {
+pub fn StateDoc.missing_ops_for(d: StateDoc, remote_sv: sync.core.StateVector) -> Vec<StateOp> {
     let out: Vec<StateOp> = Vec.new<StateOp>()
     for op in d.ops {
         if op.seq > remote_sv.get(op.agent_id) {
@@ -1327,20 +1327,20 @@ priv fn StateDoc.rebuild_rich_text(mut d: StateDoc) {
         }
     }
     let ordered: Vec<StateOp> = sort_ops_canonical(text_ops)
-    let fresh: fibrine_richtext.RichText = fibrine_richtext.RichText.new()
+    let fresh: fibrine.richtext.RichText = fibrine.richtext.RichText.new()
     fresh.agent = d.agent_id
     for op in ordered {
-        let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+        let stamp: fibrine.core.Stamp = fibrine.core.Stamp.new(op.lamport_time, op.agent_id)
         match op.payload.clone() {
             .TextInsert { id, has_origin, origin, ch } => {
-                let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
-                fibrine_richtext.RichText.apply_op(mut fresh, .Insert { id: id.to_core(), origin: orig, ch: ch })
+                let orig: Option<fibrine.core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                fibrine.richtext.RichText.apply_op(mut fresh, .Insert { id: id.to_core(), origin: orig, ch: ch })
             }
             .TextDelete { target } => {
-                fibrine_richtext.RichText.apply_op(mut fresh, .Delete { target: target.to_core() })
+                fibrine.richtext.RichText.apply_op(mut fresh, .Delete { target: target.to_core() })
             }
             .RichMark { id, kind, start, end } => {
-                fibrine_richtext.RichText.apply_mark(mut fresh, fibrine_richtext.MarkOp {
+                fibrine.richtext.RichText.apply_mark(mut fresh, fibrine.richtext.MarkOp {
                     id: id.to_core(),
                     mark: parse_mark(kind),
                     start: start.to_core(),
@@ -1349,21 +1349,21 @@ priv fn StateDoc.rebuild_rich_text(mut d: StateDoc) {
                 })
             }
             .TextRestore { id, has_origin, origin, ch } => {
-                let core_id: fibrine_core.OpId = id.to_core()
-                let kept_tombs: Vec<fibrine_core.OpId> = Vec.new<fibrine_core.OpId>()
+                let core_id: fibrine.core.OpId = id.to_core()
+                let kept_tombs: Vec<fibrine.core.OpId> = Vec.new<fibrine.core.OpId>()
                 for t in fresh.rga.tombstones {
                     if t != core_id {
                         kept_tombs.push(t)
                     }
                 }
                 fresh.rga.tombstones = kept_tombs
-                match fibrine_text.Rga.position(fresh.rga, core_id) {
+                match fibrine.text.Rga.position(fresh.rga, core_id) {
                     .Some(idx) => {
                         fresh.rga.chars[idx].deleted = false
                     }
                     .None => {
-                        let orig: Option<fibrine_core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
-                        fibrine_richtext.RichText.apply_op(mut fresh, .Insert { id: core_id, origin: orig, ch: ch })
+                        let orig: Option<fibrine.core.OpId> = if has_origin { .Some(origin.to_core()) } else { .None }
+                        fibrine.richtext.RichText.apply_op(mut fresh, .Insert { id: core_id, origin: orig, ch: ch })
                     }
                 }
             }
@@ -1416,7 +1416,7 @@ pub fn StateDoc.from_snapshot(snap: StateSnapshot, agent_id: u32) -> StateDoc {
 /// state checkpoint (dropping superseded LWW edits, deleted records, tombstoned text chars,
 /// and redundant list/tree history) with a `ShallowBoundary` (`shallow_since_sv` + `frontier`).
 pub fn StateDoc.compact_shallow(d: StateDoc) -> ShallowSnapshot {
-    let frontier: Vec<sync_core.WireOpId> = Vec.new<sync_core.WireOpId>()
+    let frontier: Vec<sync.core.WireOpId> = Vec.new<sync.core.WireOpId>()
     for e in d.sv.entries {
         let best_time: u64 = 0u64
         for op in d.ops {
@@ -1424,7 +1424,7 @@ pub fn StateDoc.compact_shallow(d: StateDoc) -> ShallowSnapshot {
                 best_time = op.lamport_time
             }
         }
-        frontier.push(sync_core.WireOpId { time: best_time, agent: e.agent_id, seq: e.max_seq })
+        frontier.push(sync.core.WireOpId { time: best_time, agent: e.agent_id, seq: e.max_seq })
     }
 
     let ck: Vec<StateOp> = Vec.new<StateOp>()
@@ -1459,7 +1459,7 @@ pub fn StateDoc.compact_shallow(d: StateDoc) -> ShallowSnapshot {
         if !sname.starts_with("rectags:") {
             match d.sets.lookup(sname.clone()) {
                 .Some(orset) => {
-                    for elem in fibrine_core.OrSet.elements(orset) {
+                    for elem in fibrine.core.OrSet.elements(orset) {
                         synth_seq += 1u64
                         ck.push(StateOp {
                             agent_id: synth_agent,
@@ -1568,14 +1568,14 @@ pub fn StateDoc.compact_shallow(d: StateDoc) -> ShallowSnapshot {
     }
 
     // 7. Non-tombstoned RichText chars (re-chained cleanly, discarding all tombstones!)
-    let prev_id: Option<sync_core.WireOpId> = .None
+    let prev_id: Option<sync.core.WireOpId> = .None
     for ch in d.rich.rga.chars {
         if !ch.deleted {
             synth_seq += 1u64
-            let wid: sync_core.WireOpId = sync_core.WireOpId.from_core(ch.id)
+            let wid: sync.core.WireOpId = sync.core.WireOpId.from_core(ch.id)
             let (ho, orig) = match prev_id {
                 .Some(p) => (true, p),
-                .None => (false, sync_core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
+                .None => (false, sync.core.WireOpId { time: 0u64, agent: 0u32, seq: 0u64 }),
             }
             ck.push(StateOp {
                 agent_id: synth_agent,
@@ -1623,7 +1623,7 @@ pub fn StateDoc.from_shallow_snapshot(snap: ShallowSnapshot, agent_id: u32) -> S
 /// returns `.NeedsFreshSnapshot` instead of silently corrupting causality.
 pub fn StateDoc.apply_remote_with_boundary(
     mut d: StateDoc,
-    remote_base_sv: sync_core.StateVector,
+    remote_base_sv: sync.core.StateVector,
     ops: Vec<StateOp>,
 ) -> ShallowApplyResult {
     for req in d.shallow_since_sv.entries {
@@ -1711,7 +1711,7 @@ test "state_records_ordered_list_and_query_projection" {
     let a: StateDoc = StateDoc.new("tasks", 1u32)
     let b: StateDoc = StateDoc.new("tasks", 2u32)
 
-    a.upsert_record("todo", "t1", "Ship sync_state", "open", 10i64, 100i64, "core SDK")
+    a.upsert_record("todo", "t1", "Ship sync.state", "open", 10i64, 100i64, "core SDK")
     let _ = a.add_record_tag("todo", "t1", "release")
     a.upsert_record("todo", "t2", "Polish icons", "open", 3i64, 200i64, "design")
     let _ = a.add_record_tag("todo", "t2", "ui")
@@ -1794,8 +1794,8 @@ test "state_richtext_local_aware_undo" {
 test "state_profile_and_license_seat_guard" {
     let issuer: [u8; 32] = [0xA1u8; 32]
     let issuer_pub: [u8; 32] = std.crypto.ed25519_public(issuer)
-    let cert = sync_license.issue_cert(issuer, "ws-studio", 2u64, 2_000_000_000_000u64)
-    let seats = sync_license.SeatGuard.new(cert, issuer_pub)
+    let cert = sync.license.issue_cert(issuer, "ws-studio", 2u64, 2_000_000_000_000u64)
+    let seats = sync.license.SeatGuard.new(cert, issuer_pub)
     let d: StateDoc = StateDoc.new("profile", 1u32)
 
     d.set_profile("Ray", "ray@verx.dev")
@@ -1947,7 +1947,7 @@ test "state_binary_wire_codec_roundtrip_and_compactness" {
     assert(sv == a.sv)
     assert(ops == a.ops)
 
-    // Columnar fibrine_store ("FIBR") roundtrip
+    // Columnar fibrine.store ("FIBR") roundtrip
     let col: Vec<u8> = encode_state_log_columnar(a.doc_id, a.ops)
     let (cdoc, cops) = decode_state_log_columnar(col.view_of())?
     assert(cdoc == "wire-doc")
@@ -1974,7 +1974,7 @@ test "state_shallow_snapshot_compaction_and_boundary_check" {
     assert(reloaded.plain_text() == "Clean")
 
     // Stale peer with empty base SV -> rejected with NeedsFreshSnapshot
-    let stale_sv: sync_core.StateVector = sync_core.StateVector.new()
+    let stale_sv: sync.core.StateVector = sync.core.StateVector.new()
     let stale_res: ShallowApplyResult = reloaded.apply_remote_with_boundary(stale_sv, Vec.new<StateOp>())
     assert(stale_res == .NeedsFreshSnapshot)
 

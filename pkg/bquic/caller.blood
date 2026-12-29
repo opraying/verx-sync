@@ -5,7 +5,7 @@ pub const REFUSED: u64 = 0x02
 pub const INVALID_TOKEN: u64 = 0x0b
 pub const NO_PROTOCOL: u64 = 0x178
 
-priv struct Kept { bytes: std.bytes.Bytes, mark: bquic_recovery.Ecn }
+priv struct Kept { bytes: std.bytes.Bytes, mark: bquic.recovery.Ecn }
 
 /// Somebody who wants a connection, before there is one. It only holds what came: to ignore it, drop it.
 ///
@@ -17,11 +17,11 @@ pub struct Caller {
     priv local: std.sys.SocketAddr,
     priv remote: std.sys.SocketAddr,
     priv came: u64,
-    priv dcid: bquic_wire.ConnectionId,
-    priv scid: bquic_wire.ConnectionId,
+    priv dcid: bquic.wire.ConnectionId,
+    priv scid: bquic.wire.ConnectionId,
     priv token: std.bytes.Bytes,
     /// Where its very first packet went, if this one answers our Retry.
-    priv original: Option<bquic_wire.ConnectionId>,
+    priv original: Option<bquic.wire.ConnectionId>,
     priv proven: bool,
     priv crypto: Receiving,
     priv heard: std.bytes.Bytes,
@@ -30,7 +30,7 @@ pub struct Caller {
 
 /// Fails when `packet` is no client's first packet for QUIC version 1, or not as it was sent. `ecn` is its mark, as
 /// `Burst.ecn` gives it.
-pub fn Caller.new(packet: [u8], ecn: bquic_recovery.Ecn, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) -> Caller needs { bquic_native.Native } fails { Error } {
+pub fn Caller.new(packet: [u8], ecn: bquic.recovery.Ecn, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now_ns: u64) -> Caller needs { bquic.native.Native } fails { Error } {
     let h = first_packet(packet)?
     let token = std.bytes.Bytes.new()
     token.push_bytes(packet[h.token_at..h.token_at + h.token_len])
@@ -45,17 +45,17 @@ pub fn Caller.new(packet: [u8], ecn: bquic_recovery.Ecn, local: std.sys.SocketAd
 
 /// Keeps another datagram for the connection that may come: whatever goes to `dcid`, data sent early too. False: it is not kept,
 /// because it is not from this caller, or with it there would be more than `most_bytes`, as `size` counts.
-pub fn Caller.add(mut c: Caller, packet: [u8], ecn: bquic_recovery.Ecn, remote: std.sys.SocketAddr, most_bytes: u64) -> bool needs { bquic_native.Native } {
+pub fn Caller.add(mut c: Caller, packet: [u8], ecn: bquic.recovery.Ecn, remote: std.sys.SocketAddr, most_bytes: u64) -> bool needs { bquic.native.Native } {
     // Each byte lets us send three to the caller's address, so only what comes from there counts.
     if remote != c.remote || packet.len() + DATAGRAM_COST > std.u64.saturating_sub(most_bytes, c.size) { return false }
-    let .Ok(h) = try bquic_wire.parse_packet_header(packet, CID_LEN) else { return false }
+    let .Ok(h) = try bquic.wire.parse_packet_header(packet, CID_LEN) else { return false }
     if !(h.kind is .Initial | .ZeroRtt) || h.dcid != c.dcid || h.scid != c.scid { return false }
     if c.hello is .None { let _ = c.listen(packet) }
     c.keep(packet, ecn)
     true
 }
 
-priv fn Caller.keep(mut c: Caller, packet: [u8], mark: bquic_recovery.Ecn) {
+priv fn Caller.keep(mut c: Caller, packet: [u8], mark: bquic.recovery.Ecn) {
     let bytes = std.bytes.Bytes.with_capacity(packet.len())
     bytes.push_bytes(packet)
     c.packets.push(Kept { bytes: move bytes, mark })
@@ -64,11 +64,11 @@ priv fn Caller.keep(mut c: Caller, packet: [u8], mark: bquic_recovery.Ecn) {
 
 /// Reads on in the first message. Whether anything in the datagram could be opened.
 // note: the connection opens it once more. Some microseconds, and only for a caller's first packets.
-priv fn Caller.listen(mut c: Caller, datagram: [u8]) -> bool needs { bquic_native.Native } {
-    let (keys, head, plain) = (bquic_wire.Keys.initial(c.dcid, true), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+priv fn Caller.listen(mut c: Caller, datagram: [u8]) -> bool needs { bquic.native.Native } {
+    let (keys, head, plain) = (bquic.wire.Keys.initial(c.dcid, true), std.bytes.Bytes.new(), std.bytes.Bytes.new())
     let (at, opened): (u64, bool) = (0, false)
     while at < datagram.len() {
-        let .Ok(h) = try bquic_wire.parse_packet_header(datagram[at..datagram.len()], CID_LEN) else { break }
+        let .Ok(h) = try bquic.wire.parse_packet_header(datagram[at..datagram.len()], CID_LEN) else { break }
         let end = at + h.end
         if h.kind is .Initial && h.dcid == c.dcid && h.scid == c.scid {
             head.clear()
@@ -87,7 +87,7 @@ priv fn Caller.listen(mut c: Caller, datagram: [u8]) -> bool needs { bquic_nativ
 
 priv fn Caller.follow(mut c: Caller, plain: [u8]) fails { Violation } {
     let at: u64 = 0
-    while (bquic_wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
+    while (bquic.wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
         if f is .Crypto { offset, at: from, len } { let _ = c.crypto.on_data(offset, plain[from..from + len], false)? }
     }
     if c.hello is .Some(_) || c.crypto.read(mut c.heard, CRYPTO_ROOM) == 0 { return }
@@ -95,7 +95,7 @@ priv fn Caller.follow(mut c: Caller, plain: [u8]) fails { Violation } {
 }
 
 /// Where its packets go, until the connection has ids of its own.
-pub fn Caller.dcid(c: Caller) -> bquic_wire.ConnectionId { c.dcid }
+pub fn Caller.dcid(c: Caller) -> bquic.wire.ConnectionId { c.dcid }
 pub fn Caller.local_addr(c: Caller) -> std.sys.SocketAddr { c.local }
 pub fn Caller.remote_addr(c: Caller) -> std.sys.SocketAddr { c.remote }
 /// When the first packet came.
@@ -134,7 +134,7 @@ pub fn Caller.trust(mut c: Caller) { c.proven = true }
 /// Begins the connection and gives it all that came. `tls` and `transport` may depend on `hello`. Fails for a `transport` that
 /// cannot be. If the first message is broken, or offers no protocol of ours, the connection that comes is already closing: it
 /// has to tell the client so.
-pub fn Caller.accept(move c: Caller, tls: ServerTlsCtx, transport: TransportConfig, now_ns: u64) -> Connection needs { bquic_native.Native } fails { Error } {
+pub fn Caller.accept(move c: Caller, tls: ServerTlsCtx, transport: TransportConfig, now_ns: u64) -> Connection needs { bquic.native.Native } fails { Error } {
     let made = serve(tls, c.scid, c.dcid, c.original, c.proven, transport, c.local, c.remote, now_ns)?
     // First what brings the keys for the rest, of which a connection keeps little without them.
     for early in [false, true] {
@@ -147,10 +147,10 @@ pub fn Caller.accept(move c: Caller, tls: ServerTlsCtx, transport: TransportConf
 }
 
 /// Appends the packet that turns it away, and gives its length. It costs no memory. Should the client not get it, it asks again.
-pub fn Caller.refuse(c: Caller, mut out: std.bytes.Bytes, code: u64 = REFUSED) -> u64 needs { bquic_native.Native } {
-    let (start, frames, keys) = (out.len(), std.bytes.Bytes.new(), bquic_wire.Keys.initial(c.dcid, false))
-    bquic_wire.put_close(mut frames, code, 0, b"")
-    let _ = bquic_wire.put_long_header(mut out, .Initial, c.scid, random_cid(), b"", 0, 1)
+pub fn Caller.refuse(c: Caller, mut out: std.bytes.Bytes, code: u64 = REFUSED) -> u64 needs { bquic.native.Native } {
+    let (start, frames, keys) = (out.len(), std.bytes.Bytes.new(), bquic.wire.Keys.initial(c.dcid, false))
+    bquic.wire.put_close(mut frames, code, 0, b"")
+    let _ = bquic.wire.put_long_header(mut out, .Initial, c.scid, random_cid(), b"", 0, 1)
     keys.seal(0, 0, 1, start, frames.view_of(), b"", b"", mut out)
     keys.wipe()
     out.len() - start
@@ -158,10 +158,10 @@ pub fn Caller.refuse(c: Caller, mut out: std.bytes.Bytes, code: u64 = REFUSED) -
 
 /// Appends the Retry packet (RFC 9000, section 8.1.2), and gives its length. It costs no memory: a client that really is at
 /// `remote_addr` calls again, and `check` says so. Fails when it has been asked before. `wall_ns`: as for `check`.
-pub fn Caller.retry(c: Caller, rules: TokenRules, wall_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic_native.Native } fails { Error } {
+pub fn Caller.retry(c: Caller, rules: TokenRules, wall_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
     check_wall(wall_ns)?
     if c.original is .Some(_) { fail .InvalidState { detail: "this one answers a Retry already" } }
     let (start, token) = (out.len(), seal_token(rules.secret, RETRY, wall_ns, c.dcid, c.remote.text())?)
-    bquic_wire.put_retry(mut out, c.dcid, c.scid, random_cid(), token.view_of())
+    bquic.wire.put_retry(mut out, c.dcid, c.scid, random_cid(), token.view_of())
     out.len() - start
 }

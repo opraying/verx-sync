@@ -1,5 +1,5 @@
-/// sync_issuer — Unified Entitlement Issuer & 2-seat SeatRegistry (caps: []).
-namespace sync_issuer
+/// sync.issuer — Unified Entitlement Issuer & 2-seat SeatRegistry (caps: []).
+namespace sync.issuer
 
 pub const THIRTY_DAYS_MS: u64 = 2_592_000_000u64
 pub const ONE_DAY_MS: u64 = 86_400_000u64
@@ -9,7 +9,7 @@ pub const SEVEN_DAYS_MS: u64 = 604_800_000u64
 pub struct SeatRecord {
     pub device_pubkey: str
     pub device_name: str
-    pub device_key_alg: sync_entitle.DeviceKeyAlg
+    pub device_key_alg: sync.entitle.DeviceKeyAlg
     pub registered_at_ms: u64
     pub last_seen_ms: u64
 }
@@ -122,7 +122,7 @@ pub fn SeatRegistry.admit_device(
     mut r: SeatRegistry,
     device_pubkey: str,
     device_name: str,
-    alg: sync_entitle.DeviceKeyAlg,
+    alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
 ) -> u64 fails { IssueError } {
     if r.is_revoked(device_pubkey.clone()) {
@@ -184,7 +184,7 @@ pub fn SeatRegistry.swap_seat(
     remove_device_pubkey: str,
     new_device_pubkey: str,
     new_device_name: str,
-    new_alg: sync_entitle.DeviceKeyAlg,
+    new_alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
 ) -> u64 fails { IssueError } {
     if r.is_revoked(new_device_pubkey.clone()) {
@@ -267,9 +267,9 @@ priv fn EntitlementIssuer.mint_lease_for_account(
     account_id: str,
     device_pubkey: str,
     device_name: str,
-    alg: sync_entitle.DeviceKeyAlg,
+    alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
-) -> sync_entitle.Lease fails { IssueError } {
+) -> sync.entitle.Lease fails { IssueError } {
     let reg: SeatRegistry = match iss.registries.lookup(account_id.clone()) {
         .Some(r) => r,
         .None => fail IssueError.AccountNotFound(account_id.clone()),
@@ -277,7 +277,7 @@ priv fn EntitlementIssuer.mint_lease_for_account(
     let epoch: u64 = reg.admit_device(device_pubkey.clone(), device_name, alg, now_ms)?
     let lease_num: u64 = iss.next_lease_num
     iss.next_lease_num += 1u64
-    let raw: sync_entitle.Lease = sync_entitle.Lease {
+    let raw: sync.entitle.Lease = sync.entitle.Lease {
         v: 1u32,
         lease_id: "lease-${lease_num}",
         account_id: reg.account_id.clone(),
@@ -296,7 +296,7 @@ priv fn EntitlementIssuer.mint_lease_for_account(
         signature_hex: "",
     }
     iss.registries.insert(account_id.clone(), move reg)
-    sync_entitle.sign_lease(iss.issuer_seed, iss.issuer_kid, raw)
+    sync.entitle.sign_lease(iss.issuer_seed, iss.issuer_kid, raw)
 }
 
 /// Channel 1: Direct license code redemption.
@@ -305,9 +305,9 @@ pub fn EntitlementIssuer.redeem_license_code(
     code: str,
     device_pubkey: str,
     device_name: str,
-    alg: sync_entitle.DeviceKeyAlg,
+    alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
-) -> sync_entitle.Lease fails { IssueError } {
+) -> sync.entitle.Lease fails { IssueError } {
     let acct: str = match iss.license_codes.lookup(code.clone()) {
         .Some(a) => a,
         .None => fail IssueError.InvalidLicenseCode(code.clone()),
@@ -322,9 +322,9 @@ pub fn EntitlementIssuer.issue_from_email_session(
     session_token: str,
     device_pubkey: str,
     device_name: str,
-    alg: sync_entitle.DeviceKeyAlg,
+    alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
-) -> sync_entitle.Lease fails { IssueError } {
+) -> sync.entitle.Lease fails { IssueError } {
     let key: str = "${email}|${session_token}"
     let acct: str = match iss.email_sessions.lookup(key) {
         .Some(a) => a,
@@ -381,9 +381,9 @@ pub fn EntitlementIssuer.issue_from_storekit2_jws(
     verify_jws: (str) -> Option<StoreKit2Claims>,
     device_pubkey: str,
     device_name: str,
-    alg: sync_entitle.DeviceKeyAlg,
+    alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
-) -> sync_entitle.Lease fails { IssueError } {
+) -> sync.entitle.Lease fails { IssueError } {
     let claims: StoreKit2Claims = match verify_jws(jws_compact.clone()) {
         .Some(c) => c,
         .None => fail IssueError.InvalidStoreKitJws("JWS verification failed"),
@@ -401,9 +401,9 @@ pub fn EntitlementIssuer.swap_device_seat(
     remove_device_pubkey: str,
     new_device_pubkey: str,
     new_device_name: str,
-    new_alg: sync_entitle.DeviceKeyAlg,
+    new_alg: sync.entitle.DeviceKeyAlg,
     now_ms: u64,
-) -> sync_entitle.Lease fails { IssueError } {
+) -> sync.entitle.Lease fails { IssueError } {
     let reg: SeatRegistry = match iss.registries.lookup(account_id.clone()) {
         .Some(r) => r,
         .None => fail IssueError.AccountNotFound(account_id.clone()),
@@ -430,12 +430,12 @@ test "issuer_three_channels_2seat_limit_swap_quota_and_epoch_bump" {
     let t0: u64 = 1_766_900_000_000u64
 
     // Channel 1: Device #1 via license code
-    let l1: sync_entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", "pk-mac-1", "MacBook Pro", .Ed25519, t0)?
+    let l1: sync.entitle.Lease = iss.redeem_license_code("VERX-PRO-2026", "pk-mac-1", "MacBook Pro", .Ed25519, t0)?
     assert(l1.seat_epoch == 1u64)
     assert(l1.max_seats == 2u64)
 
     // Channel 2: Device #2 via email session
-    let l2: sync_entitle.Lease = iss.issue_from_email_session("ray@verx.dev", "sess-abc", "pk-ipad-2", "iPad Pro", .P256, t0 + 1000u64)?
+    let l2: sync.entitle.Lease = iss.issue_from_email_session("ray@verx.dev", "sess-abc", "pk-ipad-2", "iPad Pro", .P256, t0 + 1000u64)?
     assert(l2.seat_epoch == 1u64)
     assert(l2.device_key_alg == .P256)
 
@@ -466,7 +466,7 @@ test "issuer_three_channels_2seat_limit_swap_quota_and_epoch_bump" {
     assert(seat_limit_count == 2u64)
 
     // Self-service swap: remove pk-ipad-2, add pk-iphone-3 -> bumps seat_epoch to 2!
-    let l3: sync_entitle.Lease = iss.swap_device_seat("acct-ray", "pk-ipad-2", "pk-iphone-3", "iPhone 17", .P256, t0 + 3000u64)?
+    let l3: sync.entitle.Lease = iss.swap_device_seat("acct-ray", "pk-ipad-2", "pk-iphone-3", "iPhone 17", .P256, t0 + 3000u64)?
     assert(l3.seat_epoch == 2u64)
 
     // Immediate second swap within 24h cooldown -> rejected with SwapCooldown
@@ -480,7 +480,7 @@ test "issuer_three_channels_2seat_limit_swap_quota_and_epoch_bump" {
     assert(hit_cooldown)
 
     // After cooldown: 2nd swap succeeds (epoch 3), 3rd swap within 30 days hits SwapQuotaExceeded!
-    let l4: sync_entitle.Lease = iss.swap_device_seat("acct-ray", "pk-mac-1", "pk-linux-4", "Linux Box", .Ed25519, t0 + ONE_DAY_MS + 5000u64)?
+    let l4: sync.entitle.Lease = iss.swap_device_seat("acct-ray", "pk-mac-1", "pk-linux-4", "Linux Box", .Ed25519, t0 + ONE_DAY_MS + 5000u64)?
     assert(l4.seat_epoch == 3u64)
 
     let hit_quota: bool = try {

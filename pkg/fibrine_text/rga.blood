@@ -1,17 +1,17 @@
-/// fibrine_text — RGA sequence: one node per character, ordered by a deterministic integration
+/// fibrine.text — RGA sequence: one node per character, ordered by a deterministic integration
 /// rule. The operation set is `Insert { id, origin, ch }` and `Delete { target }`; a replica is a
 /// list of nodes whose order is a pure function of the set of inserts it holds.
 ///
 /// Integration (RGA): a node is placed right after its origin, skipping the concurrent siblings
 /// whose id is greater. Every node that follows the origin in the sequence is a descendant or a
 /// concurrent sibling with a bigger id, so the rule needs no tree walk and is O(n) per insert.
-namespace fibrine_text
+namespace fibrine.text
 
 /// One character node.
 @derive(Copy, Eq, Hash, Show)
 pub struct RgaChar {
-    pub id: fibrine_core.OpId
-    pub origin: Option<fibrine_core.OpId>
+    pub id: fibrine.core.OpId
+    pub origin: Option<fibrine.core.OpId>
     pub ch: u32
     pub deleted: bool
 }
@@ -19,8 +19,8 @@ pub struct RgaChar {
 /// One text operation.
 @derive(Copy, Eq, Hash, Show)
 pub enum TextOp {
-    Insert { id: fibrine_core.OpId, origin: Option<fibrine_core.OpId>, ch: u32 }
-    Delete { target: fibrine_core.OpId }
+    Insert { id: fibrine.core.OpId, origin: Option<fibrine.core.OpId>, ch: u32 }
+    Delete { target: fibrine.core.OpId }
 }
 
 /// A character-level RGA sequence.
@@ -28,12 +28,12 @@ pub enum TextOp {
 pub struct Rga {
     pub chars: Vec<RgaChar>
     /// Ids deleted before their node arrived. Kept sorted; a node whose id is here is born dead.
-    pub tombstones: Vec<fibrine_core.OpId>
+    pub tombstones: Vec<fibrine.core.OpId>
 }
 
 /// An empty sequence.
 pub fn Rga.new() -> Rga {
-    Rga { chars: Vec.new<RgaChar>(), tombstones: Vec.new<fibrine_core.OpId>() }
+    Rga { chars: Vec.new<RgaChar>(), tombstones: Vec.new<fibrine.core.OpId>() }
 }
 
 /// An owned copy of `r` (all fields cloned).
@@ -42,7 +42,7 @@ pub fn Rga.duplicate(r: Rga) -> Rga {
 }
 
 /// Whether `id` is in a tombstone list.
-priv fn has_tombstone(tombstones: [fibrine_core.OpId], id: fibrine_core.OpId) -> bool {
+priv fn has_tombstone(tombstones: [fibrine.core.OpId], id: fibrine.core.OpId) -> bool {
     for t in tombstones {
         if t == id { return true }
     }
@@ -50,7 +50,7 @@ priv fn has_tombstone(tombstones: [fibrine_core.OpId], id: fibrine_core.OpId) ->
 }
 
 /// Record a delete for `id`, sorted and deduplicated.
-priv fn add_tombstone(mut tombstones: Vec<fibrine_core.OpId>, id: fibrine_core.OpId) {
+priv fn add_tombstone(mut tombstones: Vec<fibrine.core.OpId>, id: fibrine.core.OpId) {
     if !tombstones.contains(id) {
         tombstones.push(id)
         tombstones.sort()
@@ -58,7 +58,7 @@ priv fn add_tombstone(mut tombstones: Vec<fibrine_core.OpId>, id: fibrine_core.O
 }
 
 /// Index of the node with `id`, if the replica holds it.
-pub fn Rga.position(r: Rga, id: fibrine_core.OpId) -> Option<u64> {
+pub fn Rga.position(r: Rga, id: fibrine.core.OpId) -> Option<u64> {
     for i in 0..r.chars.len() {
         if r.chars[i].id == id { return Option.Some(i) }
     }
@@ -66,7 +66,7 @@ pub fn Rga.position(r: Rga, id: fibrine_core.OpId) -> Option<u64> {
 }
 
 /// Index of `id` in a list of nodes.
-priv fn index_of(chars: [RgaChar], id: fibrine_core.OpId) -> Option<u64> {
+priv fn index_of(chars: [RgaChar], id: fibrine.core.OpId) -> Option<u64> {
     for i in 0..chars.len() {
         if chars[i].id == id { return Option.Some(i) }
     }
@@ -78,7 +78,7 @@ priv fn index_of(chars: [RgaChar], id: fibrine_core.OpId) -> Option<u64> {
 /// greater id. Because an origin's id is always smaller than its node's, placing in id order means
 /// the origin is already placed, so the result depends on the node set alone — never on the order
 /// the nodes arrived.
-priv fn canonical(mut nodes: Vec<RgaChar>, tombstones: [fibrine_core.OpId]) -> Vec<RgaChar> {
+priv fn canonical(mut nodes: Vec<RgaChar>, tombstones: [fibrine.core.OpId]) -> Vec<RgaChar> {
     nodes.sort_by { a, b => a.id.cmp(b.id) }
     let uniq: Vec<RgaChar> = []
     for c in nodes {
@@ -138,7 +138,7 @@ pub fn Rga.integrate(mut r: Rga, c: RgaChar) {
         r.chars.push(RgaChar { id: c.id, origin: c.origin, ch: ch, deleted: dead })
         return
     }
-    let max_id: fibrine_core.OpId = r.chars[0u64].id
+    let max_id: fibrine.core.OpId = r.chars[0u64].id
     for i in 1..n {
         if r.chars[i].id > max_id { max_id = r.chars[i].id }
     }
@@ -160,7 +160,7 @@ pub fn Rga.integrate(mut r: Rga, c: RgaChar) {
     }
     let nodes: Vec<RgaChar> = r.chars.clone()
     nodes.push(c)
-    let tombs: Vec<fibrine_core.OpId> = r.tombstones.clone()
+    let tombs: Vec<fibrine.core.OpId> = r.tombstones.clone()
     r.chars = canonical(mut nodes, tombs)
 }
 
@@ -185,7 +185,7 @@ pub fn Rga.merge(a: Rga, other: Rga) -> Rga {
     for c in other.chars {
         nodes.push(c)
     }
-    let tombs: Vec<fibrine_core.OpId> = []
+    let tombs: Vec<fibrine.core.OpId> = []
     for t in a.tombstones { add_tombstone(mut tombs, t) }
     for t in other.tombstones { add_tombstone(mut tombs, t) }
     Rga { chars: canonical(mut nodes, tombs), tombstones: tombs }
@@ -231,26 +231,26 @@ pub fn Rga.text(r: Rga) -> str {
     std.text.from_utf8(bytes) ?? ""
 }
 
-/// A collaborative text replica: the sequence, the replica's agent id, its fibrine_core.Lamport clock and its
+/// A collaborative text replica: the sequence, the replica's agent id, its fibrine.core.Lamport clock and its
 /// local sequence counter.
 @derive(Eq, Hash, Show)
 pub struct TextReplica {
     pub agent: u32
-    pub clock: fibrine_core.Lamport
+    pub clock: fibrine.core.Lamport
     pub seq: u64
     pub rga: Rga
 }
 
 /// A fresh replica for `agent`.
 pub fn TextReplica.new(agent: u32) -> TextReplica {
-    TextReplica { agent: agent, clock: fibrine_core.Lamport.new(), seq: 0u64, rga: Rga.new() }
+    TextReplica { agent: agent, clock: fibrine.core.Lamport.new(), seq: 0u64, rga: Rga.new() }
 }
 
 /// The id of the visible character just before visible position `at`, i.e. the origin of an
 /// insert made at `at`.
-pub fn TextReplica.id_before(r: TextReplica, at: u64) -> Option<fibrine_core.OpId> {
+pub fn TextReplica.id_before(r: TextReplica, at: u64) -> Option<fibrine.core.OpId> {
     let seen: u64 = 0u64
-    let last: Option<fibrine_core.OpId> = Option.None
+    let last: Option<fibrine.core.OpId> = Option.None
     for c in r.rga.chars {
         if !c.deleted {
             if seen == at { break }
@@ -264,12 +264,12 @@ pub fn TextReplica.id_before(r: TextReplica, at: u64) -> Option<fibrine_core.OpI
 /// Insert `text` at visible index `at`. Returns the operations to broadcast.
 pub fn TextReplica.insert(mut r: TextReplica, at: u64, text: str) -> Vec<TextOp> {
     let ops: Vec<TextOp> = []
-    let first: Option<fibrine_core.OpId> = TextReplica.id_before(r, at)
-    let prev: Option<fibrine_core.OpId> = first
+    let first: Option<fibrine.core.OpId> = TextReplica.id_before(r, at)
+    let prev: Option<fibrine.core.OpId> = first
     for cp: u32 in text.chars() {
-        r.clock = fibrine_core.Lamport.tick(mut r.clock)
+        r.clock = fibrine.core.Lamport.tick(mut r.clock)
         r.seq += 1u64
-        let id: fibrine_core.OpId = fibrine_core.OpId.new(r.agent, r.clock.time, r.seq)
+        let id: fibrine.core.OpId = fibrine.core.OpId.new(r.agent, r.clock.time, r.seq)
         ops.push(TextOp.Insert { id: id, origin: prev, ch: cp })
         Rga.integrate(mut r.rga, RgaChar { id: id, origin: prev, ch: cp, deleted: false })
         prev = Option.Some(id)
@@ -297,16 +297,16 @@ pub fn TextReplica.delete(mut r: TextReplica, at: u64, count: u64) -> Vec<TextOp
     ops
 }
 
-/// Apply one remote operation, advancing the fibrine_core.Lamport clock past it.
+/// Apply one remote operation, advancing the fibrine.core.Lamport clock past it.
 pub fn TextReplica.apply_op(mut r: TextReplica, op: TextOp) {
     match op {
         TextOp.Insert { id, origin, ch } => {
-            r.clock = fibrine_core.Lamport.observe(mut r.clock, id.time)
+            r.clock = fibrine.core.Lamport.observe(mut r.clock, id.time)
             Rga.integrate(mut r.rga, RgaChar { id: id, origin: origin, ch: ch, deleted: false })
         },
         TextOp.Delete { target } => {
             Rga.apply(mut r.rga, op)
-            r.clock = fibrine_core.Lamport.observe(mut r.clock, target.time)
+            r.clock = fibrine.core.Lamport.observe(mut r.clock, target.time)
         },
     }
 }

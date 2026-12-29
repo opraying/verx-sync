@@ -1,7 +1,7 @@
-/// fibrine_sync — SyncMessage container for binary wire framing.
+/// fibrine.sync — SyncMessage container for binary wire framing.
 /// Local adaptation: kept SyncMessage type from upstream protocol.blood; omitted Merkle pull/reconcile
 /// functions that depend on the remote `merkle` package.
-namespace fibrine_sync
+namespace fibrine.sync
 
 /// One sync message: the sender's state vector and the operations it sends.
 @derive(Eq, Hash, Show)

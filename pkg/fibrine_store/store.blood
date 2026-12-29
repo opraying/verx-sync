@@ -1,4 +1,4 @@
-/// fibrine_store — compact columnar (structure-of-arrays) op-log encoding.
+/// fibrine.store — compact columnar (structure-of-arrays) op-log encoding.
 ///
 /// Layout (one contiguous buffer, unsigned LEB128 varints):
 ///
@@ -18,7 +18,7 @@
 /// are what make it small: a 1000-operation single-agent log carries 24 bytes of framing in the
 /// flat layout and about 4 bytes here, and a multi-agent log pays 1 varint per agent instead of
 /// 4 + 8 + 8 bytes per record.
-namespace fibrine_store
+namespace fibrine.store
 
 @derive(Copy, Eq, Show)
 pub enum StoreError {
@@ -81,7 +81,7 @@ priv fn delta(from: u64, to: u64) -> i64 {
 }
 
 /// Encode a log in the compact columnar layout.
-pub fn encode_log(log: fibrine_sync.OpLog) -> Vec<u8> {
+pub fn encode_log(log: fibrine.sync.OpLog) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push(0x46u8)
     out.push(0x49u8)
@@ -141,7 +141,7 @@ priv fn next_uleb(b: [u8], mut c: Cursor) -> u64 fails { StoreError } {
 }
 
 /// Decode a compact columnar log.
-pub fn decode_log(bytes: [u8]) -> fibrine_sync.OpLog fails { StoreError } {
+pub fn decode_log(bytes: [u8]) -> fibrine.sync.OpLog fails { StoreError } {
     if bytes.len() < 7u64 { fail StoreError.Truncated }
     if bytes[0] != 0x46u8 || bytes[1] != 0x49u8 || bytes[2] != 0x42u8 || bytes[3] != 0x4cu8 {
         fail StoreError.BadMagic
@@ -159,7 +159,7 @@ pub fn decode_log(bytes: [u8]) -> fibrine_sync.OpLog fails { StoreError } {
         if k > 0u64 && agent.to_u32() <= agents[agents.len() - 1u64] { fail StoreError.Corrupt }
         agents.push(agent.to_u32())
     }
-    let ids: Vec<fibrine_core.OpId> = []
+    let ids: Vec<fibrine.core.OpId> = []
     let lens: Vec<u64> = []
     for a in agents {
         let count: u64 = next_uleb(bytes, mut c)?
@@ -183,7 +183,7 @@ pub fn decode_log(bytes: [u8]) -> fibrine_sync.OpLog fails { StoreError } {
             }
         }
         for i in 0..count {
-            ids.push(fibrine_core.OpId.new(a, times[i], seqs[i]))
+            ids.push(fibrine.core.OpId.new(a, times[i], seqs[i]))
         }
         for i in 0..count {
             lens.push(next_uleb(bytes, mut c)?)
@@ -191,20 +191,20 @@ pub fn decode_log(bytes: [u8]) -> fibrine_sync.OpLog fails { StoreError } {
     }
     if ids.len() != op_count { fail StoreError.Corrupt }
     if c.at > bytes.len() { fail StoreError.Truncated }
-    let log: fibrine_sync.OpLog = fibrine_sync.OpLog.new()
+    let log: fibrine.sync.OpLog = fibrine.sync.OpLog.new()
     for i in 0..op_count {
         let len: u64 = lens[i]
         if len > bytes.len() - c.at { fail StoreError.Truncated }
         let payload: Vec<u8> = []
         for j in 0..len { payload.push(bytes[c.at + j]) }
         c.at = c.at + len
-        fibrine_sync.OpLog.append(mut log, ids[i], payload)
+        fibrine.sync.OpLog.append(mut log, ids[i], payload)
     }
     if c.at != bytes.len() { fail StoreError.TrailingBytes }
     log
 }
 
 /// The BLAKE3 digest of an encoded log: its content address.
-pub fn log_digest(log: fibrine_sync.OpLog) -> [u8; 32] {
+pub fn log_digest(log: fibrine.sync.OpLog) -> [u8; 32] {
     std.hash.blake3(encode_log(log))
 }

@@ -1,7 +1,7 @@
-/// sync_state — EphemeralStore (LWW + TTL) for presence, cursors, and typing indicators (caps: []).
+/// sync.state — EphemeralStore (LWW + TTL) for presence, cursors, and typing indicators (caps: []).
 ///
 /// Strictly separated from persisted CRDT op history / WAL so transient presence never bloats storage.
-namespace sync_state
+namespace sync.state
 
 @derive(Eq, Show, std.Json)
 pub struct EphemeralEntry {

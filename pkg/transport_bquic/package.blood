@@ -1,15 +1,15 @@
-/// sync_transport_bquic — Native bquic QUIC v1 + OpenSSL TLS 1.3 (RFC 7250 Ed25519 raw-key)
-/// implementation of `sync_transport.Link`.
+/// sync.transport.bquic — Native bquic QUIC v1 + OpenSSL TLS 1.3 (RFC 7250 Ed25519 raw-key)
+/// implementation of `sync.transport.Link`.
 Package {
-    name: "sync_transport_bquic"
+    name: "sync.transport.bquic"
     version: "0.1.0"
     caps: [.Net, .Clock]
     ffi: .Some { value: Ffi { symbols: [] } }
     test_caps: [.Net, .Clock]
     deps: [
         Dep { name: "bquic", allow_ffi: true }
-        Dep { name: "bquic_native", allow_ffi: true }
-        Dep { name: "bquic_wire", allow_ffi: true }
-        Dep { name: "sync_transport" }
+        Dep { name: "bquic.native", allow_ffi: true }
+        Dep { name: "bquic.wire", allow_ffi: true }
+        Dep { name: "sync.transport" }
     ]
 }

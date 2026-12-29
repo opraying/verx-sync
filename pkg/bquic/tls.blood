@@ -46,38 +46,38 @@ linear struct Tls {
 
 /// `server_name` may be empty only where nobody checks it: with a raw key, or without verification. `ticket`: empty, or from
 /// an earlier connection, for 0-RTT. One that does not fit here, is damaged or too old leads to an ordinary handshake.
-fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -> Tls needs { bquic_native.Native } fails { Error } {
+fn Tls.client(ctx: ClientTlsCtx, server_name: str, params: [u8], ticket: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(ctx, server_name)?
     let bind = digest_of([ctx.mark, name.view_of()])
-    let .Some(ptr) = bquic_native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 0, name.view_of(), is_ip, params, bind, 0, ticket) else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
 /// `limits`: empty for no tickets and no 0-RTT, or whatever has to be as it was for an old ticket to count (RFC 9000, section
 /// 7.4.1). Each ticket counts once, and only for the `ctx` that gave it.
-fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8]) -> Tls needs { bquic_native.Native } fails { Error } {
+fn Tls.server(ctx: ServerTlsCtx, params: [u8], limits: [u8]) -> Tls needs { bquic.native.Native } fails { Error } {
     let early: u32 = if limits.is_empty() { 0 } else { 1 }
-    let .Some(ptr) = bquic_native.Native.tls_new(ctx.ptr, 1, b"", 0, params, std.crypto.sha256(limits), early, b"") else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.tls_new(ctx.ptr, 1, b"", 0, params, std.crypto.sha256(limits), early, b"") else { fail .TlsError { detail: "no TLS session" } }
     Tls { ptr, news: std.bytes.Bytes.new(), at: 0 }
 }
 
-fn Tls.close(move t: Tls) needs { bquic_native.Native } {
+fn Tls.close(move t: Tls) needs { bquic.native.Native } {
     let Tls { ptr, news, .. } = move t
     news.zeroize()
-    bquic_native.Native.tls_free(ptr)
+    bquic.native.Native.tls_free(ptr)
 }
 
 /// Takes handshake bytes, in order, of the level it reads at. Call `next` until it gives None before the next step.
-fn Tls.step(mut t: Tls, data: [u8]) -> TlsState needs { bquic_native.Native } {
-    let rc = bquic_native.Native.tls_step(t.ptr, data)
-    let len = bquic_native.Native.tls_waiting(t.ptr).to_u64()
+fn Tls.step(mut t: Tls, data: [u8]) -> TlsState needs { bquic.native.Native } {
+    let rc = bquic.native.Native.tls_step(t.ptr, data)
+    let len = bquic.native.Native.tls_waiting(t.ptr).to_u64()
     // There were secrets in it.
     t.news.zeroize()
     t.news.clear()
     t.at = 0
     if len > 0 {
         t.news.resize(len, 0)
-        let _ = bquic_native.Native.tls_take(t.ptr, mut t.news.slice_mut(0, len))
+        let _ = bquic.native.Native.tls_take(t.ptr, mut t.news.slice_mut(0, len))
     }
     if rc < 0 { .Failed } else if rc == 0 { .Going } else { .Done }
 }
@@ -105,40 +105,40 @@ fn Tls.next(mut t: Tls) -> Option<TlsNews> {
 fn Tls.data(t: Tls, at: u64, len: u64) -> [u8] from { t } { t.news.view_of()[at..at + len] }
 
 /// Whether the server took 0-RTT, once the handshake is complete. If not, all of it has to be sent again.
-fn Tls.early_taken(t: Tls) -> bool needs { bquic_native.Native } { bquic_native.Native.tls_early_taken(t.ptr) != 0 }
+fn Tls.early_taken(t: Tls) -> bool needs { bquic.native.Native } { bquic.native.Native.tls_early_taken(t.ptr) != 0 }
 
-fn Tls.alpn(t: Tls) -> Option<str> needs { bquic_native.Native } {
+fn Tls.alpn(t: Tls) -> Option<str> needs { bquic.native.Native } {
     let name = std.bytes.Bytes.zeroed(255)
-    let n = bquic_native.Native.tls_alpn(t.ptr, mut name.slice_mut(0, 255)).to_u64()
+    let n = bquic.native.Native.tls_alpn(t.ptr, mut name.slice_mut(0, 255)).to_u64()
     if n == 0 { return .None }
     (try std.bytes.to_str(name.view_of()[0..n])).ok()
 }
 
 /// False before the end of the handshake, or for a length that TLS does not give.
-fn Tls.derive(t: Tls, label: str, context: [u8], mut out: [u8]) -> bool needs { bquic_native.Native } {
-    bquic_native.Native.tls_export(t.ptr, std.bytes.of_str(label).view_of(), context, mut out) == 0
+fn Tls.derive(t: Tls, label: str, context: [u8], mut out: [u8]) -> bool needs { bquic.native.Native } {
+    bquic.native.Native.tls_export(t.ptr, std.bytes.of_str(label).view_of(), context, mut out) == 0
 }
 
 /// The TLS name of the key exchange both agreed on.
-fn Tls.group(t: Tls) -> Option<str> needs { bquic_native.Native } {
+fn Tls.group(t: Tls) -> Option<str> needs { bquic.native.Native } {
     let name: [u8; 64] = [0; 64]
-    let n = bquic_native.Native.tls_group(t.ptr, mut name).to_u64()
+    let n = bquic.native.Native.tls_group(t.ptr, mut name).to_u64()
     if n == 0 { return .None }
     (try std.bytes.to_str(name[0..n])).ok()
 }
 
 /// The key the peer has proven, once the handshake is complete.
-fn Tls.peer_key(t: Tls) -> Option<[u8; 32]> needs { bquic_native.Native } {
+fn Tls.peer_key(t: Tls) -> Option<[u8; 32]> needs { bquic.native.Native } {
     let key: [u8; 32] = [0; 32]
-    if bquic_native.Native.tls_peer_key(t.ptr, mut key) == 0 { .Some(key) } else { .None }
+    if bquic.native.Native.tls_peer_key(t.ptr, mut key) == 0 { .Some(key) } else { .None }
 }
 
 /// See `Connection.peer_certs`.
-fn Tls.peer_certs(t: Tls) -> Vec<std.bytes.Bytes> needs { bquic_native.Native } {
+fn Tls.peer_certs(t: Tls) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } {
     let none: [u8; 0] = []
-    let len = bquic_native.Native.tls_peer_certs(t.ptr, mut none).to_u64()
+    let len = bquic.native.Native.tls_peer_certs(t.ptr, mut none).to_u64()
     let (raw, all, at): (std.bytes.Bytes, Vec<std.bytes.Bytes>, u64) = (std.bytes.Bytes.zeroed(len), [], 0)
-    if len == 0 || bquic_native.Native.tls_peer_certs(t.ptr, mut raw.slice_mut(0, len)).to_u64() != len { return all }
+    if len == 0 || bquic.native.Native.tls_peer_certs(t.ptr, mut raw.slice_mut(0, len)).to_u64() != len { return all }
     while at < len {
         // tls.c wrote this, so its lengths are right.
         let (n, one) = (std.bytes.load_u32_le(raw.view_of(), at).to_u64(), std.bytes.Bytes.new())
@@ -250,35 +250,35 @@ priv fn alpn_wire(names: Vec<str>) -> std.bytes.Bytes fails { Error } {
     out
 }
 
-priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.MutPtr<u8> needs { bquic_native.Native } fails { Error } {
+priv fn raw_ctx(config: RawKeyConfig, peer: [u8], is_server: u32) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {
     let alpn = alpn_wire(config.alpn)?
     let groups = std.bytes.of_str(config.groups)
     if groups.contains(0) { fail .InvalidConfig { detail: "a zero byte in the groups" } }
-    let .Some(ptr) = bquic_native.Native.tls_ctx_raw(is_server, config.seed, peer, alpn.view_of(), groups.view_of()) else {
+    let .Some(ptr) = bquic.native.Native.tls_ctx_raw(is_server, config.seed, peer, alpn.view_of(), groups.view_of()) else {
         fail .TlsError { detail: "OpenSSL refuses this key or these groups" }
     }
     ptr
 }
 
 /// A client that completes a handshake only with the holder of `peer`.
-pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { bquic_native.Native } fails { Error } {
+pub fn ClientTlsCtx.with_raw_key(config: RawKeyConfig, peer: [u8; 32]) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
     let mark = digest_of([b"key", config.seed, peer, alpn_wire(config.alpn)?.view_of()])
     ClientTlsCtx { ptr: raw_ctx(config, peer, 0)?, verify: false, mark, alpn: config.alpn.clone() }
 }
 
 /// A server that takes any client that proves an Ed25519 key.
-pub fn ServerTlsCtx.with_raw_key(config: RawKeyConfig) -> ServerTlsCtx needs { bquic_native.Native } fails { Error } {
+pub fn ServerTlsCtx.with_raw_key(config: RawKeyConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
     ServerTlsCtx { ptr: raw_ctx(config, b"", 1)? }
 }
 
-priv fn cert_ctx(is_server: u32, verify: u32, certs: [u8], key: [u8], alpn: Vec<str>) -> std.ffi.MutPtr<u8> needs { bquic_native.Native } fails { Error } {
+priv fn cert_ctx(is_server: u32, verify: u32, certs: [u8], key: [u8], alpn: Vec<str>) -> std.ffi.MutPtr<u8> needs { bquic.native.Native } fails { Error } {
     let (names, why) = (alpn_wire(alpn)?, std.bytes.Bytes.zeroed(WHY))
-    let .Some(ptr) = bquic_native.Native.tls_ctx_cert(is_server, verify, certs, key, names.view_of(), mut why.slice_mut(0, WHY)) else { fail .TlsError { detail: words(why) } }
+    let .Some(ptr) = bquic.native.Native.tls_ctx_cert(is_server, verify, certs, key, names.view_of(), mut why.slice_mut(0, WHY)) else { fail .TlsError { detail: words(why) } }
     ptr
 }
 
 /// A client that completes a handshake only with a server whose certificate is for the name it asks for.
-pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic_native.Native } fails { Error } {
+pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic.native.Native } fails { Error } {
     check_config(config.transport)?
     let (verify, none) = (config.verify is .VerifyPeer, std.bytes.Bytes.new())
     // Roots that are there and empty are a mistake, and not a wish for the system's.
@@ -289,16 +289,16 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { bquic_nati
     errdefer c.close()
     if !config.cert_pem.is_empty() || !config.key_pem.is_empty() {
         let why = std.bytes.Bytes.zeroed(WHY)
-        if bquic_native.Native.tls_show(c.ptr, config.cert_pem.view_of(), config.key_pem.view_of(), mut why.slice_mut(0, WHY)) != 0 { fail .InvalidConfig { detail: words(why) } }
+        if bquic.native.Native.tls_show(c.ptr, config.cert_pem.view_of(), config.key_pem.view_of(), mut why.slice_mut(0, WHY)) != 0 { fail .InvalidConfig { detail: words(why) } }
     }
     c
 }
 
-pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic_native.Native } fails { Error } {
+pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic.native.Native } fails { Error } {
     check_config(config.transport)?
     let c = ServerTlsCtx { ptr: cert_ctx(1, 0, config.cert_pem.view_of(), config.key_pem.view_of(), config.alpn)? }
     errdefer c.close()
-    if config.client_ca_pem is .Some(roots) && bquic_native.Native.tls_ask(c.ptr, roots.view_of(), if config.client_cert_optional { 1 } else { 0 }) != 0 {
+    if config.client_ca_pem is .Some(roots) && bquic.native.Native.tls_ask(c.ptr, roots.view_of(), if config.client_cert_optional { 1 } else { 0 }) != 0 {
         fail .InvalidConfig { detail: "no usable certificate in client_ca_pem" }
     }
     c
@@ -306,8 +306,8 @@ pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { bquic_nati
 
 /// Takes only servers whose last certificate has this SHA-256 and has signed for the others: no other root counts any more.
 /// Name and dates are checked as before. Call it before the first connection.
-pub fn ClientTlsCtx.pin_ca(mut c: ClientTlsCtx, sha256: [u8; 32]) needs { bquic_native.Native } fails { Error } {
-    if bquic_native.Native.tls_pin(c.ptr, sha256) != 0 { fail .InvalidConfig { detail: "this context checks no certificate" } }
+pub fn ClientTlsCtx.pin_ca(mut c: ClientTlsCtx, sha256: [u8; 32]) needs { bquic.native.Native } fails { Error } {
+    if bquic.native.Native.tls_pin(c.ptr, sha256) != 0 { fail .InvalidConfig { detail: "this context checks no certificate" } }
     c.mark = digest_of([b"pin", c.mark, sha256])
 }
 
@@ -368,12 +368,12 @@ fn wire_name(ctx: ClientTlsCtx, name: str) -> (std.bytes.Bytes, u32) fails { Err
     (move out, 0)
 }
 
-pub fn ClientTlsCtx.close(move c: ClientTlsCtx) needs { bquic_native.Native } {
+pub fn ClientTlsCtx.close(move c: ClientTlsCtx) needs { bquic.native.Native } {
     let ClientTlsCtx { ptr, .. } = move c
-    bquic_native.Native.tls_ctx_free(ptr)
+    bquic.native.Native.tls_ctx_free(ptr)
 }
 
-pub fn ServerTlsCtx.close(move c: ServerTlsCtx) needs { bquic_native.Native } {
+pub fn ServerTlsCtx.close(move c: ServerTlsCtx) needs { bquic.native.Native } {
     let ServerTlsCtx { ptr } = move c
-    bquic_native.Native.tls_ctx_free(ptr)
+    bquic.native.Native.tls_ctx_free(ptr)
 }

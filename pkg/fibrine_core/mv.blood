@@ -1,9 +1,9 @@
-/// fibrine_core — multi-value register (MV-register).
+/// fibrine.core — multi-value register (MV-register).
 ///
-/// Keeps every concurrently written value: each write is keyed by its [[fibrine_core.Stamp]]. A
+/// Keeps every concurrently written value: each write is keyed by its [[fibrine.core.Stamp]]. A
 /// reader sees all values carrying the register's greatest Lamport time (the concurrent frontier);
 /// `merge` is set union by stamp.
-namespace fibrine_core
+namespace fibrine.core
 
 /// One write in an MV register.
 @derive(Copy, Eq, Hash, Show)

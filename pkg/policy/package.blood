@@ -1,9 +1,9 @@
-/// sync_policy — Engine-level SyncPolicy service hooks & Lease-backed default layer (caps: []).
+/// sync.policy — Engine-level SyncPolicy service hooks & Lease-backed default layer (caps: []).
 Package {
-    name: "sync_policy"
+    name: "sync.policy"
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "sync_entitle" }
+        Dep { name: "sync.entitle" }
     ]
 }

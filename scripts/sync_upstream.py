@@ -36,7 +36,6 @@ class RepoSpec:
         default_ref: str,
         patch_name: str,
         packages: List[Tuple[str, str, Set[str], Set[str]]],
-        renames: List[Tuple[str, str]],
         detail_heading_marker: str,
     ) -> None:
         self.key = key
@@ -45,7 +44,6 @@ class RepoSpec:
         self.default_ref = default_ref
         self.patch_name = patch_name
         self.packages = packages
-        self.renames = renames
         self.detail_heading_marker = detail_heading_marker
 
 
@@ -64,15 +62,6 @@ REPOS: Dict[str, RepoSpec] = {
             ("fibrine.undo", "fibrine_undo", set(), set()),
             ("fibrine.sync", "fibrine_sync", set(), {"reconcile.blood", "audit.blood"}),
             ("fibrine.store", "fibrine_store", set(), {"compress.blood"}),
-        ],
-        renames=[
-            ("fibrine.core", "fibrine_core"),
-            ("fibrine.text", "fibrine_text"),
-            ("fibrine.doc", "fibrine_doc"),
-            ("fibrine.richtext", "fibrine_richtext"),
-            ("fibrine.undo", "fibrine_undo"),
-            ("fibrine.sync", "fibrine_sync"),
-            ("fibrine.store", "fibrine_store"),
         ],
         detail_heading_marker="elcoosp/fibrine",
     ),
@@ -97,11 +86,6 @@ REPOS: Dict[str, RepoSpec] = {
             ),
             ("pkg/bquic/wire", "bquic_wire", set(), set()),
             ("pkg/bquic/recovery", "bquic_recovery", set(), set()),
-        ],
-        renames=[
-            ("bquic.native", "bquic_native"),
-            ("bquic.wire", "bquic_wire"),
-            ("bquic.recovery", "bquic_recovery"),
         ],
         detail_heading_marker="DwieDave/bquic",
     ),
@@ -212,12 +196,6 @@ def cmd_check() -> int:
     return 0
 
 
-def apply_renames(text: str, renames: Sequence[Tuple[str, str]]) -> str:
-    for old, new in renames:
-        text = text.replace(old, new)
-    return text
-
-
 def collect_package_files(
     src_dir: Path,
     skip_dirs: Set[str],
@@ -260,11 +238,9 @@ def copy_packages_into(
 
         for sp in collect_package_files(src_dir, skip_dirs, skip_files):
             dp = dst_dir / sp.name
-            if sp.suffix == ".blood":
-                content = sp.read_text(encoding="utf-8")
-                dp.write_text(apply_renames(content, spec.renames), encoding="utf-8")
-            else:
-                shutil.copy2(sp, dp)
+            # Upstream package/namespace names are already dotted (fibrine.*, bquic.*)
+            # and are preserved as-is. Only the directory layout is flattened.
+            shutil.copy2(sp, dp)
             copied += 1
     return copied, removed
 

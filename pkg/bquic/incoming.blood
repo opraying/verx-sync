@@ -2,13 +2,13 @@
 namespace bquic
 
 /// `read_marked` for a datagram of which nobody knows the ECN mark.
-pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.read_packet(mut c: Connection, pkt: [u8], local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.read_marked(pkt, .NotEct, local_addr, remote_addr, now_ns)?
 }
 
 /// Takes one UDP datagram and the ECN mark it came with, as `Burst.ecn` gives it. Packets that are not for this connection, or
 /// that somebody else made, change nothing. Fails when the peer broke the protocol: then the next packet we write tells it so.
-pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic_recovery.Ecn, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic.recovery.Ecn, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = c.tell_time(now_ns)
     if c.life == .Closed || c.life == .Draining { return }
     // Too late (RFC 9000, section 10.1). What has waited in the socket is no sign of life.
@@ -32,7 +32,7 @@ pub fn Connection.read_marked(mut c: Connection, pkt: [u8], ecn: bquic_recovery.
 }
 
 /// The way whose ids `dcid` belongs to.
-priv fn Connection.way_of(c: Connection, dcid: bquic_wire.ConnectionId, long: bool) -> Option<u64> {
+priv fn Connection.way_of(c: Connection, dcid: bquic.wire.ConnectionId, long: bool) -> Option<u64> {
     for w in 0..c.ways.len() { for m in c.ways[w].mine { if m.cid == dcid { return .Some(w) } } }
     if long && c.role is .Server && dcid == c.first_dcid { c.at_path(0) } else { .None }
 }
@@ -51,13 +51,13 @@ priv fn Connection.is_stranger(c: Connection, way: Option<u64>) -> bool {
 }
 
 /// `fresh`: it has not waited for keys.
-priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic_native.Native } fails { Error } {
+priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now: u64) needs { bquic.native.Native } fails { Error } {
     let at: u64 = 0
     // Where one came from that has waited is not known any more.
     c.back = if fresh { 3 * pkt.len() } else { 0 }
     // A goodbye ends the datagram too.
     while at < pkt.len() && c.life != .Draining && c.life != .Closed {
-        let .Ok(h) = try bquic_wire.parse_packet_header(pkt[at..pkt.len()], c.cid_len()) else { return }
+        let .Ok(h) = try bquic.wire.parse_packet_header(pkt[at..pkt.len()], c.cid_len()) else { return }
         let way = c.way_of(h.dcid, !(h.kind is .Short))
         if fresh && c.is_stranger(way) { return }
         if h.kind is .VersionNegotiation {
@@ -96,7 +96,7 @@ priv fn Connection.take_datagram(mut c: Connection, pkt: [u8], fresh: bool, now:
 }
 
 /// `whole`: how long the datagram is. `frame`: the type of the frame at fault.
-priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], whole: u64, h: bquic_wire.PacketHeader, mut frame: u64, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], whole: u64, h: bquic.wire.PacketHeader, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
     let l: u64 = match h.kind {
         .Initial => INITIAL,
         .Handshake => HANDSHAKE,
@@ -107,7 +107,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
         _ => return,
     }
     // RFC 9000, section 14.1.
-    if l == INITIAL && c.role is .Server && whole < bquic_wire.MIN_INITIAL_DATAGRAM { return }
+    if l == INITIAL && c.role is .Server && whole < bquic.wire.MIN_INITIAL_DATAGRAM { return }
     let .Some(w) = way else {
         if l == APP && c.ends_in_token(pkt) { c.on_reset(now) }
         return
@@ -149,7 +149,7 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     if c.plain.is_empty() { fail Violation { code: 0x0a, why: "a packet without frames" } }
     // The server gives back what it sees, the client the opposite, so that the bit turns once in a round trip.
     let newest = if largest is .Some(l) { bare.pn > l } else { true }
-    if c.spins && newest && h.kind is .Short && c.there == c.ways[w].remote { c.ways[w].spin = if bare.spin() != (c.role is .Client) { bquic_wire.SPIN } else { 0 } }
+    if c.spins && newest && h.kind is .Short && c.there == c.ways[w].remote { c.ways[w].spin = if bare.spin() != (c.role is .Client) { bquic.wire.SPIN } else { 0 } }
     // Out of the connection for as long as its frames change that.
     let plain = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
     let done = try c.take_frames(l, w, bare.pn, plain.view_of(), h, whole, mut frame, now)
@@ -157,19 +157,19 @@ priv fn Connection.take_packet(mut c: Connection, way: Option<u64>, pkt: [u8], w
     done?
 }
 
-fn open_early(k: bquic_wire.Keys, pkt: [u8], pn_at: u64, largest: Option<u64>, mut head: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bquic_wire.Bare needs { bquic_native.Native } fails { bquic_wire.Error } {
+fn open_early(k: bquic.wire.Keys, pkt: [u8], pn_at: u64, largest: Option<u64>, mut head: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
     let bare = k.unmask(pkt, pn_at, largest, mut head)?
     k.open(0, bare.pn, head.view_of(), pkt[pn_at + bare.pn_len..pkt.len()], mut plain)?
     bare
 }
 
-priv fn Connection.unseal_zero(mut c: Connection, pkt: [u8], pn_at: u64, largest: Option<u64>) -> bquic_wire.Bare needs { bquic_native.Native } fails { bquic_wire.Error } {
+priv fn Connection.unseal_zero(mut c: Connection, pkt: [u8], pn_at: u64, largest: Option<u64>) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
     let .Some(k) = c.zero.read else { fail .Crypto }
     open_early(k, pkt, pn_at, largest, mut c.head, mut c.plain)?
 }
 
 /// Takes the protection off, into `plain`, and notices when the peer changes its keys.
-priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u64, largest: Option<u64>, now: u64) -> bquic_wire.Bare needs { bquic_native.Native } fails { bquic_wire.Error } {
+priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u64, largest: Option<u64>, now: u64) -> bquic.wire.Bare needs { bquic.native.Native } fails { bquic.wire.Error } {
     if l != APP {
         if l == INITIAL && c.initial.read is .Some(k) { return open_early(k, pkt, pn_at, largest, mut c.head, mut c.plain)? }
         if l == HANDSHAKE && c.handshake.read is .Some(k) { return open_early(k, pkt, pn_at, largest, mut c.head, mut c.plain)? }
@@ -201,12 +201,12 @@ priv fn Connection.unseal(mut c: Connection, l: u64, w: u64, pkt: [u8], pn_at: u
 }
 
 /// The next 1-RTT keys, in both directions.
-fn Connection.turn_keys(mut c: Connection) needs { bquic_native.Native } {
+fn Connection.turn_keys(mut c: Connection) needs { bquic.native.Native } {
     let read = std.mem.replace(mut c.after, .None)
     if read is .Some(k) { set_key(mut c.after, .Some(k.next())) }
     let old = std.mem.replace(mut c.app.read, move read)
     set_key(mut c.before, move old)
-    let write: Option<bquic_wire.Keys> = if c.app.write is .Some(k) { .Some(k.next()) } else { .None }
+    let write: Option<bquic.wire.Keys> = if c.app.write is .Some(k) { .Some(k.next()) } else { .None }
     set_key(mut c.app.write, move write)
     c.phase = !c.phase
     c.phase_sent = .None
@@ -215,7 +215,7 @@ fn Connection.turn_keys(mut c: Connection) needs { bquic_native.Native } {
 }
 
 /// Begins a key update (RFC 9001, section 6).
-pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.initiate_key_update(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.usable()?
     let _ = now_ns
     let heard = if c.phase_sent is .Some((path, from)) && c.at_path(path) is .Some(w) && c.ways[w].nums.acked is .Some(a) { a >= from } else { false }
@@ -272,16 +272,16 @@ priv fn Connection.on_bye(mut c: Connection, move why: CloseInfo, now: u64) {
 }
 
 /// The server wants to see that we are where we say (RFC 9000, section 17.2.5).
-priv fn Connection.take_retry(mut c: Connection, pkt: [u8], h: bquic_wire.PacketHeader, now: u64) needs { bquic_native.Native } {
+priv fn Connection.take_retry(mut c: Connection, pkt: [u8], h: bquic.wire.PacketHeader, now: u64) needs { bquic.native.Native } {
     if c.role is .Server || c.met || c.retry_scid != .None || h.dcid != c.ways[0].mine[0].cid || h.scid == c.first_dcid { return }
-    if !bquic_wire.retry_is_genuine(pkt, c.first_dcid) { return }
+    if !bquic.wire.retry_is_genuine(pkt, c.first_dcid) { return }
     c.token.clear()
     c.token.push_bytes(pkt[h.token_at..h.token_at + h.token_len])
     c.retry_scid = .Some(h.scid)
     c.answered = .Some(c.there)
     c.ways[0].theirs[0].cid = h.scid
-    set_key(mut c.initial.read, .Some(bquic_wire.Keys.initial(h.scid, false)))
-    set_key(mut c.initial.write, .Some(bquic_wire.Keys.initial(h.scid, true)))
+    set_key(mut c.initial.read, .Some(bquic.wire.Keys.initial(h.scid, false)))
+    set_key(mut c.initial.write, .Some(bquic.wire.Keys.initial(h.scid, true)))
     c.ways[0].net.peer_validated()
     c.ways[0].net.moved(now)
     c.resend_crypto(INITIAL)
@@ -294,10 +294,10 @@ fn Connection.resend_crypto(mut c: Connection, l: u64) {
     c.crypto[l].out.on_lost(from, to - from, false)
 }
 
-priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain: [u8], h: bquic_wire.PacketHeader, whole: u64, mut frame: u64, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain: [u8], h: bquic.wire.PacketHeader, whole: u64, mut frame: u64, now: u64) needs { bquic.native.Native } fails { Violation } {
     // An ACK is owed if one frame asks for it, which has to be known before the first one counts.
     let (eliciting, more, at) = (false, false, 0u64)
-    while !(eliciting && more) && (bquic_wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
+    while !(eliciting && more) && (bquic.wire.next_frame(plain, mut at) ?? .None) is .Some(f) {
         if f.is_ack_eliciting() { eliciting = true }
         // Than questions whether we are there.
         if !f.is_probing() { more = true }
@@ -335,8 +335,8 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
     let (crypto, kind) = (false, h.kind)
     at = 0
     loop {
-        frame = bquic_wire.frame_type(plain, at)
-        let next = bquic_wire.next_frame(plain, mut at) catch { _ => fail Violation { code: 0x07, why: "a frame that makes no sense" } }
+        frame = bquic.wire.frame_type(plain, at)
+        let next = bquic.wire.next_frame(plain, mut at) catch { _ => fail Violation { code: 0x07, why: "a frame that makes no sense" } }
         let .Some(f) = next else { break }
         if !f.allowed_in(kind) { fail Violation { code: 0x0a, why: "a frame that does not belong in this packet" } }
         if f is .Crypto { .. } { crypto = true }
@@ -354,7 +354,7 @@ priv fn Connection.take_frames(mut c: Connection, l: u64, w: u64, pn: u64, plain
 }
 
 /// Hands TLS what came for it, in the order of the levels.
-priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
     for l in 0..3u64 {
         if c.crypto[l].into.readable() == 0 { continue }
         let bytes = std.bytes.Bytes.new()
@@ -365,7 +365,7 @@ priv fn Connection.shake(mut c: Connection, now: u64) needs { bquic_native.Nativ
     }
 }
 
-priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic_wire.Frame, plain: [u8], dcid: bquic_wire.ConnectionId, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.take_frame(mut c: Connection, l: u64, w: u64, f: bquic.wire.Frame, plain: [u8], dcid: bquic.wire.ConnectionId, now: u64) needs { bquic.native.Native } fails { Violation } {
     match f {
         .Padding { .. } | .Ping | .DataBlocked { .. } | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {},
         .Ack(ack) => c.take_ack(l, ack, plain, now)?,
@@ -463,10 +463,10 @@ priv fn Connection.few_back(c: Connection) fails { Violation } {
     if back > 4 * CIDS * c.ways.len() { fail Violation { code: 0x09, why: "more ids than we can give back" } }
 }
 
-fn id_none() -> Mine { Mine { seq: 0, cid: bquic_wire.ConnectionId.empty(), token: [0; 16] } }
+fn id_none() -> Mine { Mine { seq: 0, cid: bquic.wire.ConnectionId.empty(), token: [0; 16] } }
 
 /// The peer gives an id of ours back and gets another.
-priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic_wire.ConnectionId) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic.wire.ConnectionId) needs { bquic.native.Native } fails { Violation } {
     if seq >= c.ways[w].mine_next { fail Violation { code: 0x0a, why: "an id that we never gave" } }
     for i in 0..c.ways[w].mine.len() {
         if c.ways[w].mine[i].seq != seq { continue }
@@ -480,19 +480,19 @@ priv fn Connection.take_retired(mut c: Connection, w: u64, seq: u64, used: bquic
 
 // What became of our packets.
 
-priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic_wire.AckFrame, plain: [u8], now: u64) fails { Violation } {
+priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic.wire.AckFrame, plain: [u8], now: u64) fails { Violation } {
     // On which path it comes says nothing: it names its own.
     let found = c.named(ack.path)?
-    bquic_wire.take_ack_ranges(plain, ack, mut c.nums) catch { _ => fail Violation { code: 0x07, why: "an ACK that makes no sense" } }
+    bquic.wire.take_ack_ranges(plain, ack, mut c.nums) catch { _ => fail Violation { code: 0x07, why: "an ACK that makes no sense" } }
     let .Some(w) = found else { return }
     c.ranges.clear()
     let i: u64 = 0
     while i + 1 < c.nums.len() {
-        c.ranges.push(bquic_recovery.Range { first: c.nums[i + 1], last: c.nums[i] })
+        c.ranges.push(bquic.recovery.Range { first: c.nums[i + 1], last: c.nums[i] })
         i += 2
     }
-    let delay = if l == APP { bquic_recovery.ack_delay_ns(ack.delay, c.peer.ack_delay_exponent) } else { 0 }
-    let ecn: Option<bquic_recovery.Counts> = if ack.ecn is .Some(e) { .Some(bquic_recovery.Counts { ect0: e.ect0, ect1: e.ect1, ce: e.ce }) } else { .None }
+    let delay = if l == APP { bquic.recovery.ack_delay_ns(ack.delay, c.peer.ack_delay_exponent) } else { 0 }
+    let ecn: Option<bquic.recovery.Counts> = if ack.ecn is .Some(e) { .Some(bquic.recovery.Counts { ect0: e.ect0, ect1: e.ect1, ce: e.ce }) } else { .None }
     c.ways[w].net.on_ack(space_of(l), c.ranges.view_of(), delay, ecn, now, mut c.news) catch { _ => fail Violation { code: 0x0a, why: "an ACK for a packet that was never sent" } }
     if c.doubt_until != NEVER && c.ways[w].stage == .Open && c.ways[w].net.has_answer() { c.doubt_until = NEVER }
     if l == APP { c.ways[w].nums.acked = highest(c.ways[w].nums.acked, ack.largest) } else { c.early[l].acked = highest(c.early[l].acked, ack.largest) }
@@ -506,13 +506,13 @@ priv fn Connection.take_ack(mut c: Connection, l: u64, ack: bquic_wire.AckFrame,
 
 priv fn highest(a: Option<u64>, b: u64) -> Option<u64> { if a is .Some(x) && x > b { a } else { .Some(b) } }
 
-fn space_of(l: u64) -> bquic_recovery.Space { if l == INITIAL { .Initial } else if l == HANDSHAKE { .Handshake } else { .App } }
+fn space_of(l: u64) -> bquic.recovery.Space { if l == INITIAL { .Initial } else if l == HANDSHAKE { .Handshake } else { .App } }
 
 /// Acts on what an ACK or the timer told about way `w`.
 fn Connection.digest(mut c: Connection, w: u64, now: u64) {
     if c.trace.on { c.log_news(w, now) }
     let l: u64 = match c.news.space { .Initial => INITIAL, .Handshake => HANDSHAKE, .App => APP }
-    let news = std.mem.replace(mut c.news, bquic_recovery.News {})
+    let news = std.mem.replace(mut c.news, bquic.recovery.News {})
     let items = std.mem.replace(mut c.items, [])
     for pn in news.acked {
         items.clear()

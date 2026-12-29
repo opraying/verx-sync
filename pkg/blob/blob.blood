@@ -1,4 +1,4 @@
-namespace sync_blob
+namespace sync.blob
 
 @derive(Eq, Show, std.Json)
 pub enum BlobError {

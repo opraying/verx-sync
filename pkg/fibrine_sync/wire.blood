@@ -1,4 +1,4 @@
-/// fibrine_sync — wire framing for `SyncMessage`.
+/// fibrine.sync — wire framing for `SyncMessage`.
 ///
 /// Canonical little-endian layout:
 ///
@@ -16,7 +16,7 @@
 /// is canonical: `encode_sync_message(decode_sync_message(b)) == b` for every accepted `b`.
 /// Decoding is fully bounds-checked: every read validates the remaining length first, counts and
 /// payload lengths are capped before any allocation, and trailing bytes are rejected.
-namespace fibrine_sync
+namespace fibrine.sync
 
 @derive(Copy, Eq, Show)
 pub enum WireError {
@@ -108,7 +108,7 @@ pub fn decode_sync_message(bytes: [u8]) -> SyncMessage fails { WireError } {
         let payload: Vec<u8> = []
         for j in 0..plen { payload.push(bytes[cursor + j]) }
         cursor += plen
-        ops.push(OpRecord { id: fibrine_core.OpId.new(agent, time, seq), payload: payload })
+        ops.push(OpRecord { id: fibrine.core.OpId.new(agent, time, seq), payload: payload })
     }
     if cursor != bytes.len() { fail WireError.TrailingBytes }
     SyncMessage { from_state: StateVector { clocks: clocks }, ops: ops }

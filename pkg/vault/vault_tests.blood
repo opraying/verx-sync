@@ -1,6 +1,6 @@
-namespace sync_vault
+namespace sync.vault
 
-// Library unit tests for sync_vault (kept here so `blood test` covers the pure library package).
+// Library unit tests for sync.vault (kept here so `blood test` covers the pure library package).
 
 priv fn seed_tag(tag: u8) -> [u8; 32] {
     let s: [u8; 32] = [0u8; 32]
@@ -17,7 +17,7 @@ test "vault_per_doc_key_isolation_and_epoch_rotation" {
     let k_tasks = derive_doc_key(root_ep1, "ws-1", "tasks")
     assert(k_settings != k_tasks)
 
-    let d = sync_state.StateDoc.new("settings", 1u32)
+    let d = sync.state.StateDoc.new("settings", 1u32)
     let _ = d.set_bool("dark", true)
     let env_ep1 = seal_doc_ops(root_ep1, "ws-1", "settings", 1u32, d.ops)?
 

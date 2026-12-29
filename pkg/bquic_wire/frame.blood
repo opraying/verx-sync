@@ -1,4 +1,4 @@
-namespace bquic_wire
+namespace bquic.wire
 
 /// How many packets arrived with which ECN mark (RFC 9000, section 19.3.2).
 @derive(Copy, Eq, Show)

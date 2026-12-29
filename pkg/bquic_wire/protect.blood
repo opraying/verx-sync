@@ -1,4 +1,4 @@
-namespace bquic_wire
+namespace bquic.wire
 
 /// The three ciphers of TLS 1.3 that QUIC uses (RFC 9001, section 5.3).
 @derive(Copy, Eq, Show)
@@ -91,7 +91,7 @@ priv fn expand_label(suite: Suite, secret: [u8], label: str, mut out: [u8]) requ
 
 /// The keys of Initial packets, which anybody can make: `dcid` is the id that the client's first packet went to
 /// (RFC 9001, section 5.2). `of_client`: for the packets that the client sends.
-pub fn Keys.initial(dcid: ConnectionId, of_client: bool) -> Keys needs { bquic_native.Native } {
+pub fn Keys.initial(dcid: ConnectionId, of_client: bool) -> Keys needs { bquic.native.Native } {
     let common = std.crypto.hkdf_sha256_extract(INITIAL_SALT, dcid.bytes[0..dcid.len.to_u64()])
     let secret: [u8; 32] = [0; 32]
     expand_label(.Aes128, common, if of_client { "client in" } else { "server in" }, mut secret)
@@ -99,13 +99,13 @@ pub fn Keys.initial(dcid: ConnectionId, of_client: bool) -> Keys needs { bquic_n
 }
 
 /// The keys that a secret of TLS stands for. Fails `Malformed` when the secret has not the length of the suite's hash.
-pub fn Keys.from_secret(suite: Suite, secret: [u8]) -> Keys needs { bquic_native.Native } fails { Error } {
+pub fn Keys.from_secret(suite: Suite, secret: [u8]) -> Keys needs { bquic.native.Native } fails { Error } {
     if secret.len() != suite.secret_len() { fail .Malformed }
     make_keys(suite, secret, .None)
 }
 
 /// The keys after a key update: a new secret, packet key and IV, and the header key as it was (RFC 9001, section 6.1).
-pub fn Keys.next(k: Keys) -> Keys needs { bquic_native.Native } {
+pub fn Keys.next(k: Keys) -> Keys needs { bquic.native.Native } {
     let secret: [u8; 48] = [0; 48]
     defer std.mem.volatile_zero(mut secret)
     let len = k.suite.secret_len()
@@ -113,7 +113,7 @@ pub fn Keys.next(k: Keys) -> Keys needs { bquic_native.Native } {
     make_keys(k.suite, secret[0..len], .Some(k.hp))
 }
 
-priv fn make_keys(suite: Suite, secret: [u8], hp: Option<[u8; 32]>) -> Keys needs { bquic_native.Native } requires secret.len() == suite.secret_len() {
+priv fn make_keys(suite: Suite, secret: [u8], hp: Option<[u8; 32]>) -> Keys needs { bquic.native.Native } requires secret.len() == suite.secret_len() {
     let len = suite.key_len()
     let key: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut key)
@@ -133,7 +133,7 @@ priv fn make_keys(suite: Suite, secret: [u8], hp: Option<[u8; 32]>) -> Keys need
     if suite is .Aes128 | .Aes256 {
         // Fails for no other length than 16 and 32.
         try { made.aes.init_in_place(key[0..len])? } catch { _ => assert false }
-        made.block = bquic_native.Native.mask_new(made.hp[0..len])
+        made.block = bquic.native.Native.mask_new(made.hp[0..len])
         // OpenSSL had no memory. Blood itself traps then too.
         assert made.block is .Some(_)
     }
@@ -143,14 +143,14 @@ priv fn make_keys(suite: Suite, secret: [u8], hp: Option<[u8; 32]>) -> Keys need
 pub fn Keys.suite(k: Keys) -> Suite { k.suite }
 
 /// Overwrites the keys and ends them.
-pub fn Keys.wipe(move k: Keys) needs { bquic_native.Native } {
+pub fn Keys.wipe(move k: Keys) needs { bquic.native.Native } {
     k.aes.wipe()
     std.mem.volatile_zero(mut k.chacha)
     std.mem.volatile_zero(mut k.iv)
     std.mem.volatile_zero(mut k.hp)
     std.mem.volatile_zero(mut k.secret)
     let Keys { block, .. } = move k
-    if block is .Some(ctx) { bquic_native.Native.mask_free(ctx) }
+    if block is .Some(ctx) { bquic.native.Native.mask_free(ctx) }
 }
 
 /// The IV with the packet number in it, and the path's number before that (RFC 9001, section 5.3, and
@@ -165,10 +165,10 @@ priv fn packet_nonce(iv: [u8; 12], path: u32, pn: u64) -> [u8; 12] {
 
 /// The mask that 16 bytes of the sealed packet give (RFC 9001, sections 5.4.3 and 5.4.4). Its first 5 bytes count.
 @inline
-priv fn Keys.mask(k: Keys, sample: [u8]) -> [u8; 16] needs { bquic_native.Native } requires sample.len() == 16 {
+priv fn Keys.mask(k: Keys, sample: [u8]) -> [u8; 16] needs { bquic.native.Native } requires sample.len() == 16 {
     let mask: [u8; 16] = [0; 16]
     if k.block is .Some(ctx) {
-        let done = bquic_native.Native.mask(ctx, sample, mut mask)
+        let done = bquic.native.Native.mask(ctx, sample, mut mask)
         assert done == 0
     } else {
         let block: [u8; 64] = [0; 64]
@@ -186,7 +186,7 @@ priv fn Keys.mask(k: Keys, sample: [u8]) -> [u8; 16] needs { bquic_native.Native
 ///
 /// Nothing here is certain before `open` has worked with it.
 pub fn Keys.unmask(k: Keys, packet: [u8], pn_at: u64, largest: Option<u64>, mut head: std.bytes.Bytes) -> Bare
-    needs { bquic_native.Native } fails { Error } {
+    needs { bquic.native.Native } fails { Error } {
     // The sample begins where the ciphertext would if the packet number had 4 bytes.
     if pn_at == 0 || pn_at > packet.len() || packet.len() - pn_at < 20 { fail .Truncated }
     uncover(packet, pn_at, k.mask(packet[pn_at + 4..pn_at + 20]), largest, mut head)
@@ -226,7 +226,7 @@ pub fn Keys.open(k: Keys, path: u32, pn: u64, head: [u8], sealed: [u8], mut plai
 /// `pn_len` is what the header was made with. Never the same `pn` twice on one `path` with the same keys: that breaks
 /// the encryption. A packet too short to take a sample from gets PADDING in front of `a`.
 pub fn Keys.seal(k: Keys, path: u32, pn: u64, pn_len: u64, head_at: u64, a: [u8], b: [u8], c: [u8], mut out: std.bytes.Bytes)
-    needs { bquic_native.Native }
+    needs { bquic.native.Native }
     requires pn_len >= 1 && pn_len <= 4 && pn <= MAX_VARINT && head_at < out.len() && out.len() - head_at > pn_len {
     let pn_at = out.len() - pn_len
     let body = a.len() + b.len() + c.len()

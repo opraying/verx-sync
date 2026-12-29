@@ -1,9 +1,9 @@
-/// sync_state — Cycle-Free MovableTree CRDT (Kleppmann et al., IEEE TPDS 2022) (caps: []).
+/// sync.state — Cycle-Free MovableTree CRDT (Kleppmann et al., IEEE TPDS 2022) (caps: []).
 ///
 /// Move operations are totally ordered by `(time, agent)`. When a move arrives out of order,
 /// later moves are undone in reverse order, the incoming move is applied with cycle detection,
 /// and the undone moves are re-applied in timestamp order. Sibling order uses fractional indices.
-namespace sync_state
+namespace sync.state
 
 pub const TREE_ROOT: str = "__ROOT__"
 pub const TREE_TRASH: str = "__TRASH__"

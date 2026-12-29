@@ -1,4 +1,4 @@
-namespace bquic_wire
+namespace bquic.wire
 
 /// The most bytes a connection id has in QUIC v1 (RFC 9000, section 17.2).
 pub const MAX_CID_LEN: u64 = 20

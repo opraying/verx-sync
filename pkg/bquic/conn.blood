@@ -27,23 +27,23 @@ const APP: u64 = 2
 
 /// The keys of one level.
 linear struct Guard {
-    read: Option<bquic_wire.Keys>,
-    write: Option<bquic_wire.Keys>,
+    read: Option<bquic.wire.Keys>,
+    write: Option<bquic.wire.Keys>,
 }
 
 fn Guard.new() -> Guard { Guard { read: .None, write: .None } }
 
-fn set_key(mut slot: Option<bquic_wire.Keys>, move with: Option<bquic_wire.Keys>) needs { bquic_native.Native } {
+fn set_key(mut slot: Option<bquic.wire.Keys>, move with: Option<bquic.wire.Keys>) needs { bquic.native.Native } {
     let old = std.mem.replace(mut slot, move with)
     if move old is .Some(k) { k.wipe() }
 }
 
-fn Guard.wipe(mut g: Guard) needs { bquic_native.Native } {
+fn Guard.wipe(mut g: Guard) needs { bquic.native.Native } {
     set_key(mut g.read, .None)
     set_key(mut g.write, .None)
 }
 
-fn Guard.close(move g: Guard) needs { bquic_native.Native } {
+fn Guard.close(move g: Guard) needs { bquic.native.Native } {
     let Guard { read, write } = move g
     if move read is .Some(k) { k.wipe() }
     if move write is .Some(k) { k.wipe() }
@@ -51,7 +51,7 @@ fn Guard.close(move g: Guard) needs { bquic_native.Native } {
 
 /// One packet number space.
 struct Numbers {
-    got: bquic_recovery.Received,
+    got: bquic.recovery.Received,
     log: Log,
     /// The highest number of ours that the peer acknowledged.
     acked: Option<u64>,
@@ -59,7 +59,7 @@ struct Numbers {
     probes: u64,
 }
 
-fn Numbers.new(ack_delay: u64) -> Numbers { Numbers { got: bquic_recovery.Received.new(ack_delay), log: Log.new(), acked: .None, probes: 0 } }
+fn Numbers.new(ack_delay: u64) -> Numbers { Numbers { got: bquic.recovery.Received.new(ack_delay), log: Log.new(), acked: .None, probes: 0 } }
 
 /// The handshake's bytes at one level.
 struct Crypto {
@@ -69,11 +69,11 @@ struct Crypto {
 
 /// An id that we gave out.
 @derive(Copy)
-struct Mine { seq: u64, cid: bquic_wire.ConnectionId, token: [u8; 16] }
+struct Mine { seq: u64, cid: bquic.wire.ConnectionId, token: [u8; 16] }
 
 /// An id that the peer gave us.
 @derive(Copy)
-struct Theirs { seq: u64, cid: bquic_wire.ConnectionId, token: Option<[u8; 16]> }
+struct Theirs { seq: u64, cid: bquic.wire.ConnectionId, token: Option<[u8; 16]> }
 
 /// One path: two addresses, with packet numbers, ids and measurements of its own.
 struct Way {
@@ -81,7 +81,7 @@ struct Way {
     stage: Stage,
     local: std.sys.SocketAddr,
     remote: std.sys.SocketAddr,
-    net: bquic_recovery.Path,
+    net: bquic.recovery.Path,
     nums: Numbers,
     mine: Vec<Mine>,
     mine_next: u64,
@@ -159,7 +159,7 @@ enum Life {
 
 /// Linear: release it with `destroy`.
 pub linear struct Connection {
-    role: bquic_wire.Role,
+    role: bquic.wire.Role,
     config: TransportConfig,
     /// The latest time the caller named, without `stopped`: how long the program did not run, all in all.
     clock: u64,
@@ -201,8 +201,8 @@ pub linear struct Connection {
     /// Whether the server took it.
     taken: Option<bool>,
     /// 1-RTT keys after and before the present ones.
-    after: Option<bquic_wire.Keys>,
-    before: Option<bquic_wire.Keys>,
+    after: Option<bquic.wire.Keys>,
+    before: Option<bquic.wire.Keys>,
     before_until: u64,
     phase: bool,
     /// Our first packet with the present keys, with its path, and how many there were on all.
@@ -240,19 +240,19 @@ pub linear struct Connection {
     sent_from: std.sys.SocketAddr,
     sent_to: std.sys.SocketAddr,
     /// And their ECN marks.
-    mark: bquic_recovery.Ecn,
-    sent_mark: bquic_recovery.Ecn,
+    mark: bquic.recovery.Ecn,
+    sent_mark: bquic.recovery.Ecn,
     /// What we said last about the limit that keeps us from opening a path.
     path_wish: Option<Item>,
     /// The id that the client made up for the server.
-    first_dcid: bquic_wire.ConnectionId,
+    first_dcid: bquic.wire.ConnectionId,
     /// The server named its own.
     met: bool,
     /// Where its first answer came from. Until then only the application knows whom it called.
     answered: Option<std.sys.SocketAddr>,
-    retry_scid: Option<bquic_wire.ConnectionId>,
+    retry_scid: Option<bquic.wire.ConnectionId>,
     token: std.bytes.Bytes,
-    peer: bquic_wire.Params,
+    peer: bquic.wire.Params,
     has_peer: bool,
 
     streams: Streams,
@@ -299,27 +299,27 @@ pub linear struct Connection {
     /// The frames for each level's next packet, and what they are.
     scraps: Vec<std.bytes.Bytes>,
     notes: Vec<Vec<Item>>,
-    news: bquic_recovery.News,
+    news: bquic.recovery.News,
     items: Vec<Item>,
     nums: Vec<u64>,
-    ranges: Vec<bquic_recovery.Range>,
+    ranges: Vec<bquic.recovery.Range>,
 }
 
 /// Bytes nobody can guess.
-fn random16() -> [u8; 16] needs { bquic_native.Native } {
+fn random16() -> [u8; 16] needs { bquic.native.Native } {
     let b: [u8; 16] = [0; 16]
     // OpenSSL fails here only where the system has no random numbers: then there is no safe connection either.
-    assert bquic_native.Native.random(mut b) == 0
+    assert bquic.native.Native.random(mut b) == 0
     b
 }
 
 /// Another id of ours. With `key` its token can be made again when the connection is forgotten.
-fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic_native.Native } {
+fn new_mine(key: Option<[u8; 32]>, seq: u64) -> Mine needs { bquic.native.Native } {
     let cid = random_cid()
     Mine { seq, cid, token: if key is .Some(k) { reset_token(k, cid) } else { random16() } }
 }
 
-fn random_cid() -> bquic_wire.ConnectionId needs { bquic_native.Native } { bquic_wire.ConnectionId.from_bytes(random16()[0..CID_LEN]) ?? bquic_wire.ConnectionId.empty() }
+fn random_cid() -> bquic.wire.ConnectionId needs { bquic.native.Native } { bquic.wire.ConnectionId.from_bytes(random16()[0..CID_LEN]) ?? bquic.wire.ConnectionId.empty() }
 
 fn check_config(c: TransportConfig) fails { Error } {
     if c.max_udp_payload_size < 1_200 || c.max_udp_payload_size > 65_527 { fail .InvalidConfig { detail: "max_udp_payload_size has to be from 1200 to 65527" } }
@@ -335,9 +335,9 @@ fn check_config(c: TransportConfig) fails { Error } {
     }
     if c.max_send_rate > 0 && c.max_send_rate < 1_200 { fail .InvalidConfig { detail: "max_send_rate has to be 0 or at least 1200" } }
     if c.initial_rtt_ms == 0 || c.initial_rtt_ms > 60_000 { fail .InvalidConfig { detail: "initial_rtt_ms has to be from 1 to 60000" } }
-    let most = bquic_wire.MAX_VARINT
+    let most = bquic.wire.MAX_VARINT
     if c.initial_max_data > most || c.initial_max_stream_data_bidi_local > most || c.initial_max_stream_data_bidi_remote > most || c.initial_max_stream_data_uni > most
-        || c.max_stream_window > most || c.max_connection_window > most || c.initial_max_streams_bidi > bquic_wire.MAX_STREAMS || c.initial_max_streams_uni > bquic_wire.MAX_STREAMS
+        || c.max_stream_window > most || c.max_connection_window > most || c.initial_max_streams_bidi > bquic.wire.MAX_STREAMS || c.initial_max_streams_uni > bquic.wire.MAX_STREAMS
         || c.max_idle_timeout_ms > most || c.max_datagram_frame_size > most || c.max_paths > 256 || c.max_peer_addresses > 255 {
         fail .InvalidConfig { detail: "a limit that QUIC cannot say" }
     }
@@ -353,8 +353,8 @@ priv fn limits_of(c: TransportConfig) -> Limits {
     }
 }
 
-priv fn params_of(c: TransportConfig, scid: bquic_wire.ConnectionId) -> bquic_wire.Params {
-    bquic_wire.Params {
+priv fn params_of(c: TransportConfig, scid: bquic.wire.ConnectionId) -> bquic.wire.Params {
+    bquic.wire.Params {
         initial_scid: .Some(scid)
         max_idle_timeout: c.max_idle_timeout_ms
         initial_max_data: c.initial_max_data
@@ -378,9 +378,9 @@ priv fn params_of(c: TransportConfig, scid: bquic_wire.ConnectionId) -> bquic_wi
 
 /// Everything but the keys. `dcid` is where our packets go.
 priv fn begin(
-    role: bquic_wire.Role, move tls: Tls, move alpn: Vec<str>, config: TransportConfig, me: Mine, dcid: bquic_wire.ConnectionId, first_dcid: bquic_wire.ConnectionId,
+    role: bquic.wire.Role, move tls: Tls, move alpn: Vec<str>, config: TransportConfig, me: Mine, dcid: bquic.wire.ConnectionId, first_dcid: bquic.wire.ConnectionId,
     local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
-) -> Connection needs { bquic_native.Native } {
+) -> Connection needs { bquic.native.Native } {
     let client = role is .Client
     let way = blank_way(0, .Open, new_net(role, config, now), local, remote, now)
     way.mine.push(me)
@@ -396,18 +396,18 @@ priv fn begin(
     Connection {
         role, config: config.clone(), clock: now, stopped: 0, unheard: 0, doubt_until: NEVER, began: now, life: .Open, until: NEVER, bye: .None, bye_owed: false, knocks: 0, ended: .None
         tls: move tls, tls_done: false, confirmed: false, alpn: move alpn
-        initial: Guard { read: .Some(bquic_wire.Keys.initial(first_dcid, !client)), write: .Some(bquic_wire.Keys.initial(first_dcid, client)) }
+        initial: Guard { read: .Some(bquic.wire.Keys.initial(first_dcid, !client)), write: .Some(bquic.wire.Keys.initial(first_dcid, client)) }
         handshake: Guard.new(), app: Guard.new(), zero: Guard.new(), zero_until: NEVER, tickets: std.VecDeque.new(), tokens: [], tokens_told: 0, given: [], recalled: .None, taken: .None, after: .None, before: .None, before_until: NEVER, phase: false, phase_sent: .None, sealed: 0, forged: 0
         crypto: move crypto, early: [Numbers.new(0), Numbers.new(0)], held: []
         ways: [move way], multi: false, paths_ours: std.u64.saturating_sub(config.max_paths, 1).to_u32(), paths_theirs: 0, alone_until: NEVER, probes: [], former: .None, strays: std.VecDeque.new(), back: 0, nat: Nat.new(), observed: 0
-        here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, answered: .None, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic_wire.Params {}, has_peer: false
+        here: local, there: remote, sent_from: local, sent_to: remote, mark: .NotEct, sent_mark: .NotEct, path_wish: .None, first_dcid, met: !client, answered: .None, retry_scid: .None, token: std.bytes.Bytes.new(), peer: bquic.wire.Params {}, has_peer: false
         streams: Streams { fair: config.send_fairness, held_most: if config.send_window == 0 { std.u64.MAX } else { config.send_window }, ..Streams.new(if client { 0 } else { 1 }, limits_of(config), config.max_stream_window, config.max_connection_window, now) }, owed: []
         datagrams_out: std.VecDeque.new(), datagrams_in: std.VecDeque.new(), datagrams_told: false, datagrams_out_cost: 0, datagrams_in_cost: 0, datagrams_full: false
         heard_at: now, asked_at: NEVER, kept_at: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0
         spins: config.allow_spin && random16()[0] & 7 != 0, udp_recv: 0, udp_bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, pkt_gone: 0, bytes_gone: 0
         trace: Trace.begun(config, role, params_of(config, me.cid), dcid, first_dcid, local, remote, now), rhythm: Rhythm {}, level_at: 0, leveled: 0
         wide: false, plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), scraps: move scraps, notes: move notes
-        news: bquic_recovery.News {}, items: [], nums: [], ranges: []
+        news: bquic.recovery.News {}, items: [], nums: [], ranges: []
     }
 }
 
@@ -415,7 +415,7 @@ priv fn begin(
 /// with a raw key it may be empty.
 pub fn Connection.client_with_tls(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
-) -> Connection needs { bquic_native.Native } fails { Error } {
+) -> Connection needs { bquic.native.Native } fails { Error } {
     Connection.client_with_ticket(tls, server_name, transport, local_addr, remote_addr, now_ns, b"")?
 }
 
@@ -424,7 +424,7 @@ pub fn Connection.client_with_tls(
 /// it, it goes again after the handshake by itself. A ticket that is no good leads to an ordinary handshake.
 pub fn Connection.client_with_ticket(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8],
-) -> Connection needs { bquic_native.Native } fails { Error } {
+) -> Connection needs { bquic.native.Native } fails { Error } {
     Connection.client_returning(tls, server_name, transport, local_addr, remote_addr, now_ns, ticket, b"")?
 }
 
@@ -432,7 +432,7 @@ pub fn Connection.client_with_ticket(
 /// A server that does not take the token does as if there were none.
 pub fn Connection.client_returning(
     tls: ClientTlsCtx, server_name: str, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64, ticket: [u8], token: [u8],
-) -> Connection needs { bquic_native.Native } fails { Error } {
+) -> Connection needs { bquic.native.Native } fails { Error } {
     if token.len() > TOKEN_MOST { fail .InvalidArgument { detail: "a token has 512 bytes at most" } }
     check_config(transport)?
     if transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_) { fail .InvalidConfig { detail: "only a server prefers an address" } }
@@ -448,25 +448,25 @@ pub fn Connection.client_returning(
 }
 
 /// The header of a packet that a client may begin with.
-fn first_packet(pkt: [u8]) -> bquic_wire.PacketHeader fails { Error } {
-    let h = bquic_wire.parse_packet_header(pkt, CID_LEN) catch { _ => fail .ProtocolError { detail: "no QUIC packet" } }
-    if !(h.kind is .Initial) || pkt.len() < bquic_wire.MIN_INITIAL_DATAGRAM || h.dcid.len() < 8 { fail .ProtocolError { detail: "not a client's first packet" } }
+fn first_packet(pkt: [u8]) -> bquic.wire.PacketHeader fails { Error } {
+    let h = bquic.wire.parse_packet_header(pkt, CID_LEN) catch { _ => fail .ProtocolError { detail: "no QUIC packet" } }
+    if !(h.kind is .Initial) || pkt.len() < bquic.wire.MIN_INITIAL_DATAGRAM || h.dcid.len() < 8 { fail .ProtocolError { detail: "not a client's first packet" } }
     h
 }
 
 /// `scid` and `dcid`: those of the client's packet. `original`: where its very first one went, when this one answers a Retry.
 /// `proven`: it is known to be at `remote`.
 fn serve(
-    tls: ServerTlsCtx, scid: bquic_wire.ConnectionId, dcid: bquic_wire.ConnectionId, original: Option<bquic_wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
-) -> Connection needs { bquic_native.Native } fails { Error } {
+    tls: ServerTlsCtx, scid: bquic.wire.ConnectionId, dcid: bquic.wire.ConnectionId, original: Option<bquic.wire.ConnectionId>, proven: bool, transport: TransportConfig, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64,
+) -> Connection needs { bquic.native.Native } fails { Error } {
     check_config(transport)?
     if transport.empty_cid { fail .InvalidConfig { detail: "a server needs connection ids" } }
     let (me, second) = (new_mine(transport.reset_key, 0), new_mine(transport.reset_key, 1))
     let prefers = transport.preferred_v4 is .Some(_) || transport.preferred_v6 is .Some(_)
     let params = std.bytes.Bytes.new()
-    bquic_wire.Params {
+    bquic.wire.Params {
         preferred_address: if prefers {
-            .Some(bquic_wire.PreferredAddress {
+            .Some(bquic.wire.PreferredAddress {
                 v4: transport.preferred_v4 ?? std.sys.SocketAddr.unspecified(0), v6: transport.preferred_v6 ?? std.sys.SocketAddr.unspecified_v6(0)
                 cid: second.cid, reset_token: second.token
             })
@@ -475,7 +475,7 @@ fn serve(
     }.encode(mut params)
     // An old ticket only counts while all we allow is as it was. No ids in it, they are new each time.
     let limits = std.bytes.Bytes.new()
-    if transport.early_data { params_of(transport, bquic_wire.ConnectionId.empty()).encode(mut limits) }
+    if transport.early_data { params_of(transport, bquic.wire.ConnectionId.empty()).encode(mut limits) }
     let session = Tls.server(tls, params.view_of(), limits.view_of())?
     let c = begin(.Server, move session, [], transport, me, scid, dcid, local, remote, now)
     if prefers {
@@ -495,7 +495,7 @@ fn serve(
 /// Do not give the packet to `read_packet` again: it would count twice for what may go to an address nobody has proven yet.
 pub fn Connection.server_with_tls(
     tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
-) -> Connection needs { bquic_native.Native } fails { Error } {
+) -> Connection needs { bquic.native.Native } fails { Error } {
     Connection.server_marked(tls, .None, initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
 }
 
@@ -503,17 +503,17 @@ pub fn Connection.server_with_tls(
 /// than 10 seconds ago.
 pub fn Connection.server_after_retry(
     secret: [u8; 32], tls: ServerTlsCtx, initial_pkt: [u8], transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
-) -> Connection needs { bquic_native.Native } fails { Error } {
+) -> Connection needs { bquic.native.Native } fails { Error } {
     Connection.server_marked(tls, .Some(secret), initial_pkt, .NotEct, transport, local_addr, remote_addr, now_ns)?
 }
 
 /// Either of them, with the ECN mark that the packet came with, as `Burst.ecn` gives it. Whoever uses `read_marked` needs it
 /// here too: a client that misses one of its marks sends no more. `secret`: the packet has to answer a Retry made with it.
 pub fn Connection.server_marked(
-    tls: ServerTlsCtx, secret: Option<[u8; 32]>, initial_pkt: [u8], ecn: bquic_recovery.Ecn, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
-) -> Connection needs { bquic_native.Native } fails { Error } {
+    tls: ServerTlsCtx, secret: Option<[u8; 32]>, initial_pkt: [u8], ecn: bquic.recovery.Ecn, transport: TransportConfig, local_addr: std.sys.SocketAddr, remote_addr: std.sys.SocketAddr, now_ns: u64,
+) -> Connection needs { bquic.native.Native } fails { Error } {
     let h = first_packet(initial_pkt)?
-    let original: Option<bquic_wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
+    let original: Option<bquic.wire.ConnectionId> = if secret is .Some(s) { original_of(s, initial_pkt[h.token_at..h.token_at + h.token_len], remote_addr, now_ns) } else { .None }
     if secret is .Some(_) && original is .None { fail .ProtocolError { detail: "not a token of ours" } }
     let c = serve(tls, h.scid, h.dcid, original, original is .Some(_), transport, local_addr, remote_addr, now_ns)?
     // An error says that the client broke the rules: then the connection closes, and has to say so.
@@ -525,7 +525,7 @@ pub fn Connection.server_marked(
     c
 }
 
-pub fn Connection.destroy(move c: Connection) needs { bquic_native.Native } {
+pub fn Connection.destroy(move c: Connection) needs { bquic.native.Native } {
     let Connection { tls, initial, handshake, app, zero, tickets, after, before, .. } = move c
     tls.close()
     zero.close()
@@ -539,7 +539,7 @@ pub fn Connection.destroy(move c: Connection) needs { bquic_native.Native } {
 
 // The handshake.
 
-priv fn suite_of(id: u16) -> bquic_wire.Suite fails { Violation } {
+priv fn suite_of(id: u16) -> bquic.wire.Suite fails { Violation } {
     match id {
         0x1301 => .Aes128,
         0x1302 => .Aes256,
@@ -549,7 +549,7 @@ priv fn suite_of(id: u16) -> bquic_wire.Suite fails { Violation } {
 }
 
 /// Takes what a step of TLS brought forth.
-fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic_native.Native } fails { Violation } {
+fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic.native.Native } fails { Violation } {
     let why = "the TLS handshake failed"
     let alert: Option<u8> = .None
     while c.tls.next() is .Some(news) {
@@ -559,7 +559,7 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic_n
                 let _ = c.crypto[l].out.write(c.tls.data(at, len), NEVER)
             },
             .Secret { level, reads, suite, at, len } => {
-                let made = bquic_wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
+                let made = bquic.wire.Keys.from_secret(suite_of(suite)?, c.tls.data(at, len)) catch { _ => fail Violation { code: 0x01, why: "a secret of the wrong length" } }
                 match level {
                     .Initial => made.wipe(),
                     .Early => if reads { set_key(mut c.zero.read, .Some(move made)) } else { set_key(mut c.zero.write, .Some(move made)) },
@@ -575,12 +575,12 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic_n
                 }
             },
             .Params { at, len } => {
-                let p = bquic_wire.Params.decode(c.tls.data(at, len), c.role is .Client) catch { _ => fail Violation { code: 0x08, why: "transport parameters that make no sense" } }
+                let p = bquic.wire.Params.decode(c.tls.data(at, len), c.role is .Client) catch { _ => fail Violation { code: 0x08, why: "transport parameters that make no sense" } }
                 c.meet(move p, now)?
             },
             .Remembered { at, len } => {
                 // They were read once already, when the ticket came.
-                let p = bquic_wire.Params.decode(c.tls.data(at, len), true) catch { _ => fail Violation { code: 0x01, why: "a ticket that makes no sense" } }
+                let p = bquic.wire.Params.decode(c.tls.data(at, len), true) catch { _ => fail Violation { code: 0x01, why: "a ticket that makes no sense" } }
                 c.recalled = .Some(limits_in(p))
                 c.trace.restored(p, now)
                 c.streams.set_peer(limits_in(p))
@@ -603,7 +603,7 @@ fn Connection.hear(mut c: Connection, state: TlsState, now: u64) needs { bquic_n
     if state is .Done && !c.tls_done { c.complete(now)? }
 }
 
-priv fn limits_in(p: bquic_wire.Params) -> Limits {
+priv fn limits_in(p: bquic.wire.Params) -> Limits {
     Limits {
         data: p.initial_max_data, bidi_local: p.initial_max_stream_data_bidi_local, bidi_remote: p.initial_max_stream_data_bidi_remote
         uni: p.initial_max_stream_data_uni, streams_bidi: p.initial_max_streams_bidi, streams_uni: p.initial_max_streams_uni
@@ -613,7 +613,7 @@ priv fn limits_in(p: bquic_wire.Params) -> Limits {
 }
 
 /// The server has said whether it took our 0-RTT.
-priv fn Connection.end_early(mut c: Connection, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.end_early(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
     let .Some(old) = c.recalled else { return }
     let (new, taken) = (limits_in(c.peer), c.tls.early_taken())
     c.recalled = .None
@@ -636,7 +636,7 @@ fn Connection.forget_sent(mut c: Connection, now: u64) {
 }
 
 /// Takes the peer's transport parameters.
-fn Connection.meet(mut c: Connection, move p: bquic_wire.Params, now: u64) needs { bquic_native.Native } fails { Violation } {
+fn Connection.meet(mut c: Connection, move p: bquic.wire.Params, now: u64) needs { bquic.native.Native } fails { Violation } {
     // RFC 9000, section 7.3: nobody on the way changed the ids.
     if p.initial_scid != .Some(c.ways[0].theirs[0].cid) { fail Violation { code: 0x08, why: "another connection id than in the packets" } }
     if c.role is .Client && (p.original_dcid != .Some(c.first_dcid) || p.retry_scid != c.retry_scid) { fail Violation { code: 0x08, why: "the server answers another packet" } }
@@ -664,7 +664,7 @@ fn Connection.meet(mut c: Connection, move p: bquic_wire.Params, now: u64) needs
     c.ways[0].net.idle_timeout(c.silence())
 }
 
-priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic_native.Native } fails { Violation } {
+priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic.native.Native } fails { Violation } {
     if !c.has_peer { fail Violation { code: 0x16d, why: "no transport parameters" } }
     let chosen = c.tls.alpn()
     let agreed = if chosen is .Some(name) { c.role is .Server || c.alpn.contains(name) } else { false }
@@ -683,7 +683,7 @@ priv fn Connection.complete(mut c: Connection, now: u64) needs { bquic_native.Na
 }
 
 /// The handshake's keys go (RFC 9001, section 4.9.2).
-fn Connection.confirm(mut c: Connection, now: u64) needs { bquic_native.Native } {
+fn Connection.confirm(mut c: Connection, now: u64) needs { bquic.native.Native } {
     if c.confirmed { return }
     c.confirmed = true
     c.streams.events.push_back(.HandshakeConfirmed)
@@ -696,7 +696,7 @@ fn Connection.confirm(mut c: Connection, now: u64) needs { bquic_native.Native }
     }
 }
 
-fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic_native.Native } {
+fn Connection.forget_level(mut c: Connection, l: u64, now: u64) needs { bquic.native.Native } {
     let had = if l == INITIAL { c.initial.write is .Some(_) } else { c.handshake.write is .Some(_) }
     if !had { return }
     if l == INITIAL { c.initial.wipe() } else { c.handshake.wipe() }
@@ -757,8 +757,8 @@ fn Connection.fault(mut c: Connection, v: Violation, frame: u64, now: u64) {
 }
 
 /// Ends the connection and appends the packet that says so to `out`. Gives its length, 0 when there is none to send.
-pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic_native.Native } fails { Error } {
-    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+pub fn Connection.close(mut c: Connection, app_error_code: u64, reason: str, mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } fails { Error } {
+    if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     let _ = c.tell_time(now_ns)
     if c.life == .Open {
         c.life = .Closing
@@ -820,7 +820,7 @@ priv fn Connection.next_due(c: Connection) -> Option<u64> {
 
 /// Does what is due. Packets may have to be written after it. Fails with `Timeout` when the connection is over for lack
 /// of an answer, or of a path.
-pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     let now = c.tell_time(now_ns)
     if c.life == .Closed { return }
     if c.life != .Open {
@@ -850,7 +850,7 @@ pub fn Connection.handle_expiry(mut c: Connection, now_ns: u64) needs { bquic_na
 
 // What there is to know.
 
-pub fn Connection.role(c: Connection) -> bquic_wire.Role { c.role }
+pub fn Connection.role(c: Connection) -> bquic.wire.Role { c.role }
 pub fn Connection.is_handshake_completed(c: Connection) -> bool { c.tls_done }
 
 /// Client: whether what is written now goes out before the handshake is complete. The server cannot tell it from a copy that
@@ -894,14 +894,14 @@ pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> { c.ended.clone
 
 /// The application protocol. A server knows it once it has read the client's first message, so before its first word to the client
 /// and for 0-RTT; until the handshake is complete anybody may have written that message.
-pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic_native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
+pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done || c.role is .Server { c.tls.alpn() } else { .None } }
 
 /// The TLS name of the key exchange both agreed on, such as `X25519MLKEM768`.
-pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic_native.Native } { if c.tls_done { c.tls.group() } else { .None } }
+pub fn Connection.negotiated_group(c: Connection) -> Option<str> needs { bquic.native.Native } { if c.tls_done { c.tls.group() } else { .None } }
 
 /// `len` bytes that both ends get alike and nobody else can know, for the application's own use (RFC 8446, section 7.5). Each
 /// `label` and `context` gives others.
-pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8], len: u64) -> std.bytes.Bytes needs { bquic_native.Native } fails { Error } {
+pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8], len: u64) -> std.bytes.Bytes needs { bquic.native.Native } fails { Error } {
     if len == 0 || len > 4_096 || context.len > 65_535 || label.len() > 200 { fail .InvalidArgument { detail: "from 1 to 4096 bytes, for a label of at most 200 and a context of at most 65535" } }
     if !c.tls_done { fail .InvalidState { detail: "the handshake is not complete" } }
     let out = std.bytes.Bytes.zeroed(len)
@@ -910,12 +910,12 @@ pub fn Connection.export_keying_material(c: Connection, label: str, context: [u8
 }
 
 /// The Ed25519 key that the peer has proven to hold.
-pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic_native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
+pub fn Connection.peer_raw_key(c: Connection) -> Option<[u8; 32]> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_key() } else { .None } }
 
 /// The certificates by which the peer has proven who it is, in DER: its own first, then those up to the root that we trust. Empty
 /// until the handshake is completed, and also where nobody has proven who this is: with raw keys, with `InsecureSkipVerify`,
 /// and for a client that showed none with `client_cert_optional`. After a ticket there may be only the peer's own.
-pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic_native.Native } { if c.tls_done { c.tls.peer_certs() } else { [] } }
+pub fn Connection.peer_certs(c: Connection) -> Vec<std.bytes.Bytes> needs { bquic.native.Native } { if c.tls_done { c.tls.peer_certs() } else { [] } }
 
 pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .Some(c.ways[c.chief()].remote) }
 
@@ -923,8 +923,8 @@ pub fn Connection.remote_addr(c: Connection) -> Option<std.sys.SocketAddr> { .So
 fn Connection.cid_len(c: Connection) -> u64 { if c.config.empty_cid { 0 } else { CID_LEN } }
 
 /// The ids that packets for this connection carry.
-pub fn Connection.local_scids(c: Connection) -> Vec<bquic_wire.ConnectionId> {
-    let all: Vec<bquic_wire.ConnectionId> = []
+pub fn Connection.local_scids(c: Connection) -> Vec<bquic.wire.ConnectionId> {
+    let all: Vec<bquic.wire.ConnectionId> = []
     if c.config.empty_cid { return all }
     for w in c.ways { for m in w.mine { all.push(m.cid) } }
     if c.role is .Server && !c.confirmed { all.push(c.first_dcid) }
@@ -982,51 +982,51 @@ fn Connection.usable(c: Connection) fails { Error } {
     fail .InvalidState { detail: "the connection has ended" }
 }
 
-pub fn Connection.open_bidi_stream(mut c: Connection) -> bquic_wire.StreamId fails { Error } {
+pub fn Connection.open_bidi_stream(mut c: Connection) -> bquic.wire.StreamId fails { Error } {
     c.usable()?
     c.streams.open(false, c.clock)?
 }
 
-pub fn Connection.open_uni_stream(mut c: Connection) -> bquic_wire.StreamId fails { Error } {
+pub fn Connection.open_uni_stream(mut c: Connection) -> bquic.wire.StreamId fails { Error } {
     c.usable()?
     c.streams.open(true, c.clock)?
 }
 
 /// Takes as many bytes as there is room for and gives how many. The end counts, with `fin`, once all were taken.
 /// `Event.StreamWritable` tells when more can follow.
-pub fn Connection.stream_write(mut c: Connection, id: bquic_wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
+pub fn Connection.stream_write(mut c: Connection, id: bquic.wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
     c.usable()?
     c.streams.write(id, data, fin)?
 }
 
-pub fn Connection.stream_finish(mut c: Connection, id: bquic_wire.StreamId) fails { Error } { let _ = c.stream_write(id, b"", true)? }
+pub fn Connection.stream_finish(mut c: Connection, id: bquic.wire.StreamId) fails { Error } { let _ = c.stream_write(id, b"", true)? }
 
 /// Appends at most `max_bytes` to `out`.
-pub fn Connection.stream_read(mut c: Connection, id: bquic_wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> StreamRead fails { Error } {
+pub fn Connection.stream_read(mut c: Connection, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max_bytes: u64) -> StreamRead fails { Error } {
     c.streams.read(id, mut out, max_bytes, c.clock, c.ways[c.chief()].net.stats().smoothed_rtt)?
 }
 
-pub fn Connection.stream_reset(mut c: Connection, id: bquic_wire.StreamId, app_error_code: u64) fails { Error } {
-    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+pub fn Connection.stream_reset(mut c: Connection, id: bquic.wire.StreamId, app_error_code: u64) fails { Error } {
+    if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     c.streams.reset(id, app_error_code)?
 }
 
-pub fn Connection.stream_stop_sending(mut c: Connection, id: bquic_wire.StreamId, app_error_code: u64) fails { Error } {
-    if app_error_code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+pub fn Connection.stream_stop_sending(mut c: Connection, id: bquic.wire.StreamId, app_error_code: u64) fails { Error } {
+    if app_error_code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     c.streams.stop(id, app_error_code, c.clock)?
 }
 
 /// How many streams of a kind the peer may have open at once from now on. What it was allowed before it keeps, so fewer are so
 /// only once enough have ended.
 pub fn Connection.set_max_streams(mut c: Connection, uni: bool, n: u64) fails { Error } {
-    if n > bquic_wire.MAX_STREAMS { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    if n > bquic.wire.MAX_STREAMS { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
     c.streams.set_streams(uni, n)
 }
 
 /// How much the peer may have under way on all streams together that nobody has read, from now on; `max_connection_window` no
 /// longer counts. What it was allowed before it keeps.
 pub fn Connection.set_receive_window(mut c: Connection, n: u64) fails { Error } {
-    if n > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
+    if n > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a limit that QUIC cannot say" } }
     c.streams.set_window(n)
 }
 
@@ -1035,23 +1035,23 @@ pub fn Connection.set_send_window(mut c: Connection, n: u64) { c.streams.set_hel
 
 /// Streams of a higher priority are sent first, and the others only when none of these has anything that may go. Every stream begins
 /// with 0. Counts at once, also for what was written before.
-pub fn Connection.set_stream_priority(mut c: Connection, id: bquic_wire.StreamId, priority: i32) fails { Error } { c.streams.rank(id, .Some(priority), .None)? }
+pub fn Connection.set_stream_priority(mut c: Connection, id: bquic.wire.StreamId, priority: i32) fails { Error } { c.streams.rank(id, .Some(priority), .None)? }
 
 /// Whether the stream takes turns with those of its priority (RFC 9218, section 4.2). If not, it goes before those that do, and as
 /// a whole; of several such, the one opened first. Every stream begins with `TransportConfig.send_fairness`.
-pub fn Connection.set_stream_incremental(mut c: Connection, id: bquic_wire.StreamId, incremental: bool) fails { Error } { c.streams.rank(id, .None, .Some(incremental))? }
+pub fn Connection.set_stream_incremental(mut c: Connection, id: bquic.wire.StreamId, incremental: bool) fails { Error } { c.streams.rank(id, .None, .Some(incremental))? }
 
 /// Binds the data that the stream sends to a path, or holds it back; also what goes again after a loss. A reset goes at once
 /// whatever this says. When the path closes (`Event.PathClosed`), the stream waits until this is called again. Other streams
 /// don't: what waits fills this stream's own room only.
-pub fn Connection.set_stream_affinity(mut c: Connection, id: bquic_wire.StreamId, affinity: StreamAffinity) fails { Error } { c.streams.bind(id, affinity)? }
+pub fn Connection.set_stream_affinity(mut c: Connection, id: bquic.wire.StreamId, affinity: StreamAffinity) fails { Error } { c.streams.bind(id, affinity)? }
 
-pub fn Connection.stream_state(c: Connection, id: bquic_wire.StreamId) -> StreamState fails { Error } { c.streams.state(id)? }
+pub fn Connection.stream_state(c: Connection, id: bquic.wire.StreamId) -> StreamState fails { Error } { c.streams.state(id)? }
 
 /// The longest datagram that can be sent now; 0 when the peer takes none.
 pub fn Connection.max_datagram_size(c: Connection) -> u64 {
     // The frame's type and length, the packet's first byte, number and tag.
-    let around = 3 + 1 + bquic_wire.MAX_CID_LEN + 4 + bquic_wire.TAG_LEN
+    let around = 3 + 1 + bquic.wire.MAX_CID_LEN + 4 + bquic.wire.TAG_LEN
     // In 0-RTT also the version, our id, and three lengths, one of them of two bytes.
     if c.can_send_early() { around += 4 + c.cid_len() + 4 }
     let frame = std.u64.saturating_sub(c.peer.max_datagram_frame_size, 3)

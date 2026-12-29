@@ -1,5 +1,5 @@
 /// How often each end acknowledges what the other sends (draft-ietf-quic-ack-frequency). The rules for our own ACKs are in
-/// `bquic_recovery.Received`.
+/// `bquic.recovery.Received`.
 namespace bquic
 
 /// What we ask of the peer's ACKs. The fewer there are, the less both have to do, and the later we learn that something was lost.

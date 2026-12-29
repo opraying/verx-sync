@@ -1,10 +1,10 @@
-/// sync_stress — Deterministic 4-peer chaos/fuzz/convergence test suite (caps: []).
+/// sync.stress — Deterministic 4-peer chaos/fuzz/convergence test suite (caps: []).
 ///
 /// Exercises out-of-order delivery, duplicate packets, network partitions & heals,
 /// concurrent MovableList moves, concurrent cyclic MovableTree moves, RichText + undo/redo,
 /// mid-run Shallow Snapshot compaction + NeedsFreshSnapshot fallback, and mid-sync
 /// workspace key rotation + device revocation.
-namespace sync_stress
+namespace sync.stress
 
 pub struct Rng {
     pub state: u64
@@ -29,14 +29,14 @@ pub fn Rng.range(mut r: Rng, bound: u64) -> u64 {
 }
 
 /// Deterministic Fisher-Yates shuffle + random duplicate injection for chaos delivery.
-pub fn chaos_shuffle_and_dup(mut rng: Rng, ops: Vec<sync_state.StateOp>) -> Vec<sync_state.StateOp> {
-    let out: Vec<sync_state.StateOp> = ops.clone()
+pub fn chaos_shuffle_and_dup(mut rng: Rng, ops: Vec<sync.state.StateOp>) -> Vec<sync.state.StateOp> {
+    let out: Vec<sync.state.StateOp> = ops.clone()
     let n: u64 = out.len()
     if n > 1u64 {
         let i: u64 = n - 1u64
         while i > 0u64 {
             let j: u64 = rng.range(i + 1u64)
-            let tmp: sync_state.StateOp = out[i].clone()
+            let tmp: sync.state.StateOp = out[i].clone()
             out[i] = out[j].clone()
             out[j] = tmp
             i -= 1u64
@@ -67,7 +67,7 @@ priv fn has_duplicate_str(xs: Vec<str>) -> bool {
 }
 
 /// Verify no cycles and no orphan/ghost loops in `MovableTree` for every known node.
-priv fn verify_tree_acyclic_and_bounded(doc: sync_state.StateDoc, tree_name: str, nodes: Vec<str>) -> bool {
+priv fn verify_tree_acyclic_and_bounded(doc: sync.state.StateDoc, tree_name: str, nodes: Vec<str>) -> bool {
     if !doc.tree_is_cycle_free(tree_name.clone()) {
         return false
     }
@@ -94,7 +94,7 @@ priv fn verify_tree_acyclic_and_bounded(doc: sync_state.StateDoc, tree_name: str
     true
 }
 
-priv fn apply_random_op(mut doc: sync_state.StateDoc, mut rng: Rng, step: u64) {
+priv fn apply_random_op(mut doc: sync.state.StateDoc, mut rng: Rng, step: u64) {
     let kind: u64 = rng.range(12u64)
     let rec_ids: Vec<str> = ["t0", "t1", "t2", "t3", "t4"]
     let tags: Vec<str> = ["urgent", "sync", "ui", "crypto"]
@@ -168,7 +168,7 @@ priv fn apply_random_op(mut doc: sync_state.StateDoc, mut rng: Rng, step: u64) {
 }
 
 /// Assert two peers converged to 100% semantically identical state across ALL containers.
-priv fn assert_peers_converged(a: sync_state.StateDoc, b: sync_state.StateDoc) {
+priv fn assert_peers_converged(a: sync.state.StateDoc, b: sync.state.StateDoc) {
     // 1. Settings
     assert(a.get_bool("ui.dark", false) == b.get_bool("ui.dark", false))
     assert(a.get_str("ui.theme", "") == b.get_str("ui.theme", ""))
@@ -180,8 +180,8 @@ priv fn assert_peers_converged(a: sync_state.StateDoc, b: sync_state.StateDoc) {
     // 3. Records + OR-Set tags
     let rec_ids: Vec<str> = ["t0", "t1", "t2", "t3", "t4"]
     for rid in rec_ids {
-        let ra: Option<sync_state.Record> = a.get_record("todo", rid.clone())
-        let rb: Option<sync_state.Record> = b.get_record("todo", rid.clone())
+        let ra: Option<sync.state.Record> = a.get_record("todo", rid.clone())
+        let rb: Option<sync.state.Record> = b.get_record("todo", rid.clone())
         assert(ra == rb)
     }
 
@@ -208,28 +208,28 @@ priv fn assert_peers_converged(a: sync_state.StateDoc, b: sync_state.StateDoc) {
     assert(a.plain_text() == b.plain_text())
 }
 
-priv fn sync_group_chaos(mut docs: Vec<sync_state.StateDoc>, indices: Vec<u64>, mut rng: Rng) {
+priv fn sync_group_chaos(mut docs: Vec<sync.state.StateDoc>, indices: Vec<u64>, mut rng: Rng) {
     // Collect missing ops from each peer in group, shuffle + duplicate, then deliver
-    let all_ops: Vec<sync_state.StateOp> = Vec.new<sync_state.StateOp>()
+    let all_ops: Vec<sync.state.StateOp> = Vec.new<sync.state.StateOp>()
     for idx in indices {
-        let ops: Vec<sync_state.StateOp> = docs[idx].missing_ops_for(sync_core.StateVector.new())
+        let ops: Vec<sync.state.StateOp> = docs[idx].missing_ops_for(sync.core.StateVector.new())
         for op in ops {
             all_ops.push(op.clone())
         }
     }
     for idx in indices {
-        let delivered: Vec<sync_state.StateOp> = chaos_shuffle_and_dup(mut rng, all_ops.clone())
+        let delivered: Vec<sync.state.StateOp> = chaos_shuffle_and_dup(mut rng, all_ops.clone())
         let _ = docs[idx].apply_remote_ops(delivered)
     }
 }
 
 test "chaos_4_peers_out_of_order_duplicates_partition_heal_all_containers" {
     let rng: Rng = Rng.new(0x5645_5258_4D33_0001u64)
-    let docs: Vec<sync_state.StateDoc> = [
-        sync_state.StateDoc.new("chaos-doc", 1u32),
-        sync_state.StateDoc.new("chaos-doc", 2u32),
-        sync_state.StateDoc.new("chaos-doc", 3u32),
-        sync_state.StateDoc.new("chaos-doc", 4u32),
+    let docs: Vec<sync.state.StateDoc> = [
+        sync.state.StateDoc.new("chaos-doc", 1u32),
+        sync.state.StateDoc.new("chaos-doc", 2u32),
+        sync.state.StateDoc.new("chaos-doc", 3u32),
+        sync.state.StateDoc.new("chaos-doc", 4u32),
     ]
 
     // Seed initial shared list items and tree nodes on peer 0, sync to all
@@ -283,11 +283,11 @@ test "chaos_4_peers_out_of_order_duplicates_partition_heal_all_containers" {
 
 test "chaos_mid_run_shallow_compaction_needs_fresh_snapshot_and_bootstrap" {
     let rng: Rng = Rng.new(0x5645_5258_4D33_0002u64)
-    let docs: Vec<sync_state.StateDoc> = [
-        sync_state.StateDoc.new("shallow-chaos", 1u32),
-        sync_state.StateDoc.new("shallow-chaos", 2u32),
-        sync_state.StateDoc.new("shallow-chaos", 3u32),
-        sync_state.StateDoc.new("shallow-chaos", 4u32),
+    let docs: Vec<sync.state.StateDoc> = [
+        sync.state.StateDoc.new("shallow-chaos", 1u32),
+        sync.state.StateDoc.new("shallow-chaos", 2u32),
+        sync.state.StateDoc.new("shallow-chaos", 3u32),
+        sync.state.StateDoc.new("shallow-chaos", 4u32),
     ]
 
     // Peers 0, 1, 2 edit heavily while Peer 3 stays offline (stale SV)
@@ -300,18 +300,18 @@ test "chaos_mid_run_shallow_compaction_needs_fresh_snapshot_and_bootstrap" {
     sync_group_chaos(mut docs, [0u64, 1u64, 2u64], mut rng)
 
     // Peer 0 compacts to a ShallowSnapshot mid-run!
-    let shallow: sync_state.ShallowSnapshot = docs[0].compact_shallow()
-    let compacted_p0: sync_state.StateDoc = sync_state.StateDoc.from_shallow_snapshot(shallow.clone(), 1u32)
+    let shallow: sync.state.ShallowSnapshot = docs[0].compact_shallow()
+    let compacted_p0: sync.state.StateDoc = sync.state.StateDoc.from_shallow_snapshot(shallow.clone(), 1u32)
 
     // Stale Peer 3 (empty SV) MUST get NeedsFreshSnapshot when trying delta sync against compacted Peer 0
-    let boundary_res: sync_state.ShallowApplyResult = compacted_p0.apply_remote_with_boundary(
+    let boundary_res: sync.state.ShallowApplyResult = compacted_p0.apply_remote_with_boundary(
         docs[3].sv.clone(),
-        Vec.new<sync_state.StateOp>(),
+        Vec.new<sync.state.StateOp>(),
     )
     assert(boundary_res == .NeedsFreshSnapshot)
 
     // Peer 3 bootstraps from ShallowSnapshot!
-    let p3_boot: sync_state.StateDoc = sync_state.StateDoc.from_shallow_snapshot(shallow, 4u32)
+    let p3_boot: sync.state.StateDoc = sync.state.StateDoc.from_shallow_snapshot(shallow, 4u32)
     docs[0] = compacted_p0
     docs[3] = p3_boot
 
@@ -334,7 +334,7 @@ priv fn seal_epoch_ops(
     doc_id: str,
     epoch: u64,
     nonce_id: u64,
-    ops: Vec<sync_state.StateOp>,
+    ops: Vec<sync.state.StateOp>,
 ) -> Vec<u8> {
     let key: [u8; 32] = std.crypto.hmac_sha256(root_key[..], std.bytes.of_str("stress-doc|${ws_id}|${doc_id}|ep:${epoch}").view_of())
     let nh: [u8; 32] = std.crypto.sha256(std.bytes.of_str("stress-nonce|${epoch}|${nonce_id}").view_of())
@@ -344,9 +344,9 @@ priv fn seal_epoch_ops(
         nonce[i] = nh[i]
         i += 1u64
     }
-    let sv: sync_core.StateVector = sync_core.StateVector.new()
+    let sv: sync.core.StateVector = sync.core.StateVector.new()
     for op in ops { sv.observe(op.agent_id, op.seq) }
-    let plain: Vec<u8> = sync_state.encode_state_batch_binary(doc_id.clone(), sv, ops)
+    let plain: Vec<u8> = sync.state.encode_state_batch_binary(doc_id.clone(), sv, ops)
     let aad: Vec<u8> = std.bytes.of_str("${ws_id}|${doc_id}|ep:${epoch}")
     let ct: std.bytes.Bytes = std.bytes.Bytes.new()
     std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), plain.view_of(), mut ct) catch { _ => () }
@@ -362,7 +362,7 @@ priv fn try_open_epoch_ops(
     doc_id: str,
     epoch: u64,
     blob: Vec<u8>,
-) -> Option<Vec<sync_state.StateOp>> {
+) -> Option<Vec<sync.state.StateOp>> {
     if blob.len() < 12u64 { return .None }
     let key: [u8; 32] = std.crypto.hmac_sha256(root_key[..], std.bytes.of_str("stress-doc|${ws_id}|${doc_id}|ep:${epoch}").view_of())
     let nonce: [u8; 12] = [0u8; 12]
@@ -378,7 +378,7 @@ priv fn try_open_epoch_ops(
         true
     } catch { _ => false }
     if !ok { return .None }
-    let (_d, _sv, ops) = sync_state.decode_state_batch_binary(plain.view_of()) catch { _ => return .None }
+    let (_d, _sv, ops) = sync.state.decode_state_batch_binary(plain.view_of()) catch { _ => return .None }
     .Some(ops)
 }
 
@@ -387,11 +387,11 @@ test "chaos_mid_sync_key_rotation_and_device_revocation" {
     let ws_id: str = "ws-rot-chaos"
     let key_ep1: [u8; 32] = [0x11u8; 32]
 
-    let docs: Vec<sync_state.StateDoc> = [
-        sync_state.StateDoc.new("rot-doc", 1u32),
-        sync_state.StateDoc.new("rot-doc", 2u32),
-        sync_state.StateDoc.new("rot-doc", 3u32),
-        sync_state.StateDoc.new("rot-doc", 4u32),
+    let docs: Vec<sync.state.StateDoc> = [
+        sync.state.StateDoc.new("rot-doc", 1u32),
+        sync.state.StateDoc.new("rot-doc", 2u32),
+        sync.state.StateDoc.new("rot-doc", 3u32),
+        sync.state.StateDoc.new("rot-doc", 4u32),
     ]
 
     // Epoch 1: all 4 peers edit and sync under key_ep1
@@ -403,7 +403,7 @@ test "chaos_mid_sync_key_rotation_and_device_revocation" {
     let ep1_blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let pi: u64 = 0u64
     while pi < 4u64 {
-        let ops: Vec<sync_state.StateOp> = docs[pi].missing_ops_for(sync_core.StateVector.new())
+        let ops: Vec<sync.state.StateOp> = docs[pi].missing_ops_for(sync.core.StateVector.new())
         ep1_blobs.push(seal_epoch_ops(key_ep1, ws_id.clone(), "rot-doc", 1u64, pi + 1u64, ops))
         pi += 1u64
     }
@@ -412,7 +412,7 @@ test "chaos_mid_sync_key_rotation_and_device_revocation" {
         for b in ep1_blobs {
             match try_open_epoch_ops(key_ep1, ws_id.clone(), "rot-doc", 1u64, b.clone()) {
                 .Some(ops) => {
-                    let shuf: Vec<sync_state.StateOp> = chaos_shuffle_and_dup(mut rng, ops)
+                    let shuf: Vec<sync.state.StateOp> = chaos_shuffle_and_dup(mut rng, ops)
                     let _ = docs[pi].apply_remote_ops(shuf)
                 }
                 .None => assert(false),
@@ -433,7 +433,7 @@ test "chaos_mid_sync_key_rotation_and_device_revocation" {
     let ep2_blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     pi = 0u64
     while pi < 3u64 {
-        let ops: Vec<sync_state.StateOp> = docs[pi].missing_ops_for(sync_core.StateVector.new())
+        let ops: Vec<sync.state.StateOp> = docs[pi].missing_ops_for(sync.core.StateVector.new())
         ep2_blobs.push(seal_epoch_ops(key_ep2, ws_id.clone(), "rot-doc", 2u64, pi + 100u64, ops))
         pi += 1u64
     }
@@ -444,7 +444,7 @@ test "chaos_mid_sync_key_rotation_and_device_revocation" {
         for b in ep2_blobs {
             match try_open_epoch_ops(key_ep2, ws_id.clone(), "rot-doc", 2u64, b.clone()) {
                 .Some(ops) => {
-                    let shuf: Vec<sync_state.StateOp> = chaos_shuffle_and_dup(mut rng, ops)
+                    let shuf: Vec<sync.state.StateOp> = chaos_shuffle_and_dup(mut rng, ops)
                     let _ = docs[pi].apply_remote_ops(shuf)
                 }
                 .None => assert(false),

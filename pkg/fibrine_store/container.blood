@@ -1,4 +1,4 @@
-/// fibrine_store — persisted document container: a state snapshot plus its suffix op log.
+/// fibrine.store — persisted document container: a state snapshot plus its suffix op log.
 ///
 /// Layout (one contiguous buffer, unsigned LEB128 varints):
 ///
@@ -10,13 +10,13 @@
 /// non-empty snapshot is a canonical FIBS frame (`snapshot.blood`) and the suffix is a canonical
 /// FIBL frame (`store.blood`). Decoding validates both inner frames and requires their canonical
 /// re-encoding, so `encode_document(decode_document(x))` reproduces `x` byte-for-byte.
-namespace fibrine_store
+namespace fibrine.store
 
 /// A persisted document: its canonical snapshot bytes (empty for none) and the suffix op log.
 @derive(Eq, Hash, Show)
 pub struct Document {
     pub snapshot: Vec<u8>
-    pub log: fibrine_sync.OpLog
+    pub log: fibrine.sync.OpLog
 }
 
 priv fn ct_put_uleb(mut out: Vec<u8>, v0: u64) {
@@ -49,7 +49,7 @@ priv fn ct_take_uleb(b: [u8], at: u64) -> (u64, u64) fails { StoreError } {
 }
 
 /// Encode a snapshot plus its suffix log into one canonical `FIBD` container.
-pub fn encode_document(snapshot: Vec<u8>, log: fibrine_sync.OpLog) -> Vec<u8> {
+pub fn encode_document(snapshot: Vec<u8>, log: fibrine.sync.OpLog) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push(0x46u8)
     out.push(0x49u8)
@@ -82,35 +82,35 @@ pub fn decode_document(bytes: [u8]) -> Document fails { StoreError } {
     }
     let suffix: Vec<u8> = []
     for i in snap_at..bytes.len() { suffix.push(bytes[i]) }
-    let log: fibrine_sync.OpLog = decode_log(suffix)?
+    let log: fibrine.sync.OpLog = decode_log(suffix)?
     if encode_log(log) != suffix { fail StoreError.Corrupt }
     Document { snapshot: snapshot, log: log }
 }
 
 /// Rebuild a full RGA document: decode its snapshot (or start empty) and replay the suffix log.
-pub fn rebuild_rga(doc: Document) -> fibrine_text.Rga fails { StoreError, fibrine_sync.WireError } {
-    let r: fibrine_text.Rga = if doc.snapshot.len() == 0u64 {
-        fibrine_text.Rga.new()
+pub fn rebuild_rga(doc: Document) -> fibrine.text.Rga fails { StoreError, fibrine.sync.WireError } {
+    let r: fibrine.text.Rga = if doc.snapshot.len() == 0u64 {
+        fibrine.text.Rga.new()
     } else {
         decode_rga_snapshot(doc.snapshot)?
     }
     for rec in doc.log.ops {
-        let op: fibrine_text.TextOp = fibrine_sync.decode_text_op(rec.id, rec.payload)?
-        fibrine_text.Rga.apply(mut r, op)
+        let op: fibrine.text.TextOp = fibrine.sync.decode_text_op(rec.id, rec.payload)?
+        fibrine.text.Rga.apply(mut r, op)
     }
     r
 }
 
 /// Rebuild a full Fugue document: decode its snapshot (or start empty) and replay the suffix log.
-pub fn rebuild_fugue(doc: Document) -> fibrine_text.Fugue fails { StoreError, fibrine_sync.WireError } {
-    let f: fibrine_text.Fugue = if doc.snapshot.len() == 0u64 {
-        fibrine_text.Fugue.new()
+pub fn rebuild_fugue(doc: Document) -> fibrine.text.Fugue fails { StoreError, fibrine.sync.WireError } {
+    let f: fibrine.text.Fugue = if doc.snapshot.len() == 0u64 {
+        fibrine.text.Fugue.new()
     } else {
         decode_fugue_snapshot(doc.snapshot)?
     }
     for rec in doc.log.ops {
-        let op: fibrine_text.FugueOp = fibrine_sync.decode_fugue_op(rec.id, rec.payload)?
-        fibrine_text.Fugue.apply(mut f, op)
+        let op: fibrine.text.FugueOp = fibrine.sync.decode_fugue_op(rec.id, rec.payload)?
+        fibrine.text.Fugue.apply(mut f, op)
     }
     f
 }

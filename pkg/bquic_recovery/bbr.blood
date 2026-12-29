@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 // BBR version 3, from draft-ietf-ccwg-bbr. The names in brackets are the draft's. Rates are bytes a second.
 

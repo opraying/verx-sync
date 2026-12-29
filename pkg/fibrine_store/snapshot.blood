@@ -1,4 +1,4 @@
-/// fibrine_store — canonical state snapshot codec for RGA and Fugue text.
+/// fibrine.store — canonical state snapshot codec for RGA and Fugue text.
 ///
 /// The op log (FIBL) is the durable/merkle representation; a snapshot is the compact *state* of a
 /// document, decoded without replaying operations.
@@ -27,13 +27,13 @@
 /// for a dangling origin or one pointing the unexpected way, so even a partial replica snapshot
 /// round-trips exactly. `1` is never emitted for a normally resolvable origin, which keeps the
 /// encoding canonical.
-namespace fibrine_store
+namespace fibrine.store
 
 /// A decoded snapshot: either an RGA state or a Fugue state.
 @derive(Eq, Hash, Show)
 pub enum Snapshot {
-    Rga(fibrine_text.Rga)
-    Fugue(fibrine_text.Fugue)
+    Rga(fibrine.text.Rga)
+    Fugue(fibrine.text.Fugue)
 }
 
 @derive(Copy)
@@ -112,14 +112,14 @@ priv fn sb_agent_index(agents: [u32], a: u32) -> u64 {
     0u64
 }
 
-priv fn sb_find_id(ids: [fibrine_core.OpId], id: fibrine_core.OpId) -> Option<u64> {
+priv fn sb_find_id(ids: [fibrine.core.OpId], id: fibrine.core.OpId) -> Option<u64> {
     for i in 0..ids.len() {
         if ids[i] == id { return Option.Some(i) }
     }
     Option.None
 }
 
-priv fn sb_put_prefix(tag: u8, ids: [fibrine_core.OpId], chs: [u32], deleted: [u8]) -> Vec<u8> {
+priv fn sb_put_prefix(tag: u8, ids: [fibrine.core.OpId], chs: [u32], deleted: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push(0x46u8)
     out.push(0x49u8)
@@ -199,7 +199,7 @@ priv fn sb_put_prefix(tag: u8, ids: [fibrine_core.OpId], chs: [u32], deleted: [u
     out
 }
 
-priv fn sb_put_origin(mut out: Vec<u8>, i: u64, origin: Option<fibrine_core.OpId>, ids: [fibrine_core.OpId], backwards: bool) {
+priv fn sb_put_origin(mut out: Vec<u8>, i: u64, origin: Option<fibrine.core.OpId>, ids: [fibrine.core.OpId], backwards: bool) {
     match origin {
         Option.None => sb_put_uleb(mut out, 0u64),
         Option.Some(o) => {
@@ -219,14 +219,14 @@ priv fn sb_put_origin(mut out: Vec<u8>, i: u64, origin: Option<fibrine_core.OpId
     }
 }
 
-priv fn sb_put_origin_escape(mut out: Vec<u8>, o: fibrine_core.OpId) {
+priv fn sb_put_origin_escape(mut out: Vec<u8>, o: fibrine.core.OpId) {
     sb_put_uleb(mut out, 1u64)
     sb_put_uleb(mut out, o.agent.to_u64())
     sb_put_uleb(mut out, o.time)
     sb_put_uleb(mut out, o.seq)
 }
 
-priv fn sb_take_origin(b: [u8], mut c: SbCursor, i: u64, n: u64, ids: [fibrine_core.OpId], backwards: bool) -> Option<fibrine_core.OpId> fails { StoreError } {
+priv fn sb_take_origin(b: [u8], mut c: SbCursor, i: u64, n: u64, ids: [fibrine.core.OpId], backwards: bool) -> Option<fibrine.core.OpId> fails { StoreError } {
     let v: u64 = sb_u(b, mut c)?
     if v == 0u64 { return Option.None }
     if v == 1u64 {
@@ -234,7 +234,7 @@ priv fn sb_take_origin(b: [u8], mut c: SbCursor, i: u64, n: u64, ids: [fibrine_c
         if ag > 0xffff_ffffu64 { fail StoreError.Corrupt }
         let t: u64 = sb_u(b, mut c)?
         let s: u64 = sb_u(b, mut c)?
-        let o: fibrine_core.OpId = fibrine_core.OpId.new(ag.to_u32(), t, s)
+        let o: fibrine.core.OpId = fibrine.core.OpId.new(ag.to_u32(), t, s)
         match sb_find_id(ids, o) {
             Option.Some(j) => {
                 if backwards && j < i { fail StoreError.Corrupt }
@@ -254,11 +254,11 @@ priv fn sb_take_origin(b: [u8], mut c: SbCursor, i: u64, n: u64, ids: [fibrine_c
     Option.Some(ids[i + off])
 }
 
-priv fn sb_put_tombstones(mut out: Vec<u8>, tombstones: [fibrine_core.OpId]) {
-    let sorted: Vec<fibrine_core.OpId> = []
+priv fn sb_put_tombstones(mut out: Vec<u8>, tombstones: [fibrine.core.OpId]) {
+    let sorted: Vec<fibrine.core.OpId> = []
     for t in tombstones { sorted.push(t) }
     sorted.sort()
-    let uniq: Vec<fibrine_core.OpId> = []
+    let uniq: Vec<fibrine.core.OpId> = []
     for t in sorted {
         if uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != t { uniq.push(t) }
     }
@@ -275,11 +275,11 @@ priv fn sb_put_tombstones(mut out: Vec<u8>, tombstones: [fibrine_core.OpId]) {
 }
 
 /// Encode an RGA state as a canonical FIBS snapshot.
-pub fn encode_rga_snapshot(r: fibrine_text.Rga) -> Vec<u8> {
-    let ids: Vec<fibrine_core.OpId> = []
+pub fn encode_rga_snapshot(r: fibrine.text.Rga) -> Vec<u8> {
+    let ids: Vec<fibrine.core.OpId> = []
     let chs: Vec<u32> = []
     let deleted: Vec<u8> = []
-    let origins: Vec<Option<fibrine_core.OpId>> = []
+    let origins: Vec<Option<fibrine.core.OpId>> = []
     for c in r.chars {
         ids.push(c.id)
         chs.push(c.ch)
@@ -295,12 +295,12 @@ pub fn encode_rga_snapshot(r: fibrine_text.Rga) -> Vec<u8> {
 }
 
 /// Encode a Fugue state as a canonical FIBS snapshot.
-pub fn encode_fugue_snapshot(f: fibrine_text.Fugue) -> Vec<u8> {
-    let ids: Vec<fibrine_core.OpId> = []
+pub fn encode_fugue_snapshot(f: fibrine.text.Fugue) -> Vec<u8> {
+    let ids: Vec<fibrine.core.OpId> = []
     let chs: Vec<u32> = []
     let deleted: Vec<u8> = []
-    let lefts: Vec<Option<fibrine_core.OpId>> = []
-    let rights: Vec<Option<fibrine_core.OpId>> = []
+    let lefts: Vec<Option<fibrine.core.OpId>> = []
+    let rights: Vec<Option<fibrine.core.OpId>> = []
     for c in f.chars {
         ids.push(c.id)
         chs.push(c.ch)
@@ -354,12 +354,12 @@ priv fn sb_read_header(bytes: [u8]) -> (u8, Vec<u32>, Vec<u64>, u64) fails { Sto
 @derive(Eq, Hash, Show)
 priv struct SbState {
     pub tag: u8
-    pub ids: Vec<fibrine_core.OpId>
+    pub ids: Vec<fibrine.core.OpId>
     pub chs: Vec<u32>
     pub deleted: Vec<u8>
-    pub lefts: Vec<Option<fibrine_core.OpId>>
-    pub rights: Vec<Option<fibrine_core.OpId>>
-    pub tombstones: Vec<fibrine_core.OpId>
+    pub lefts: Vec<Option<fibrine.core.OpId>>
+    pub rights: Vec<Option<fibrine.core.OpId>>
+    pub tombstones: Vec<fibrine.core.OpId>
 }
 
 priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
@@ -418,7 +418,7 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
         let v: u64 = sb_u(bytes, mut c)?
         if v > 0xffff_ffffu64 { fail StoreError.Corrupt }
         let cp: u32 = v.to_u32()
-        if !fibrine_text.is_scalar(cp) { fail StoreError.Corrupt }
+        if !fibrine.text.is_scalar(cp) { fail StoreError.Corrupt }
         chs.push(cp)
     }
 
@@ -444,9 +444,9 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
         if (bits[bi] & mask) != 0u8 { deleted.push(1u8) } else { deleted.push(0u8) }
     }
 
-    let ids: Vec<fibrine_core.OpId> = []
+    let ids: Vec<fibrine.core.OpId> = []
     for i in 0..n {
-        ids.push(fibrine_core.OpId.new(node_agents[i], times[i], seqs[i]))
+        ids.push(fibrine.core.OpId.new(node_agents[i], times[i], seqs[i]))
     }
 
     let counts: Vec<u64> = []
@@ -465,8 +465,8 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
         if seen_max[k] != maxes[k] { fail StoreError.Corrupt }
     }
 
-    let lefts: Vec<Option<fibrine_core.OpId>> = []
-    let rights: Vec<Option<fibrine_core.OpId>> = []
+    let lefts: Vec<Option<fibrine.core.OpId>> = []
+    let rights: Vec<Option<fibrine.core.OpId>> = []
     for i in 0..n {
         lefts.push(sb_take_origin(bytes, mut c, i, n, ids, true)?)
     }
@@ -478,18 +478,18 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
 
     let tcount: u64 = sb_u(bytes, mut c)?
     if tcount > bytes.len() { fail StoreError.Corrupt }
-    let tombstones: Vec<fibrine_core.OpId> = []
+    let tombstones: Vec<fibrine.core.OpId> = []
     if tcount > 0u64 {
         let ag0: u64 = sb_u(bytes, mut c)?
         if ag0 > 0xffff_ffffu64 { fail StoreError.Corrupt }
         let t0: u64 = sb_u(bytes, mut c)?
         let s0: u64 = sb_u(bytes, mut c)?
-        tombstones.push(fibrine_core.OpId.new(ag0.to_u32(), t0, s0))
+        tombstones.push(fibrine.core.OpId.new(ag0.to_u32(), t0, s0))
         for _k in 1..tcount {
             let da: i64 = sb_unzigzag(sb_u(bytes, mut c)?)
             let dt: i64 = sb_unzigzag(sb_u(bytes, mut c)?)
             let ds: i64 = sb_unzigzag(sb_u(bytes, mut c)?)
-            let prev: fibrine_core.OpId = tombstones[tombstones.len() - 1u64]
+            let prev: fibrine.core.OpId = tombstones[tombstones.len() - 1u64]
             let ag: u64 = match sb_apply_delta(prev.agent.to_u64(), da) {
                 Option.Some(v) => v,
                 Option.None => fail StoreError.Corrupt,
@@ -503,7 +503,7 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
                 Option.Some(v) => v,
                 Option.None => fail StoreError.Corrupt,
             }
-            let id: fibrine_core.OpId = fibrine_core.OpId.new(ag.to_u32(), t, s)
+            let id: fibrine.core.OpId = fibrine.core.OpId.new(ag.to_u32(), t, s)
             match prev.cmp(id) {
                 std.Ordering.Less => (),
                 _ => fail StoreError.Corrupt,
@@ -524,23 +524,23 @@ priv fn sb_decode(bytes: [u8]) -> SbState fails { StoreError } {
     }
 }
 
-priv fn sb_to_rga(st: SbState) -> fibrine_text.Rga {
-    let chars: Vec<fibrine_text.RgaChar> = []
+priv fn sb_to_rga(st: SbState) -> fibrine.text.Rga {
+    let chars: Vec<fibrine.text.RgaChar> = []
     for i in 0..st.ids.len() {
-        chars.push(fibrine_text.RgaChar {
+        chars.push(fibrine.text.RgaChar {
             id: st.ids[i],
             origin: st.lefts[i],
             ch: st.chs[i],
             deleted: st.deleted[i] == 1u8,
         })
     }
-    fibrine_text.Rga { chars: chars, tombstones: st.tombstones.clone() }
+    fibrine.text.Rga { chars: chars, tombstones: st.tombstones.clone() }
 }
 
-priv fn sb_to_fugue(st: SbState) -> fibrine_text.Fugue {
-    let chars: Vec<fibrine_text.FugueChar> = []
+priv fn sb_to_fugue(st: SbState) -> fibrine.text.Fugue {
+    let chars: Vec<fibrine.text.FugueChar> = []
     for i in 0..st.ids.len() {
-        chars.push(fibrine_text.FugueChar {
+        chars.push(fibrine.text.FugueChar {
             id: st.ids[i],
             left: st.lefts[i],
             right: st.rights[i],
@@ -548,18 +548,18 @@ priv fn sb_to_fugue(st: SbState) -> fibrine_text.Fugue {
             deleted: st.deleted[i] == 1u8,
         })
     }
-    fibrine_text.Fugue { chars: chars, tombstones: st.tombstones.clone() }
+    fibrine.text.Fugue { chars: chars, tombstones: st.tombstones.clone() }
 }
 
 /// Decode an RGA snapshot.
-pub fn decode_rga_snapshot(bytes: [u8]) -> fibrine_text.Rga fails { StoreError } {
+pub fn decode_rga_snapshot(bytes: [u8]) -> fibrine.text.Rga fails { StoreError } {
     let st: SbState = sb_decode(bytes)?
     if st.tag != 0u8 { fail StoreError.Corrupt }
     sb_to_rga(st)
 }
 
 /// Decode a Fugue snapshot.
-pub fn decode_fugue_snapshot(bytes: [u8]) -> fibrine_text.Fugue fails { StoreError } {
+pub fn decode_fugue_snapshot(bytes: [u8]) -> fibrine.text.Fugue fails { StoreError } {
     let st: SbState = sb_decode(bytes)?
     if st.tag != 1u8 { fail StoreError.Corrupt }
     sb_to_fugue(st)
@@ -576,11 +576,11 @@ pub fn decode_snapshot(bytes: [u8]) -> Snapshot fails { StoreError } {
 }
 
 /// The base state vector carried by a snapshot frame (per-agent max seq over its node ids).
-pub fn snapshot_state_vector(bytes: [u8]) -> fibrine_sync.StateVector fails { StoreError } {
+pub fn snapshot_state_vector(bytes: [u8]) -> fibrine.sync.StateVector fails { StoreError } {
     let (_tag, agents, maxes, _at) = sb_read_header(bytes)?
-    let clocks: Vec<fibrine_sync.AgentClock> = []
+    let clocks: Vec<fibrine.sync.AgentClock> = []
     for k in 0..agents.len() {
-        clocks.push(fibrine_sync.AgentClock { agent: agents[k], seq: maxes[k] })
+        clocks.push(fibrine.sync.AgentClock { agent: agents[k], seq: maxes[k] })
     }
-    fibrine_sync.StateVector { clocks: clocks }
+    fibrine.sync.StateVector { clocks: clocks }
 }

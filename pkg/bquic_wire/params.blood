@@ -1,4 +1,4 @@
-namespace bquic_wire
+namespace bquic.wire
 
 /// What an endpoint does with OBSERVED_ADDRESS frames.
 @derive(Copy, Eq, Show)

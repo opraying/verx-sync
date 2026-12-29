@@ -223,17 +223,17 @@ pub enum Event {
     HandshakeCompleted,
     /// The peer knows that it is completed, too. A server learns both at once.
     HandshakeConfirmed,
-    StreamOpened { id: bquic_wire.StreamId },
+    StreamOpened { id: bquic.wire.StreamId },
     /// There is something to read, or the end. Told once until `stream_read` has taken all there is.
-    StreamReadable { id: bquic_wire.StreamId, fin: bool },
+    StreamReadable { id: bquic.wire.StreamId, fin: bool },
     /// A write that was cut short can go on.
-    StreamWritable { id: bquic_wire.StreamId },
-    StreamReset { id: bquic_wire.StreamId, error_code: u64 },
-    StreamStopSending { id: bquic_wire.StreamId, error_code: u64 },
+    StreamWritable { id: bquic.wire.StreamId },
+    StreamReset { id: bquic.wire.StreamId, error_code: u64 },
+    StreamStopSending { id: bquic.wire.StreamId, error_code: u64 },
     /// The peer has acknowledged all that we wrote, and its end. Its app may not have read it yet. Never for a stream that was reset.
-    StreamDelivered { id: bquic_wire.StreamId },
+    StreamDelivered { id: bquic.wire.StreamId },
     /// Both sides are finished. What was received can still be read.
-    StreamClosed { id: bquic_wire.StreamId, error_code: u64 },
+    StreamClosed { id: bquic.wire.StreamId, error_code: u64 },
     /// After an `open_…_stream` failed with `StreamLimit`: the peer allows more of this kind.
     StreamsAvailable { uni: bool },
     DatagramReceived,

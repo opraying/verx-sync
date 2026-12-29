@@ -1,5 +1,5 @@
 /// Acknowledgements, loss, congestion and pacing. No I/O and no clock: the caller brings the time.
 Package {
-    name: "bquic_recovery"
+    name: "bquic.recovery"
     version: "0.2.1"
 }

@@ -1,9 +1,9 @@
-/// sync_state — True MovableList CRDT (caps: []).
+/// sync.state — True MovableList CRDT (caps: []).
 ///
 /// Uses LWW move timestamps (lamport_time, agent_id) paired with lexicographic
 /// fractional-index positions so concurrent moves of the SAME item by two peers
 /// NEVER duplicate the item and always converge deterministically.
-namespace sync_state
+namespace sync.state
 
 priv const FRAC_LO: u8 = 97u8   // 'a'
 priv const FRAC_HI: u8 = 122u8  // 'z'

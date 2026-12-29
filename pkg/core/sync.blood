@@ -1,4 +1,4 @@
-namespace sync_core
+namespace sync.core
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct WireOpId {
@@ -7,12 +7,12 @@ pub struct WireOpId {
     pub seq: u64
 }
 
-pub fn WireOpId.from_core(id: fibrine_core.OpId) -> WireOpId {
+pub fn WireOpId.from_core(id: fibrine.core.OpId) -> WireOpId {
     WireOpId { time: id.time, agent: id.agent, seq: id.seq }
 }
 
-pub fn WireOpId.to_core(w: WireOpId) -> fibrine_core.OpId {
-    fibrine_core.OpId { time: w.time, agent: w.agent, seq: w.seq }
+pub fn WireOpId.to_core(w: WireOpId) -> fibrine.core.OpId {
+    fibrine.core.OpId { time: w.time, agent: w.agent, seq: w.seq }
 }
 
 @derive(Eq, Show, std.Json)
@@ -79,24 +79,24 @@ pub fn StateVector.observe(mut sv: StateVector, agent_id: u32, seq: u64) {
 
 pub struct Peer {
     pub workspace_id: str
-    pub identity: sync_license.DeviceIdentity
+    pub identity: sync.license.DeviceIdentity
     pub clock: u64
     pub next_seq: u64
     pub sv: StateVector
     pub ops: Vec<SyncOp>
-    pub doc: fibrine_doc.DocMap
-    pub body: fibrine_richtext.RichText
-    pub seats: sync_license.SeatGuard
+    pub doc: fibrine.doc.DocMap
+    pub body: fibrine.richtext.RichText
+    pub seats: sync.license.SeatGuard
 }
 
 pub fn Peer.new(
     workspace_id: str,
-    move identity: sync_license.DeviceIdentity,
-    cert: sync_license.LicenseCert,
+    move identity: sync.license.DeviceIdentity,
+    cert: sync.license.LicenseCert,
     trusted_issuer_pubkey: [u8; 32],
     now_ms: u64,
-) -> Peer fails { sync_license.LicenseError } {
-    let seats: sync_license.SeatGuard = sync_license.SeatGuard.new(cert, trusted_issuer_pubkey)
+) -> Peer fails { sync.license.LicenseError } {
+    let seats: sync.license.SeatGuard = sync.license.SeatGuard.new(cert, trusted_issuer_pubkey)
     seats.admit(identity.pubkey_hex, now_ms)?
     let agent: u32 = identity.agent_id
     Peer {
@@ -106,16 +106,16 @@ pub fn Peer.new(
         next_seq: 0u64,
         sv: StateVector.new(),
         ops: Vec.new<SyncOp>(),
-        doc: fibrine_doc.DocMap.new(),
-        body: fibrine_richtext.RichText.new_agent(agent),
+        doc: fibrine.doc.DocMap.new(),
+        body: fibrine.richtext.RichText.new_agent(agent),
         seats: move seats,
     }
 }
 
-priv fn Peer.next_stamp(mut p: Peer) -> (u64, u64, fibrine_core.Stamp) {
+priv fn Peer.next_stamp(mut p: Peer) -> (u64, u64, fibrine.core.Stamp) {
     p.clock += 1u64
     p.next_seq += 1u64
-    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(p.clock, p.identity.agent_id)
+    let stamp: fibrine.core.Stamp = fibrine.core.Stamp.new(p.clock, p.identity.agent_id)
     (p.next_seq, p.clock, stamp)
 }
 
@@ -128,7 +128,7 @@ priv fn Peer.has_op(p: Peer, agent_id: u32, seq: u64) -> bool {
     false
 }
 
-priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
+priv fn parse_mark(kind: str) -> fibrine.richtext.Mark {
     if kind == "bold" {
         return .Bold
     }
@@ -138,7 +138,7 @@ priv fn parse_mark(kind: str) -> fibrine_richtext.Mark {
     .Link { href: kind.clone() }
 }
 
-priv fn encode_mark(m: fibrine_richtext.Mark) -> str {
+priv fn encode_mark(m: fibrine.richtext.Mark) -> str {
     match m {
         .Bold => "bold"
         .Italic => "italic"
@@ -148,49 +148,49 @@ priv fn encode_mark(m: fibrine_richtext.Mark) -> str {
 }
 
 priv fn Peer.apply_to_crdt(mut p: Peer, op: SyncOp) {
-    let stamp: fibrine_core.Stamp = fibrine_core.Stamp.new(op.lamport_time, op.agent_id)
+    let stamp: fibrine.core.Stamp = fibrine.core.Stamp.new(op.lamport_time, op.agent_id)
     match op.payload {
         .SetField { key, value } => {
-            fibrine_doc.DocMap.set_str(mut p.doc, key, value, stamp)
+            fibrine.doc.DocMap.set_str(mut p.doc, key, value, stamp)
         }
         .SetInt { key, value } => {
-            fibrine_doc.DocMap.set_int(mut p.doc, key, value, stamp)
+            fibrine.doc.DocMap.set_int(mut p.doc, key, value, stamp)
         }
         .TextInsert { id, has_origin, origin, ch } => {
-            let orig: Option<fibrine_core.OpId> = if has_origin {
+            let orig: Option<fibrine.core.OpId> = if has_origin {
                 .Some(origin.to_core())
             } else {
                 .None
             }
-            let top: fibrine_text.TextOp = .Insert { id: id.to_core(), origin: orig, ch: ch }
-            fibrine_richtext.RichText.apply_op(mut p.body, top)
+            let top: fibrine.text.TextOp = .Insert { id: id.to_core(), origin: orig, ch: ch }
+            fibrine.richtext.RichText.apply_op(mut p.body, top)
         }
         .TextDelete { target } => {
-            let top: fibrine_text.TextOp = .Delete { target: target.to_core() }
-            fibrine_richtext.RichText.apply_op(mut p.body, top)
+            let top: fibrine.text.TextOp = .Delete { target: target.to_core() }
+            fibrine.richtext.RichText.apply_op(mut p.body, top)
         }
         .RichMark { id, kind, start, end } => {
-            let mop: fibrine_richtext.MarkOp = fibrine_richtext.MarkOp {
+            let mop: fibrine.richtext.MarkOp = fibrine.richtext.MarkOp {
                 id: id.to_core(),
                 mark: parse_mark(kind),
                 start: start.to_core(),
                 end: end.to_core(),
                 stamp: stamp,
             }
-            fibrine_richtext.RichText.apply_mark(mut p.body, mop)
+            fibrine.richtext.RichText.apply_mark(mut p.body, mop)
         }
         .FieldSnapshot { title, article_url, summary, revision } => {
             if title != "" {
-                fibrine_doc.DocMap.set_str(mut p.doc, "title", title, stamp)
+                fibrine.doc.DocMap.set_str(mut p.doc, "title", title, stamp)
             }
             if article_url != "" {
-                fibrine_doc.DocMap.set_str(mut p.doc, "article_url", article_url, stamp)
+                fibrine.doc.DocMap.set_str(mut p.doc, "article_url", article_url, stamp)
             }
             if summary != "" {
-                fibrine_doc.DocMap.set_str(mut p.doc, "summary", summary, stamp)
+                fibrine.doc.DocMap.set_str(mut p.doc, "summary", summary, stamp)
             }
             if revision != 0i64 {
-                fibrine_doc.DocMap.set_int(mut p.doc, "revision", revision, stamp)
+                fibrine.doc.DocMap.set_int(mut p.doc, "revision", revision, stamp)
             }
         }
     }
@@ -223,7 +223,7 @@ pub fn Peer.set_int(mut p: Peer, doc_id: str, key: str, value: i64) -> SyncOp {
 }
 
 pub fn Peer.insert_text(mut p: Peer, doc_id: str, at: u64, text: str) -> Vec<SyncOp> {
-    let text_ops: Vec<fibrine_text.TextOp> = fibrine_richtext.RichText.insert(mut p.body, at, text)
+    let text_ops: Vec<fibrine.text.TextOp> = fibrine.richtext.RichText.insert(mut p.body, at, text)
     let emitted: Vec<SyncOp> = Vec.new<SyncOp>()
     for top in text_ops {
         let (seq, time, _stamp) = p.next_stamp()
@@ -256,10 +256,10 @@ pub fn Peer.mark_text(
     doc_id: str,
     start: u64,
     end: u64,
-    mark: fibrine_richtext.Mark,
+    mark: fibrine.richtext.Mark,
 ) -> Option<SyncOp> {
     let (seq, time, stamp) = p.next_stamp()
-    let maybe_mop: Option<fibrine_richtext.MarkOp> = fibrine_richtext.RichText.mark(mut p.body, start, end, mark, stamp)
+    let maybe_mop: Option<fibrine.richtext.MarkOp> = fibrine.richtext.RichText.mark(mut p.body, start, end, mark, stamp)
     match maybe_mop {
         .Some(mop) => {
             let op: SyncOp = SyncOp {
@@ -316,8 +316,8 @@ pub fn Peer.missing_for(p: Peer, remote_sv: StateVector) -> Vec<SyncOp> {
 }
 
 pub fn Peer.trusted_react_make_write(mut p: Peer, doc_id: str) -> Option<SyncOp> {
-    let url_opt: Option<str> = fibrine_doc.DocMap.get_str(p.doc, "article_url")
-    let sum_opt: Option<str> = fibrine_doc.DocMap.get_str(p.doc, "summary")
+    let url_opt: Option<str> = fibrine.doc.DocMap.get_str(p.doc, "article_url")
+    let sum_opt: Option<str> = fibrine.doc.DocMap.get_str(p.doc, "summary")
     match (url_opt, sum_opt) {
         (.Some(url), .None) => {
             let computed: str = "[fetched by trusted peer] Digest of ${url} (200 OK)"
@@ -349,10 +349,10 @@ pub fn Peer.compact_doc(mut p: Peer, doc_id: str) -> (u64, u64) {
         }
     }
     if folded_lww > 1u64 {
-        let title: str = fibrine_doc.DocMap.get_str(p.doc, "title") ?? ""
-        let url: str = fibrine_doc.DocMap.get_str(p.doc, "article_url") ?? ""
-        let summary: str = fibrine_doc.DocMap.get_str(p.doc, "summary") ?? ""
-        let rev: i64 = fibrine_doc.DocMap.get_int(p.doc, "revision") ?? 0i64
+        let title: str = fibrine.doc.DocMap.get_str(p.doc, "title") ?? ""
+        let url: str = fibrine.doc.DocMap.get_str(p.doc, "article_url") ?? ""
+        let summary: str = fibrine.doc.DocMap.get_str(p.doc, "summary") ?? ""
+        let rev: i64 = fibrine.doc.DocMap.get_int(p.doc, "revision") ?? 0i64
         let (seq, time, _stamp) = p.next_stamp()
         let snap: SyncOp = SyncOp {
             agent_id: p.identity.agent_id,
@@ -385,30 +385,30 @@ pub struct DocView {
 
 pub fn Peer.view(p: Peer) -> DocView {
     DocView {
-        title: fibrine_doc.DocMap.get_str(p.doc, "title") ?? "",
-        article_url: fibrine_doc.DocMap.get_str(p.doc, "article_url") ?? "",
-        summary: fibrine_doc.DocMap.get_str(p.doc, "summary") ?? "",
-        revision: fibrine_doc.DocMap.get_int(p.doc, "revision") ?? 0i64,
-        body_text: fibrine_richtext.RichText.text(p.body),
-        mark_span_count: fibrine_richtext.RichText.spans(p.body).len(),
+        title: fibrine.doc.DocMap.get_str(p.doc, "title") ?? "",
+        article_url: fibrine.doc.DocMap.get_str(p.doc, "article_url") ?? "",
+        summary: fibrine.doc.DocMap.get_str(p.doc, "summary") ?? "",
+        revision: fibrine.doc.DocMap.get_int(p.doc, "revision") ?? 0i64,
+        body_text: fibrine.richtext.RichText.text(p.body),
+        mark_span_count: fibrine.richtext.RichText.spans(p.body).len(),
     }
 }
 
 pub struct BlindCloudStore {
     pub workspace_id: str
     pub envelopes: Vec<BlindEnvelope>
-    pub seats: sync_license.SeatGuard
+    pub seats: sync.license.SeatGuard
 }
 
 pub fn BlindCloudStore.new(
     workspace_id: str,
-    cert: sync_license.LicenseCert,
+    cert: sync.license.LicenseCert,
     trusted_issuer_pubkey: [u8; 32],
 ) -> BlindCloudStore {
     BlindCloudStore {
         workspace_id: workspace_id.clone(),
         envelopes: Vec.new<BlindEnvelope>(),
-        seats: sync_license.SeatGuard.new(cert, trusted_issuer_pubkey),
+        seats: sync.license.SeatGuard.new(cert, trusted_issuer_pubkey),
     }
 }
 
@@ -417,7 +417,7 @@ pub fn BlindCloudStore.push_envelope(
     device_pubkey_hex: str,
     now_ms: u64,
     move env: BlindEnvelope,
-) fails { sync_license.LicenseError } {
+) fails { sync.license.LicenseError } {
     s.seats.admit(device_pubkey_hex, now_ms)?
     for existing in s.envelopes {
         if existing.nonce_hex == env.nonce_hex {
@@ -431,7 +431,7 @@ pub fn BlindCloudStore.pull_envelopes(
     mut s: BlindCloudStore,
     device_pubkey_hex: str,
     now_ms: u64,
-) -> Vec<BlindEnvelope> fails { sync_license.LicenseError } {
+) -> Vec<BlindEnvelope> fails { sync.license.LicenseError } {
     s.seats.admit(device_pubkey_hex, now_ms)?
     s.envelopes.clone()
 }

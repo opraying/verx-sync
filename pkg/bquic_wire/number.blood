@@ -1,6 +1,6 @@
 /// The bytes of QUIC and nothing else: numbers, ids, headers, frames, transport parameters and the protection of
 /// packets. No connection's state, no sockets, no clock, no randomness.
-namespace bquic_wire
+namespace bquic.wire
 
 /// The largest number a QUIC variable-length integer holds (RFC 9000, section 16).
 pub const MAX_VARINT: u64 = 4_611_686_018_427_387_903u64

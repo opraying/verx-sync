@@ -6,15 +6,15 @@ priv const TOKEN_LASTS: u64 = 10_000_000_000
 
 /// Appends the Retry packet (RFC 9000, section 8.1.2) that answers `initial_pkt` and gives its length. It costs no memory:
 /// a client that really is at `remote_addr` comes back with its token, for `Connection.server_after_retry`.
-pub fn write_retry(secret: [u8; 32], initial_pkt: [u8], remote_addr: std.sys.SocketAddr, now_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic_native.Native } fails { Error } {
+pub fn write_retry(secret: [u8; 32], initial_pkt: [u8], remote_addr: std.sys.SocketAddr, now_ns: u64, mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
     let h = first_packet(initial_pkt)?
     let (start, token) = (out.len(), seal_token(secret, RETRY, now_ns, h.dcid, remote_addr.text())?)
-    bquic_wire.put_retry(mut out, h.dcid, h.scid, random_cid(), token.view_of())
+    bquic.wire.put_retry(mut out, h.dcid, h.scid, random_cid(), token.view_of())
     out.len() - start
 }
 
 /// The id that the client first made up, if this token is ours, for this address, and young enough.
-fn original_of(secret: [u8; 32], token: [u8], remote: std.sys.SocketAddr, now: u64) -> Option<bquic_wire.ConnectionId> {
+fn original_of(secret: [u8; 32], token: [u8], remote: std.sys.SocketAddr, now: u64) -> Option<bquic.wire.ConnectionId> {
     let .Some(t) = open_token(secret, token) else { return .None }
     if t.kind != RETRY || t.whom != remote.text() || t.made > now || now - t.made > TOKEN_LASTS { return .None }
     .Some(t.cid)
@@ -22,17 +22,17 @@ fn original_of(secret: [u8; 32], token: [u8], remote: std.sys.SocketAddr, now: u
 
 /// Appends the packet that says that only version 1 is spoken (RFC 9000, section 17.2.1), and gives its length. The ids
 /// are those of the client's packet.
-pub fn write_version_negotiation(client_scid: [u8], client_dcid: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic_native.Native } fails { Error } {
-    let to = bquic_wire.ConnectionId.from_bytes(client_scid) catch { _ => fail .InvalidArgument { detail: "an id has at most 20 bytes" } }
-    let from = bquic_wire.ConnectionId.from_bytes(client_dcid) catch { _ => fail .InvalidArgument { detail: "an id has at most 20 bytes" } }
+pub fn write_version_negotiation(client_scid: [u8], client_dcid: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
+    let to = bquic.wire.ConnectionId.from_bytes(client_scid) catch { _ => fail .InvalidArgument { detail: "an id has at most 20 bytes" } }
+    let from = bquic.wire.ConnectionId.from_bytes(client_dcid) catch { _ => fail .InvalidArgument { detail: "an id has at most 20 bytes" } }
     let start = out.len()
-    bquic_wire.put_version_negotiation(mut out, to, from, [VERSION_1], random16()[0])
+    bquic.wire.put_version_negotiation(mut out, to, from, [VERSION_1], random16()[0])
     out.len() - start
 }
 
 /// The token for a stateless reset of our id `cid` (RFC 9000, section 10.3.2). Whoever has the key finds it again, after a
 /// restart too.
-fn reset_token(key: [u8; 32], cid: bquic_wire.ConnectionId) -> [u8; 16] {
+fn reset_token(key: [u8; 32], cid: bquic.wire.ConnectionId) -> [u8; 16] {
     let id = std.bytes.Bytes.new()
     cid.write_to(mut id)
     let mac = std.crypto.hmac_sha256(key, id.view_of())
@@ -51,9 +51,9 @@ priv const RESET_MOST: u64 = 42
 ///
 /// 0: `packet` gets no answer, because it is too short or belongs to a handshake. The answer is always shorter than what
 /// came, so two ends that both know nothing do not go on answering each other.
-fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic_native.Native } {
+fn write_stateless_reset(key: [u8; 32], packet: [u8], mut out: std.bytes.Bytes) -> u64 needs { bquic.native.Native } {
     if packet.len() <= RESET_LEAST || packet[0] & 0x80 != 0 { return 0 }
-    let .Ok(cid) = try bquic_wire.ConnectionId.from_bytes(packet[1..1 + CID_LEN]) else { return 0 }
+    let .Ok(cid) = try bquic.wire.ConnectionId.from_bytes(packet[1..1 + CID_LEN]) else { return 0 }
     let len = std.num.min(packet.len() - 1, RESET_MOST)
     let (start, a, b) = (out.len(), random16(), random16())
     out.push_bytes(a)
@@ -79,7 +79,7 @@ pub fn Resets.new(key: [u8; 32], per_second: u64, now_ns: u64) -> Resets { Reset
 
 /// Appends the stateless reset that answers `packet`, and gives its length. 0: it gets none, because it is none that a
 /// connection of ours could have got, or because this second had its answers.
-pub fn Resets.answer(mut r: Resets, packet: [u8], mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic_native.Native } {
+pub fn Resets.answer(mut r: Resets, packet: [u8], mut out: std.bytes.Bytes, now_ns: u64) -> u64 needs { bquic.native.Native } {
     if std.u64.saturating_sub(now_ns, r.since) >= 1_000_000_000 {
         r.since = now_ns
         r.left = r.per_second

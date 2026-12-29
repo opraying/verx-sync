@@ -13,9 +13,9 @@ priv const MOST_IN_PIECES: u64 = 1_152
 /// What a socket's buffers in the system should hold.
 priv const SOCKET_BYTES: u32 = 4_194_304
 
-const NOWHERE: bquic_native.Addr = bquic_native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, ecn: 0 }
+const NOWHERE: bquic.native.Addr = bquic.native.Addr { ip: [0; 16], scope_id: 0, port: 0, family: 0, ecn: 0 }
 
-fn addr_of_raw(r: bquic_native.Addr) -> Option<std.sys.SocketAddr> {
+fn addr_of_raw(r: bquic.native.Addr) -> Option<std.sys.SocketAddr> {
     match r.family {
         4 => .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([r.ip[0], r.ip[1], r.ip[2], r.ip[3]]), r.port)),
         6 => .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(r.ip), r.port, r.scope_id)),
@@ -23,13 +23,13 @@ fn addr_of_raw(r: bquic_native.Addr) -> Option<std.sys.SocketAddr> {
     }
 }
 
-fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic_native.Addr {
+fn raw_addr_of(addr: std.sys.SocketAddr) -> bquic.native.Addr {
     match addr {
         .V4 { ip, port } => {
             let o = ip.octets()
-            bquic_native.Addr { ip: [o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port, family: 4, ..NOWHERE }
+            bquic.native.Addr { ip: [o[0], o[1], o[2], o[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port, family: 4, ..NOWHERE }
         },
-        .V6 { ip, port, scope_id } => bquic_native.Addr { ip: ip.octets(), scope_id, port, family: 6, ecn: 0 },
+        .V6 { ip, port, scope_id } => bquic.native.Addr { ip: ip.octets(), scope_id, port, family: 6, ecn: 0 },
     }
 }
 
@@ -50,7 +50,7 @@ fn is_any(a: std.sys.SocketAddr) -> bool {
 }
 
 /// From where the system has to send: nothing said for any address.
-fn raw_source_of(a: std.sys.SocketAddr) -> bquic_native.Addr { if is_any(a) { NOWHERE } else { raw_addr_of(a) } }
+fn raw_source_of(a: std.sys.SocketAddr) -> bquic.native.Addr { if is_any(a) { NOWHERE } else { raw_addr_of(a) } }
 
 /// Packets on their way in or out, and where each comes from or goes. It takes `BURST` times 9 KiB, so keep one
 /// for as long as there is much to do, and use it again.
@@ -61,9 +61,9 @@ pub struct Burst {
     other: std.bytes.Bytes,
     goes_out: bool,
     sizes: Vec<u32>,
-    addrs: Vec<bquic_native.Addr>,
+    addrs: Vec<bquic.native.Addr>,
     /// Which address of ours each came to or leaves from, if that is known.
-    locals: Vec<bquic_native.Addr>,
+    locals: Vec<bquic.native.Addr>,
     /// Where each packet begins.
     starts: Vec<u64>,
     len: u64,
@@ -74,7 +74,7 @@ pub struct Burst {
 priv fn most_in() -> u64 { if std.os.linux() { MOST_IN_PIECES } else { BURST } }
 
 pub fn Burst.new() -> Burst {
-    let (sizes, addrs, locals, starts): (Vec<u32>, Vec<bquic_native.Addr>, Vec<bquic_native.Addr>, Vec<u64>) = ([], [], [], [])
+    let (sizes, addrs, locals, starts): (Vec<u32>, Vec<bquic.native.Addr>, Vec<bquic.native.Addr>, Vec<u64>) = ([], [], [], [])
     for _ in 0..BURST {
         sizes.push(0)
         addrs.push(NOWHERE)
@@ -122,11 +122,11 @@ pub fn Burst.addr(b: Burst, i: u64) -> Option<std.sys.SocketAddr> { addr_of_raw(
 ///
 /// A client that is to live on when its network changes passes `here` instead: then the system chooses anew for each packet.
 pub fn Burst.local(b: Burst, i: u64, here: std.sys.SocketAddr) -> std.sys.SocketAddr {
-    addr_of_raw(bquic_native.Addr { port: here.port(), ..b.locals[i] }) ?? here
+    addr_of_raw(bquic.native.Addr { port: here.port(), ..b.locals[i] }) ?? here
 }
 
 /// The ECN mark that packet `i` came with, for `Connection.read_marked`.
-pub fn Burst.ecn(b: Burst, i: u64) -> bquic_recovery.Ecn {
+pub fn Burst.ecn(b: Burst, i: u64) -> bquic.recovery.Ecn {
     match b.addrs[i].ecn {
         1 => .Ect1,
         2 => .Ect0,
@@ -136,7 +136,7 @@ pub fn Burst.ecn(b: Burst, i: u64) -> bquic_recovery.Ecn {
 }
 
 /// As the system wants it.
-fn ecn_bits(e: bquic_recovery.Ecn) -> u8 {
+fn ecn_bits(e: bquic.recovery.Ecn) -> u8 {
     match e {
         .NotEct => 0,
         .Ect1 => 1,
@@ -161,23 +161,23 @@ pub fn Burst.piece(b: Burst, i: u64, n: u64) -> [u8] from { b } { b.bytes.view_o
 ///
 /// From then on read it with `Burst.receive` only: Linux hands packets that are alike over as one piece, which others would
 /// take for a single packet.
-pub fn tune(fd: std.os.Fd) needs { bquic_native.Native } {
-    bquic_native.Native.whole_udp_fd(fd.borrow().raw_fd())
-    let _ = bquic_native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES)
+pub fn tune(fd: std.os.Fd) needs { bquic.native.Native } {
+    bquic.native.Native.whole_udp_fd(fd.borrow().raw_fd())
+    let _ = bquic.native.Native.tune_udp_fd(fd.borrow().raw_fd(), SOCKET_BYTES)
 }
 
 /// Who is at the other end of a TCP connection. `std.sys.Net` does not say.
-pub fn peer_of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic_native.Native } {
+pub fn peer_of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { bquic.native.Native } {
     let raw = NOWHERE
-    if bquic_native.Native.peer_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
+    if bquic.native.Native.peer_of_fd(fd.borrow().raw_fd(), mut raw) == 0 { addr_of_raw(raw) } else { .None }
 }
 
 /// Fills `b` with what the UDP socket `fd` has, without waiting. `fd` has to be the system's own:
 /// `std.sys.Net.native_fd` says so.
-pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic_native.Native } fails { Error } {
+pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic.native.Native } fails { Error } {
     b.turn(false)
     let got = std.ffi.CSize.from_u64(0)
-    let rc = bquic_native.Native.udp_recv_batch(
+    let rc = bquic.native.Native.udp_recv_batch(
         fd.borrow().raw_fd(), mut b.bytes.slice_mut(0, BURST * SLOT), std.ffi.CSize.from_u64(BURST * SLOT), std.ffi.CSize.from_u64(SLOT), mut b.sizes.slice_mut(0, most_in()),
         mut b.starts.slice_mut(0, most_in()), mut b.addrs.slice_mut(0, most_in()), mut b.locals.slice_mut(0, most_in()), std.ffi.CSize.from_u64(most_in()), mut got,
     )
@@ -190,28 +190,28 @@ pub fn Burst.receive(mut b: Burst, fd: std.os.Fd) needs { bquic_native.Native } 
 /// Sends packets `i` to `i + n`, which all go to the address of the first, over `fd` as for `receive`. One that
 /// can't go, being too long or without room, is lost, and those after it still have their turn. They leave from the address
 /// that their path has, unless that is 0.0.0.0 or [::].
-pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic_native.Native } {
+pub fn Burst.send(b: Burst, fd: std.os.Fd, i: u64, n: u64) needs { bquic.native.Native } {
     let (to, from) = (b.addrs[i], b.locals[i])
     let (at, end) = (i, i + n)
     while at < end {
         let sent = std.ffi.CSize.from_u64(0)
-        let _ = bquic_native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
+        let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
         at += std.num.max(sent.to_u64(), 1)
     }
 }
 
 /// Sends one packet that no connection wrote, such as `Caller.refuse` or `write_version_negotiation` gives, over `fd` as for
 /// `receive`. `local`: where the packet that it answers came, as `Burst.local` says.
-pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) needs { bquic_native.Native } {
+pub fn send_one(fd: std.os.Fd, packet: [u8], local: std.sys.SocketAddr, remote: std.sys.SocketAddr) needs { bquic.native.Native } {
     let (to, from, sent) = (raw_addr_of(remote), raw_source_of(local), std.ffi.CSize.from_u64(0))
-    let _ = bquic_native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, packet, [packet.len().to_u32()], std.ffi.CSize.from_u64(1), mut sent)
+    let _ = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut to, mut from, packet, [packet.len().to_u32()], std.ffi.CSize.from_u64(1), mut sent)
 }
 
 /// A socket on the port of `fd` that only talks with `to`, ready for `send_on` and `receive`: sending one packet costs
 /// half as much there. None where the system can't, and on Linux; then `fd` serves for `to` as for all others.
-pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic_native.Native } {
+pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs { bquic.native.Native } {
     let raw = raw_addr_of(to)
-    let made = bquic_native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
+    let made = bquic.native.Native.udp_beside(fd.borrow().raw_fd(), mut raw)
     if made < 0 { return .None }
     let own = std.os.from_raw(made)
     tune(own)
@@ -219,12 +219,12 @@ pub fn beside(fd: std.os.Fd, to: std.sys.SocketAddr) -> Option<std.os.Fd> needs 
 }
 
 /// Like `send`, over a socket from `beside`. False when that takes no more packets.
-pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { bquic_native.Native } {
-    let (nobody, any) = (bquic_native.Addr { ecn: b.addrs[i].ecn, ..NOWHERE }, NOWHERE)
+pub fn Burst.send_on(b: Burst, fd: std.os.Fd, i: u64, n: u64) -> bool needs { bquic.native.Native } {
+    let (nobody, any) = (bquic.native.Addr { ecn: b.addrs[i].ecn, ..NOWHERE }, NOWHERE)
     let (at, end) = (i, i + n)
     while at < end {
         let sent = std.ffi.CSize.from_u64(0)
-        let rc = bquic_native.Native.udp_send_batch(fd.borrow().raw_fd(), mut nobody, mut any, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
+        let rc = bquic.native.Native.udp_send_batch(fd.borrow().raw_fd(), mut nobody, mut any, b.piece(at, end - at), b.sizes.view_of()[at..end], std.ffi.CSize.from_u64(end - at), mut sent)
         if rc != 0 && rc != -1 { return false }
         at += std.num.max(sent.to_u64(), 1)
     }

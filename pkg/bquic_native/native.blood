@@ -1,5 +1,5 @@
-/// The C functions. Raw: call them through bquic and bquic_wire, which check what goes in.
-namespace bquic_native
+/// The C functions. Raw: call them through bquic and bquic.wire, which check what goes in.
+namespace bquic.native
 
 /// An address as the C functions have it. `family` is 4 or 6, or 0 for none.
 @derive(Copy, Eq)

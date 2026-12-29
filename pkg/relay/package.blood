@@ -1,18 +1,18 @@
-/// sync_relay — Blind E2EE WebSocket relay + catch-up server wired directly through
-/// `sync_gateway.RelayAuthMiddleware` (`sync_issuer.SeatRegistry` + `sync_entitle.Lease`).
+/// sync.relay — Blind E2EE WebSocket relay + catch-up server wired directly through
+/// `sync.gateway.RelayAuthMiddleware` (`sync.issuer.SeatRegistry` + `sync.entitle.Lease`).
 Package {
-    name: "sync_relay"
+    name: "sync.relay"
     version: "0.1.0"
     caps: [.Net, .Scheduler]
     test_caps: [.Net, .Scheduler, .Fs]
     deps: [
-        Dep { name: "sync_entitle" }
-        Dep { name: "sync_issuer" }
-        Dep { name: "sync_gateway" }
-        Dep { name: "sync_transport" }
-        Dep { name: "sync_transport_ws", caps: [.Net] }
-        Dep { name: "sync_state" }
-        Dep { name: "sync_core" }
-        Dep { name: "sync_license" }
+        Dep { name: "sync.entitle" }
+        Dep { name: "sync.issuer" }
+        Dep { name: "sync.gateway" }
+        Dep { name: "sync.transport" }
+        Dep { name: "sync.transport.ws", caps: [.Net] }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.license" }
     ]
 }

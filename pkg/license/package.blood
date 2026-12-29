@@ -1,6 +1,6 @@
-/// sync_license — Offline Ed25519 LicenseCert & device-seat enforcement (caps: []).
+/// sync.license — Offline Ed25519 LicenseCert & device-seat enforcement (caps: []).
 Package {
-    name: "sync_license"
+    name: "sync.license"
     version: "0.1.0"
     caps: []
 }

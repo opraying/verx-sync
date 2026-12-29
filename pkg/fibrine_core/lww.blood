@@ -1,8 +1,8 @@
-/// fibrine_core — LWW register (last-writer-wins).
+/// fibrine.core — LWW register (last-writer-wins).
 ///
-/// State-based: a register is a value plus the [[fibrine_core.Stamp]] that wrote it. `merge` keeps
+/// State-based: a register is a value plus the [[fibrine.core.Stamp]] that wrote it. `merge` keeps
 /// the greater stamp, so it is commutative, idempotent and associative by construction.
-namespace fibrine_core
+namespace fibrine.core
 
 /// A register holding one value written at `stamp`.
 @derive(Copy, Eq, Hash, Show)

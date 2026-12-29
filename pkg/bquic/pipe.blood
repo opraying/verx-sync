@@ -9,25 +9,25 @@ pub linear struct TlsPipe {
 }
 
 /// Starts a connection to `server_name`, a host's name or an address without brackets.
-pub fn TlsPipe.client(tls: ClientTlsCtx, server_name: str) -> TlsPipe needs { bquic_native.Native } fails { Error } {
+pub fn TlsPipe.client(tls: ClientTlsCtx, server_name: str) -> TlsPipe needs { bquic.native.Native } fails { Error } {
     let (name, is_ip) = wire_name(tls, server_name)?
-    let .Some(ptr) = bquic_native.Native.pipe_new(tls.ptr, 0, name.view_of(), is_ip) else { fail .TlsError { detail: "no TLS session" } }
+    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 0, name.view_of(), is_ip) else { fail .TlsError { detail: "no TLS session" } }
     TlsPipe { ptr }
 }
 
-pub fn TlsPipe.server(tls: ServerTlsCtx) -> TlsPipe needs { bquic_native.Native } fails { Error } {
-    let .Some(ptr) = bquic_native.Native.pipe_new(tls.ptr, 1, b"", 0) else { fail .TlsError { detail: "no TLS session" } }
+pub fn TlsPipe.server(tls: ServerTlsCtx) -> TlsPipe needs { bquic.native.Native } fails { Error } {
+    let .Some(ptr) = bquic.native.Native.pipe_new(tls.ptr, 1, b"", 0) else { fail .TlsError { detail: "no TLS session" } }
     TlsPipe { ptr }
 }
 
-pub fn TlsPipe.close(move p: TlsPipe) needs { bquic_native.Native } {
+pub fn TlsPipe.close(move p: TlsPipe) needs { bquic.native.Native } {
     let TlsPipe { ptr } = move p
-    bquic_native.Native.pipe_free(ptr)
+    bquic.native.Native.pipe_free(ptr)
 }
 
 /// Appends to `plain` what the peer said in `sealed`, and moves the handshake on. True when the peer has ended the
 /// connection properly: a stream that ends without that was cut off by somebody.
-pub fn TlsPipe.open(mut p: TlsPipe, sealed: [u8], mut plain: std.bytes.Bytes) -> bool needs { bquic_native.Native } fails { Error } {
+pub fn TlsPipe.open(mut p: TlsPipe, sealed: [u8], mut plain: std.bytes.Bytes) -> bool needs { bquic.native.Native } fails { Error } {
     let (used, opened) = (std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(0))
     let why: [u8; 256] = [0; 256]
     let at: u64 = 0
@@ -36,7 +36,7 @@ pub fn TlsPipe.open(mut p: TlsPipe, sealed: [u8], mut plain: std.bytes.Bytes) ->
     loop {
         let start = plain.len()
         plain.resize(start + room, 0)
-        let rc = bquic_native.Native.pipe_open(p.ptr, sealed[at..sealed.len()], mut used, mut plain.slice_mut(start, start + room), mut opened, mut why)
+        let rc = bquic.native.Native.pipe_open(p.ptr, sealed[at..sealed.len()], mut used, mut plain.slice_mut(start, start + room), mut opened, mut why)
         plain.truncate(start + opened.to_u64())
         if rc == 0 { return false }
         if rc == 2 { return true }
@@ -52,7 +52,7 @@ pub fn TlsPipe.open(mut p: TlsPipe, sealed: [u8], mut plain: std.bytes.Bytes) ->
 
 /// Appends to `sealed` what waits for the peer, a handshake say, and then `plain`. Gives how much of `plain` it took:
 /// nothing before the handshake is over, else all.
-pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) -> u64 needs { bquic_native.Native } fails { Error } {
+pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) -> u64 needs { bquic.native.Native } fails { Error } {
     let (taken, added) = (std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(0))
     let at: u64 = 0
     loop {
@@ -61,7 +61,7 @@ pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) ->
         let room = rest + rest / 512 + 1_024
         let start = sealed.len()
         sealed.resize(start + room, 0)
-        let rc = bquic_native.Native.pipe_seal(p.ptr, plain[at..plain.len()], mut taken, mut sealed.slice_mut(start, start + room), mut added)
+        let rc = bquic.native.Native.pipe_seal(p.ptr, plain[at..plain.len()], mut taken, mut sealed.slice_mut(start, start + room), mut added)
         sealed.truncate(start + added.to_u64())
         at += taken.to_u64()
         if rc == 0 { return at }
@@ -71,6 +71,6 @@ pub fn TlsPipe.seal(mut p: TlsPipe, plain: [u8], mut sealed: std.bytes.Bytes) ->
 
 /// Takes new keys and asks the peer to do the same, once the handshake is over. `seal` has the request. A peer that does
 /// this more than four times in a megabyte is given up: `open` fails.
-pub fn TlsPipe.rekey(mut p: TlsPipe) needs { bquic_native.Native } fails { Error } {
-    if bquic_native.Native.pipe_rekey(p.ptr) != 0 { fail .TlsError { detail: "no new keys before the handshake is over" } }
+pub fn TlsPipe.rekey(mut p: TlsPipe) needs { bquic.native.Native } fails { Error } {
+    if bquic.native.Native.pipe_rekey(p.ptr) != 0 { fail .TlsError { detail: "no new keys before the handshake is over" } }
 }

@@ -1,4 +1,4 @@
-/// fibrine_core — observed-remove set, add-wins (OR-Set).
+/// fibrine.core — observed-remove set, add-wins (OR-Set).
 ///
 /// Each add of an element carries its own [[Dot]] (one replica, one sequence number); the pair
 /// `(element, dot)` identifies that add. Removing an element tombstones every pair this replica has
@@ -8,7 +8,7 @@
 /// Canonical shape: `pairs` holds only live pairs, sorted by dot; `tombstones` is sorted. Local
 /// operations and `merge` both maintain that shape, so `merge(s, s) == s` holds for every reachable
 /// state (and `fibrine.verify` proves it).
-namespace fibrine_core
+namespace fibrine.core
 
 /// Identity of one add: `agent`'s `seq`-th operation.
 @derive(Copy, Eq, Ord, Hash, Show)

@@ -1,4 +1,4 @@
-namespace fibrine_text
+namespace fibrine.text
 
 /// U+FFFD REPLACEMENT CHARACTER, the code point stored for an op that carries a non-scalar value.
 const REPLACEMENT: u32 = 0xFFFDu32

@@ -1,11 +1,11 @@
-/// sync_gateway — Edge RelayAuthMiddleware (following host server/sessions middleware pattern)
+/// sync.gateway — Edge RelayAuthMiddleware (following host server/sessions middleware pattern)
 /// enforcing Ed25519 Lease signature, expiry, seat_epoch, revocation, and seat membership (caps: []).
 Package {
-    name: "sync_gateway"
+    name: "sync.gateway"
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "sync_entitle" }
-        Dep { name: "sync_issuer" }
+        Dep { name: "sync.entitle" }
+        Dep { name: "sync.issuer" }
     ]
 }

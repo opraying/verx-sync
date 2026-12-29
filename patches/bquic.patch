@@ -1,5 +1,5 @@
 diff --git a/pkg/bquic_native/package.blood b/pkg/bquic_native/package.blood
-index 4ea03c8..e08b8ef 100644
+index 04c30da..6403d03 100644
 --- a/pkg/bquic_native/package.blood
 +++ b/pkg/bquic_native/package.blood
 @@ -44,14 +44,12 @@ Package {

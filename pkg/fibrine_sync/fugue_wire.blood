@@ -1,4 +1,4 @@
-/// fibrine_sync — compact v2 payload codec for text operations (Fugue and RGA).
+/// fibrine.sync — compact v2 payload codec for text operations (Fugue and RGA).
 ///
 /// A payload never repeats the record's own `OpId`: the log record already carries it. Every
 /// `OpId` inside a payload is encoded relative to that record id as
@@ -24,7 +24,7 @@
 /// remaining length before touching the buffer, non-minimal varints and overflowing integers fail
 /// with `Overlong`, unknown tags fail with `InvalidTag`, and trailing bytes fail with
 /// `TrailingBytes`. The record id the payload belongs to is the decoder's context.
-namespace fibrine_sync
+namespace fibrine.sync
 
 /// Append one unsigned LEB128 varint in its shortest form.
 priv fn pw_put_uleb(mut out: std.bytes.Bytes, v0: u64) {
@@ -80,19 +80,19 @@ priv fn pw_id_delta(from: u64, to: u64) -> u64 {
 }
 
 /// Append an `OpId` relative to `base`: agent absolute, time and seq as ZigZag deltas.
-priv fn pw_put_id(mut out: std.bytes.Bytes, base: fibrine_core.OpId, id: fibrine_core.OpId) {
+priv fn pw_put_id(mut out: std.bytes.Bytes, base: fibrine.core.OpId, id: fibrine.core.OpId) {
     pw_put_uleb(mut out, id.agent.to_u64())
     pw_put_uleb(mut out, pw_zigzag(pw_id_delta(base.time, id.time)))
     pw_put_uleb(mut out, pw_zigzag(pw_id_delta(base.seq, id.seq)))
 }
 
 /// Read an `OpId` relative to `base` at `at`, returning `(id, next_offset)`.
-priv fn pw_take_id(b: [u8], at: u64, base: fibrine_core.OpId) -> (fibrine_core.OpId, u64) fails { WireError } {
+priv fn pw_take_id(b: [u8], at: u64, base: fibrine.core.OpId) -> (fibrine.core.OpId, u64) fails { WireError } {
     let (agent, at1) = pw_take_uleb(b, at)?
     if agent > 0xffff_ffffu64 { fail WireError.InvalidOp }
     let (td, at2) = pw_take_uleb(b, at1)?
     let (sd, at3) = pw_take_uleb(b, at2)?
-    let id: fibrine_core.OpId = fibrine_core.OpId.new(
+    let id: fibrine.core.OpId = fibrine.core.OpId.new(
         agent.to_u32(),
         pw_unzigzag(base.time, td),
         pw_unzigzag(base.seq, sd),
@@ -116,10 +116,10 @@ priv fn pw_take_ch(b: [u8], at: u64) -> (u32, u64) fails { WireError } {
 }
 
 /// Encode one Fugue operation against the id of its log record.
-pub fn encode_fugue_op(record_id: fibrine_core.OpId, op: fibrine_text.FugueOp) -> Vec<u8> {
+pub fn encode_fugue_op(record_id: fibrine.core.OpId, op: fibrine.text.FugueOp) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     match op {
-        fibrine_text.FugueOp.Insert { left, right, ch, .. } => {
+        fibrine.text.FugueOp.Insert { left, right, ch, .. } => {
             out.push_byte(0u8)
             match left {
                 Option.Some(l) => { out.push_byte(1u8); pw_put_id(mut out, record_id, l) },
@@ -131,7 +131,7 @@ pub fn encode_fugue_op(record_id: fibrine_core.OpId, op: fibrine_text.FugueOp) -
             }
             pw_put_uleb(mut out, ch.to_u64())
         },
-        fibrine_text.FugueOp.Delete { target } => {
+        fibrine.text.FugueOp.Delete { target } => {
             out.push_byte(1u8)
             pw_put_id(mut out, record_id, target)
         },
@@ -140,12 +140,12 @@ pub fn encode_fugue_op(record_id: fibrine_core.OpId, op: fibrine_text.FugueOp) -
 }
 
 /// Decode one Fugue operation whose log record id is `record_id`.
-pub fn decode_fugue_op(record_id: fibrine_core.OpId, bytes: [u8]) -> fibrine_text.FugueOp fails { WireError } {
+pub fn decode_fugue_op(record_id: fibrine.core.OpId, bytes: [u8]) -> fibrine.text.FugueOp fails { WireError } {
     if bytes.len() < 1u64 { fail WireError.Truncated }
     let tag: u8 = bytes[0]
     if tag == 0u8 {
         let (has_left, at1) = pw_take_flag(bytes, 1u64)?
-        let left: Option<fibrine_core.OpId> = Option.None
+        let left: Option<fibrine.core.OpId> = Option.None
         let at2: u64 = at1
         if has_left {
             let (l, n) = pw_take_id(bytes, at1, record_id)?
@@ -153,7 +153,7 @@ pub fn decode_fugue_op(record_id: fibrine_core.OpId, bytes: [u8]) -> fibrine_tex
             at2 = n
         }
         let (has_right, at3) = pw_take_flag(bytes, at2)?
-        let right: Option<fibrine_core.OpId> = Option.None
+        let right: Option<fibrine.core.OpId> = Option.None
         let at4: u64 = at3
         if has_right {
             let (r, n) = pw_take_id(bytes, at3, record_id)?
@@ -162,21 +162,21 @@ pub fn decode_fugue_op(record_id: fibrine_core.OpId, bytes: [u8]) -> fibrine_tex
         }
         let (ch, at5) = pw_take_ch(bytes, at4)?
         if at5 != bytes.len() { fail WireError.TrailingBytes }
-        fibrine_text.FugueOp.Insert { id: record_id, left: left, right: right, ch: ch }
+        fibrine.text.FugueOp.Insert { id: record_id, left: left, right: right, ch: ch }
     } else if tag == 1u8 {
         let (target, at1) = pw_take_id(bytes, 1u64, record_id)?
         if at1 != bytes.len() { fail WireError.TrailingBytes }
-        fibrine_text.FugueOp.Delete { target: target }
+        fibrine.text.FugueOp.Delete { target: target }
     } else {
         fail WireError.InvalidTag
     }
 }
 
 /// Encode one RGA text operation against the id of its log record.
-pub fn encode_text_op(record_id: fibrine_core.OpId, op: fibrine_text.TextOp) -> Vec<u8> {
+pub fn encode_text_op(record_id: fibrine.core.OpId, op: fibrine.text.TextOp) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     match op {
-        fibrine_text.TextOp.Insert { origin, ch, .. } => {
+        fibrine.text.TextOp.Insert { origin, ch, .. } => {
             out.push_byte(0u8)
             match origin {
                 Option.Some(o) => { out.push_byte(1u8); pw_put_id(mut out, record_id, o) },
@@ -184,7 +184,7 @@ pub fn encode_text_op(record_id: fibrine_core.OpId, op: fibrine_text.TextOp) -> 
             }
             pw_put_uleb(mut out, ch.to_u64())
         },
-        fibrine_text.TextOp.Delete { target } => {
+        fibrine.text.TextOp.Delete { target } => {
             out.push_byte(1u8)
             pw_put_id(mut out, record_id, target)
         },
@@ -193,12 +193,12 @@ pub fn encode_text_op(record_id: fibrine_core.OpId, op: fibrine_text.TextOp) -> 
 }
 
 /// Decode one RGA text operation whose log record id is `record_id`.
-pub fn decode_text_op(record_id: fibrine_core.OpId, bytes: [u8]) -> fibrine_text.TextOp fails { WireError } {
+pub fn decode_text_op(record_id: fibrine.core.OpId, bytes: [u8]) -> fibrine.text.TextOp fails { WireError } {
     if bytes.len() < 1u64 { fail WireError.Truncated }
     let tag: u8 = bytes[0]
     if tag == 0u8 {
         let (has_origin, at1) = pw_take_flag(bytes, 1u64)?
-        let origin: Option<fibrine_core.OpId> = Option.None
+        let origin: Option<fibrine.core.OpId> = Option.None
         let at2: u64 = at1
         if has_origin {
             let (o, n) = pw_take_id(bytes, at1, record_id)?
@@ -207,52 +207,52 @@ pub fn decode_text_op(record_id: fibrine_core.OpId, bytes: [u8]) -> fibrine_text
         }
         let (ch, at3) = pw_take_ch(bytes, at2)?
         if at3 != bytes.len() { fail WireError.TrailingBytes }
-        fibrine_text.TextOp.Insert { id: record_id, origin: origin, ch: ch }
+        fibrine.text.TextOp.Insert { id: record_id, origin: origin, ch: ch }
     } else if tag == 1u8 {
         let (target, at1) = pw_take_id(bytes, 1u64, record_id)?
         if at1 != bytes.len() { fail WireError.TrailingBytes }
-        fibrine_text.TextOp.Delete { target: target }
+        fibrine.text.TextOp.Delete { target: target }
     } else {
         fail WireError.InvalidTag
     }
 }
 
 /// The id of a Fugue operation.
-priv fn fw_op_id(op: fibrine_text.FugueOp) -> fibrine_core.OpId {
+priv fn fw_op_id(op: fibrine.text.FugueOp) -> fibrine.core.OpId {
     match op {
-        fibrine_text.FugueOp.Insert { id, .. } => id,
-        fibrine_text.FugueOp.Delete { target } => target,
+        fibrine.text.FugueOp.Insert { id, .. } => id,
+        fibrine.text.FugueOp.Delete { target } => target,
     }
 }
 
 /// The id of an RGA text operation.
-priv fn tw_op_id(op: fibrine_text.TextOp) -> fibrine_core.OpId {
+priv fn tw_op_id(op: fibrine.text.TextOp) -> fibrine.core.OpId {
     match op {
-        fibrine_text.TextOp.Insert { id, .. } => id,
-        fibrine_text.TextOp.Delete { target } => target,
+        fibrine.text.TextOp.Insert { id, .. } => id,
+        fibrine.text.TextOp.Delete { target } => target,
     }
 }
 
 /// Append a batch of Fugue ops to a log.
-pub fn log_ops(mut log: OpLog, ops: Vec<fibrine_text.FugueOp>) {
+pub fn log_ops(mut log: OpLog, ops: Vec<fibrine.text.FugueOp>) {
     for op in ops {
-        let id: fibrine_core.OpId = fw_op_id(op)
+        let id: fibrine.core.OpId = fw_op_id(op)
         OpLog.append(mut log, id, encode_fugue_op(id, op))
     }
 }
 
 /// Append a batch of RGA text ops to a log.
-pub fn log_text_ops(mut log: OpLog, ops: Vec<fibrine_text.TextOp>) {
+pub fn log_text_ops(mut log: OpLog, ops: Vec<fibrine.text.TextOp>) {
     for op in ops {
-        let id: fibrine_core.OpId = tw_op_id(op)
+        let id: fibrine.core.OpId = tw_op_id(op)
         OpLog.append(mut log, id, encode_text_op(id, op))
     }
 }
 
 /// Apply every decodable Fugue operation of a log to a replica, in log order.
-pub fn replay(mut r: fibrine_text.FugueReplica, log: OpLog) {
+pub fn replay(mut r: fibrine.text.FugueReplica, log: OpLog) {
     for rec in log.ops {
-        let op: Option<fibrine_text.FugueOp> = try { Option.Some(decode_fugue_op(rec.id, rec.payload)?) } catch {
+        let op: Option<fibrine.text.FugueOp> = try { Option.Some(decode_fugue_op(rec.id, rec.payload)?) } catch {
             WireError.Truncated => Option.None,
             WireError.TrailingBytes => Option.None,
             WireError.InvalidTag => Option.None,
@@ -260,16 +260,16 @@ pub fn replay(mut r: fibrine_text.FugueReplica, log: OpLog) {
             WireError.Overlong => Option.None,
         }
         match op {
-            Option.Some(o) => fibrine_text.FugueReplica.apply_op(mut r, o),
+            Option.Some(o) => fibrine.text.FugueReplica.apply_op(mut r, o),
             Option.None => (),
         }
     }
 }
 
 /// Apply every decodable RGA text operation of a log to a replica, in log order.
-pub fn replay_text(mut r: fibrine_text.TextReplica, log: OpLog) {
+pub fn replay_text(mut r: fibrine.text.TextReplica, log: OpLog) {
     for rec in log.ops {
-        let op: Option<fibrine_text.TextOp> = try { Option.Some(decode_text_op(rec.id, rec.payload)?) } catch {
+        let op: Option<fibrine.text.TextOp> = try { Option.Some(decode_text_op(rec.id, rec.payload)?) } catch {
             WireError.Truncated => Option.None,
             WireError.TrailingBytes => Option.None,
             WireError.InvalidTag => Option.None,
@@ -277,7 +277,7 @@ pub fn replay_text(mut r: fibrine_text.TextReplica, log: OpLog) {
             WireError.Overlong => Option.None,
         }
         match op {
-            Option.Some(o) => fibrine_text.TextReplica.apply_op(mut r, o),
+            Option.Some(o) => fibrine.text.TextReplica.apply_op(mut r, o),
             Option.None => (),
         }
     }

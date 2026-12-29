@@ -43,7 +43,7 @@ pub struct FrameStats {
     pub remove_address: u64 = 0,
 }
 
-fn FrameStats.count(mut s: FrameStats, f: bquic_wire.Frame) {
+fn FrameStats.count(mut s: FrameStats, f: bquic.wire.Frame) {
     match f {
         .Padding { .. } => {},
         .Ack(a) => if a.path is .Some(_) { s.path_acks += 1 } else { s.acks += 1 },
@@ -85,7 +85,7 @@ fn FrameStats.count(mut s: FrameStats, f: bquic_wire.Frame) {
 fn Connection.count_frames(mut c: Connection, w: u64, l: u64) {
     let at: u64 = 0
     // A stream's data behind the last head lies elsewhere; its head is enough here.
-    while (bquic_wire.next_frame(c.scraps[l].view_of(), mut at) ?? .None) is .Some(f) {
+    while (bquic.wire.next_frame(c.scraps[l].view_of(), mut at) ?? .None) is .Some(f) {
         c.frames_sent.count(f)
         c.ways[w].frames_sent.count(f)
     }

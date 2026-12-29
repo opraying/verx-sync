@@ -1,4 +1,4 @@
-namespace sync_core
+namespace sync.core
 
 @derive(Eq, Show, std.Json)
 pub enum CryptoError {

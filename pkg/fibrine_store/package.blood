@@ -1,13 +1,13 @@
-/// fibrine_store — columnar op-log encoding ("FIBR"/"FIBL"), snapshots ("FIBS"), and containers ("FIBD").
+/// fibrine.store — columnar op-log encoding ("FIBR"/"FIBL"), snapshots ("FIBS"), and containers ("FIBD").
 /// Local adaptation: omitted Snappy compression (remote `snappy` dep) and `thrombin` error derive
 /// attributes so this package builds offline with `caps: []`.
 Package {
-    name: "fibrine_store"
+    name: "fibrine.store"
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "fibrine_core" }
-        Dep { name: "fibrine_sync" }
-        Dep { name: "fibrine_text" }
+        Dep { name: "fibrine.core" }
+        Dep { name: "fibrine.sync" }
+        Dep { name: "fibrine.text" }
     ]
 }

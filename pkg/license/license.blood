@@ -1,4 +1,4 @@
-namespace sync_license
+namespace sync.license
 
 @derive(Eq, Show, std.Json)
 pub enum LicenseError {

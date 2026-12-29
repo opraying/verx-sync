@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 /// The packet number spaces of RFC 9002. Paths other than 0 use `App` only.
 @derive(Copy, Eq, Show)

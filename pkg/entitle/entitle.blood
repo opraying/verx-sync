@@ -1,5 +1,5 @@
-/// sync_entitle — Unified commercial entitlement Lease & offline verifier (caps: []).
-namespace sync_entitle
+/// sync.entitle — Unified commercial entitlement Lease & offline verifier (caps: []).
+namespace sync.entitle
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum DeviceKeyAlg {

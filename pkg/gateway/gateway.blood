@@ -1,9 +1,9 @@
-/// sync_gateway — Edge RelayAuthMiddleware & blind-cloud RelayStore (caps: []).
-namespace sync_gateway
+/// sync.gateway — Edge RelayAuthMiddleware & blind-cloud RelayStore (caps: []).
+namespace sync.gateway
 
 @derive(Eq, Show)
 pub enum GatewayError {
-    InvalidLease(sync_entitle.EntitleError)
+    InvalidLease(sync.entitle.EntitleError)
     LeaseExpired
     StaleSeatEpoch { lease_epoch: u64, current_epoch: u64 }
     DeviceRevoked(str)
@@ -33,14 +33,14 @@ pub struct RelayEnvelope {
 /// Validates Ed25519 signature, offline expiry/grace, seat_epoch freshness, non-revocation,
 /// and active seat membership in the persisted `SeatRegistry`.
 pub fn come_in(
-    lease: sync_entitle.Lease,
-    keyring: sync_entitle.IssuerKeyRing,
-    registry: sync_issuer.SeatRegistry,
+    lease: sync.entitle.Lease,
+    keyring: sync.entitle.IssuerKeyRing,
+    registry: sync.issuer.SeatRegistry,
     expected_workspace_id: str,
     now_ms: u64,
 ) -> AuthContext fails { GatewayError } {
-    let cg: sync_entitle.ClockGuard = sync_entitle.ClockGuard.new(60_000u64)
-    let status: sync_entitle.LeaseStatus = sync_entitle.verify_lease(
+    let cg: sync.entitle.ClockGuard = sync.entitle.ClockGuard.new(60_000u64)
+    let status: sync.entitle.LeaseStatus = sync.entitle.verify_lease(
         lease.clone(),
         keyring,
         lease.device_pubkey.clone(),
@@ -113,9 +113,9 @@ pub layer RelayStore.Memory: RelayStore {
 /// Wrapping edge middleware layer (chained via `provide { RelayStore.Memory, RelayAuthMiddleware(...) }`).
 /// Enforces Lease signature, expiry, seat_epoch, revocation, and seat membership before forwarding to RelayStore.
 pub layer RelayAuthMiddleware(
-    lease: sync_entitle.Lease,
-    keyring: sync_entitle.IssuerKeyRing,
-    registry: sync_issuer.SeatRegistry,
+    lease: sync.entitle.Lease,
+    keyring: sync.entitle.IssuerKeyRing,
+    registry: sync.issuer.SeatRegistry,
     now_ms: u64,
 ): RelayStore needs { RelayStore } {
     fn push(env: RelayEnvelope) fails { GatewayError } {
@@ -131,17 +131,17 @@ pub layer RelayAuthMiddleware(
 
 test "gateway_relay_auth_middleware_enforces_seats_epoch_and_revocation" {
     let seed: [u8; 32] = [0x88u8; 32]
-    let kr: sync_entitle.IssuerKeyRing = sync_entitle.IssuerKeyRing.new()
+    let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
     kr.add("kid-gw", std.crypto.ed25519_public(seed))
 
-    let iss: sync_issuer.EntitlementIssuer = sync_issuer.EntitlementIssuer.new(seed, "kid-gw")
-    iss.register_account(sync_issuer.SeatRegistry.new("acct-1", "ws-1", "pro", ["cloud_sync", "relay"], 2u64))
+    let iss: sync.issuer.EntitlementIssuer = sync.issuer.EntitlementIssuer.new(seed, "kid-gw")
+    iss.register_account(sync.issuer.SeatRegistry.new("acct-1", "ws-1", "pro", ["cloud_sync", "relay"], 2u64))
     iss.register_license_code("CODE-1", "acct-1")
 
     let t0: u64 = 1_766_900_000_000u64
-    let l1: sync_entitle.Lease = iss.redeem_license_code("CODE-1", "pk-mac", "Mac", .Ed25519, t0)?
-    let l2: sync_entitle.Lease = iss.redeem_license_code("CODE-1", "pk-ipad", "iPad", .P256, t0 + 100u64)?
-    let reg_ep1: sync_issuer.SeatRegistry = iss.get_registry("acct-1") ?? sync_issuer.SeatRegistry.new("x", "x", "x", [], 1u64)
+    let l1: sync.entitle.Lease = iss.redeem_license_code("CODE-1", "pk-mac", "Mac", .Ed25519, t0)?
+    let l2: sync.entitle.Lease = iss.redeem_license_code("CODE-1", "pk-ipad", "iPad", .P256, t0 + 100u64)?
+    let reg_ep1: sync.issuer.SeatRegistry = iss.get_registry("acct-1") ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 1u64)
 
     // Valid seated device pushes & pulls through RelayAuthMiddleware
     provide { RelayStore.Memory, RelayAuthMiddleware(l1.clone(), kr.clone(), reg_ep1.clone(), t0 + 500u64) } {
@@ -157,8 +157,8 @@ test "gateway_relay_auth_middleware_enforces_seats_epoch_and_revocation" {
     }
 
     // Now swap pk-ipad -> pk-iphone (bumps seat_epoch to 2 and revokes pk-ipad!)
-    let l3: sync_entitle.Lease = iss.swap_device_seat("acct-1", "pk-ipad", "pk-iphone", "iPhone", .P256, t0 + 1000u64)?
-    let reg_ep2: sync_issuer.SeatRegistry = iss.get_registry("acct-1") ?? reg_ep1
+    let l3: sync.entitle.Lease = iss.swap_device_seat("acct-1", "pk-ipad", "pk-iphone", "iPhone", .P256, t0 + 1000u64)?
+    let reg_ep2: sync.issuer.SeatRegistry = iss.get_registry("acct-1") ?? reg_ep1
 
     // Revoked device (pk-ipad with old lease l2) is REJECTED by RelayAuthMiddleware
     let revoked_blocked: bool = provide { RelayStore.Memory, RelayAuthMiddleware(l2, kr.clone(), reg_ep2.clone(), t0 + 2000u64) } {

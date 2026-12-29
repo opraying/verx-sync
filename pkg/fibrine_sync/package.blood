@@ -1,12 +1,12 @@
-/// fibrine_sync — state vectors, operation log, and canonical binary wire framing ("FIBW").
+/// fibrine.sync — state vectors, operation log, and canonical binary wire framing ("FIBW").
 /// Local adaptation: omitted Merkle reconciliation (remote `merkle` dep) and `thrombin` error derive
 /// attributes so this package builds offline with `caps: []`.
 Package {
-    name: "fibrine_sync"
+    name: "fibrine.sync"
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "fibrine_core" }
-        Dep { name: "fibrine_text" }
+        Dep { name: "fibrine.core" }
+        Dep { name: "fibrine.text" }
     ]
 }

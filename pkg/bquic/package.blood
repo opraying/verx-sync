@@ -3,8 +3,8 @@ Package {
     name: "bquic"
     version: "0.2.1"
     deps: [
-        Dep { name: "bquic_native", caps: [], allow_ffi: true }
-        Dep { name: "bquic_wire", caps: [], allow_ffi: true }
-        Dep { name: "bquic_recovery" }
+        Dep { name: "bquic.native", caps: [], allow_ffi: true }
+        Dep { name: "bquic.wire", caps: [], allow_ffi: true }
+        Dep { name: "bquic.recovery" }
     ]
 }

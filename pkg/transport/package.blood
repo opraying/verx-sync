@@ -1,8 +1,8 @@
-/// sync_transport — Host-delegated transport abstraction (caps: []).
+/// sync.transport — Host-delegated transport abstraction (caps: []).
 /// Defines `pub shareable service Link` (`Direct`, `Relay`, `WebSocket`) plus `Link.Memory`
-/// for deterministic in-process tests. Native QUIC (`Link.QuicBquic`) lives in `sync_transport_bquic`.
+/// for deterministic in-process tests. Native QUIC (`Link.QuicBquic`) lives in `sync.transport.bquic`.
 Package {
-    name: "sync_transport"
+    name: "sync.transport"
     version: "0.1.0"
     caps: []
 }

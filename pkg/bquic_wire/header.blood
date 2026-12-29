@@ -1,4 +1,4 @@
-namespace bquic_wire
+namespace bquic.wire
 
 /// QUIC version 1 (RFC 9000, section 15), the only one read here.
 pub const VERSION_1: u32 = 1

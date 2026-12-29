@@ -2,7 +2,7 @@
 namespace bquic
 
 struct Stream {
-    id: bquic_wire.StreamId,
+    id: bquic.wire.StreamId,
     /// We send on it, we receive on it.
     writes: bool,
     reads: bool,
@@ -182,7 +182,7 @@ fn Streams.rewind(mut s: Streams, peer: Limits) {
 
 fn Streams.owe(mut s: Streams, item: Item) { if !s.owed.contains(item) { s.owed.push(item) } }
 
-priv fn Streams.add(mut s: Streams, id: bquic_wire.StreamId, now: u64) -> u64 {
+priv fn Streams.add(mut s: Streams, id: bquic.wire.StreamId, now: u64) -> u64 {
     let raw = id.raw()
     let (is_ours, is_uni) = (raw & 1 == s.own, raw & 2 != 0)
     let send_max = s.first_max(raw)
@@ -214,7 +214,7 @@ priv fn Streams.drop(mut s: Streams, i: u64) {
     if !s.slots[i].queued { s.free.push(i) }
 }
 
-fn Streams.open(mut s: Streams, uni: bool, now: u64) -> bquic_wire.StreamId fails { Error } {
+fn Streams.open(mut s: Streams, uni: bool, now: u64) -> bquic.wire.StreamId fails { Error } {
     let d = if uni { UNI } else { BIDI }
     if s.ours[d] >= s.ours_max[d] {
         // Once for each limit, however often the app tries.
@@ -224,7 +224,7 @@ fn Streams.open(mut s: Streams, uni: bool, now: u64) -> bquic_wire.StreamId fail
         }
         fail .StreamLimit
     }
-    let id = bquic_wire.StreamId.from_raw(s.ours[d] * 4 + d * 2 + s.own) catch { _ => fail .StreamLimit }
+    let id = bquic.wire.StreamId.from_raw(s.ours[d] * 4 + d * 2 + s.own) catch { _ => fail .StreamLimit }
     s.ours[d] += 1
     let _ = s.add(id, now)
     id
@@ -238,7 +238,7 @@ fn Streams.left(s: Streams, uni: bool) -> u64 {
 
 /// The place of a stream that the peer names in a frame that goes to its sender (`to_sender`) or its receiver. None:
 /// it has come and gone.
-priv fn Streams.named(mut s: Streams, id: bquic_wire.StreamId, to_sender: bool, now: u64) -> Option<u64> fails { Violation } {
+priv fn Streams.named(mut s: Streams, id: bquic.wire.StreamId, to_sender: bool, now: u64) -> Option<u64> fails { Violation } {
     let raw = id.raw()
     let (is_ours, d) = (raw & 1 == s.own, (raw >> 1) & 1)
     if d == UNI && is_ours != to_sender { fail Violation { code: 0x05, why: "a frame for the other side of a stream" } }
@@ -253,7 +253,7 @@ priv fn Streams.named(mut s: Streams, id: bquic_wire.StreamId, to_sender: bool, 
     // One opens all below it (RFC 9000, section 3.2).
     let last: Option<u64> = .None
     while s.theirs[d] <= n {
-        let next = bquic_wire.StreamId.from_raw(s.theirs[d] * 4 + d * 2 + (1 - s.own)) ?? id
+        let next = bquic.wire.StreamId.from_raw(s.theirs[d] * 4 + d * 2 + (1 - s.own)) ?? id
         s.theirs[d] += 1
         last = .Some(s.add(next, now))
         s.events.push_back(.StreamOpened { id: next })
@@ -262,7 +262,7 @@ priv fn Streams.named(mut s: Streams, id: bquic_wire.StreamId, to_sender: bool, 
 }
 
 /// The place of a stream that the app names.
-priv fn Streams.find(s: Streams, id: bquic_wire.StreamId) -> u64 fails { Error } {
+priv fn Streams.find(s: Streams, id: bquic.wire.StreamId) -> u64 fails { Error } {
     let .Some(i) = s.by_id.lookup(id.raw()) else { fail .StreamNotFound { id: id.raw() } }
     i
 }
@@ -285,7 +285,7 @@ priv fn Streams.free_up(mut s: Streams, n: u64, now: u64, round_trip: u64) {
     }
 }
 
-fn Streams.on_stream(mut s: Streams, id: bquic_wire.StreamId, at: u64, data: [u8], fin: bool, now: u64) fails { Violation } {
+fn Streams.on_stream(mut s: Streams, id: bquic.wire.StreamId, at: u64, data: [u8], fin: bool, now: u64) fails { Violation } {
     let .Some(i) = s.named(id, false, now)? else { return }
     let more = s.slots[i].into.on_data(at, data, fin)?
     s.count(more)?
@@ -305,7 +305,7 @@ fn Streams.on_stream(mut s: Streams, id: bquic_wire.StreamId, at: u64, data: [u8
     s.settle(i)
 }
 
-fn Streams.on_reset(mut s: Streams, id: bquic_wire.StreamId, code: u64, size: u64, now: u64) fails { Violation } {
+fn Streams.on_reset(mut s: Streams, id: bquic.wire.StreamId, code: u64, size: u64, now: u64) fails { Violation } {
     let .Some(i) = s.named(id, false, now)? else { return }
     let before = s.slots[i].into.reset
     let more = s.slots[i].into.on_reset(code, size)?
@@ -317,7 +317,7 @@ fn Streams.on_reset(mut s: Streams, id: bquic_wire.StreamId, code: u64, size: u6
     s.settle(i)
 }
 
-fn Streams.on_stop(mut s: Streams, id: bquic_wire.StreamId, code: u64, now: u64) fails { Violation } {
+fn Streams.on_stop(mut s: Streams, id: bquic.wire.StreamId, code: u64, now: u64) fails { Violation } {
     let .Some(i) = s.named(id, true, now)? else { return }
     // Nothing is left to stop once all has arrived.
     if s.slots[i].out.stopped != .None || s.slots[i].out.is_done() { return }
@@ -339,7 +339,7 @@ fn Streams.on_max_data(mut s: Streams, max: u64) {
     for i in dry { s.wake(i) }
 }
 
-fn Streams.on_max_stream_data(mut s: Streams, id: bquic_wire.StreamId, max: u64, now: u64) fails { Violation } {
+fn Streams.on_max_stream_data(mut s: Streams, id: bquic.wire.StreamId, max: u64, now: u64) fails { Violation } {
     let .Some(i) = s.named(id, true, now)? else { return }
     if max <= s.slots[i].out.max { return }
     s.slots[i].out.max = max
@@ -427,14 +427,14 @@ priv fn Streams.know(mut s: Streams, i: u64) {
 }
 
 /// Stream `id` ended by a reset or a stop, and the app knows it: it is remembered for a while.
-priv fn Streams.bury(mut s: Streams, id: bquic_wire.StreamId) {
+priv fn Streams.bury(mut s: Streams, id: bquic.wire.StreamId) {
     s.tombs.push_back(id.raw())
     if s.tombs.len() > TOMBS && s.tombs.pop_front() is .Some(old) && s.by_id.lookup(old) is .Some(k) { s.drop(k) }
     s.allow(id)
 }
 
 /// The peer may open another stream for `id`, with which the app is done. Not before: what it opens lies here until then.
-priv fn Streams.allow(mut s: Streams, id: bquic_wire.StreamId) {
+priv fn Streams.allow(mut s: Streams, id: bquic.wire.StreamId) {
     if id.raw() & 1 == s.own { return }
     let d = (id.raw() >> 1) & 1
     if s.fewer[d] > 0 { s.fewer[d] -= 1 } else {
@@ -486,7 +486,7 @@ fn Streams.set_streams(mut s: Streams, uni: bool, n: u64) {
     let same = std.num.min(n - old, s.fewer[d])
     s.fewer[d] -= same
     if n - old == same { return }
-    s.theirs_max[d] = std.num.min(s.theirs_max[d] + (n - old - same), bquic_wire.MAX_STREAMS)
+    s.theirs_max[d] = std.num.min(s.theirs_max[d] + (n - old - same), bquic.wire.MAX_STREAMS)
     s.owe(.MaxStreams { uni })
 }
 
@@ -495,14 +495,14 @@ fn Streams.set_window(mut s: Streams, n: u64) {
     s.whole.size = n
     s.whole.most = n
     if s.read + n <= s.came_max { return }
-    s.came_max = std.num.min(s.read + n, bquic_wire.MAX_VARINT)
+    s.came_max = std.num.min(s.read + n, bquic.wire.MAX_VARINT)
     s.owe(.MaxData)
 }
 
 // What the app does.
 
 /// Takes what fits of `data`, and the end with `fin` when all of it did.
-fn Streams.write(mut s: Streams, id: bquic_wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
+fn Streams.write(mut s: Streams, id: bquic.wire.StreamId, data: [u8], fin: bool) -> u64 fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].writes || s.slots[i].out.reset != .None || s.slots[i].out.stopped != .None || s.slots[i].out.fin { fail .StreamState { detail: "nothing more can be sent on this stream" } }
     let left = std.u64.saturating_sub(s.held_most, s.held_all)
@@ -518,7 +518,7 @@ fn Streams.write(mut s: Streams, id: bquic_wire.StreamId, data: [u8], fin: bool)
 }
 
 /// Appends at most `max` bytes to `out`.
-fn Streams.read(mut s: Streams, id: bquic_wire.StreamId, mut out: std.bytes.Bytes, max: u64, now: u64, round_trip: u64) -> StreamRead fails { Error } {
+fn Streams.read(mut s: Streams, id: bquic.wire.StreamId, mut out: std.bytes.Bytes, max: u64, now: u64, round_trip: u64) -> StreamRead fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].reads { fail .StreamState { detail: "nothing is received on this stream" } }
     let n = s.slots[i].into.read(mut out, max)
@@ -538,7 +538,7 @@ fn Streams.read(mut s: Streams, id: bquic_wire.StreamId, mut out: std.bytes.Byte
     StreamRead { bytes_read: n, fin }
 }
 
-fn Streams.reset(mut s: Streams, id: bquic_wire.StreamId, code: u64) fails { Error } {
+fn Streams.reset(mut s: Streams, id: bquic.wire.StreamId, code: u64) fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].writes { fail .StreamState { detail: "nothing is sent on this stream" } }
     s.know(i)
@@ -549,7 +549,7 @@ fn Streams.reset(mut s: Streams, id: bquic_wire.StreamId, code: u64) fails { Err
     s.owe(.Reset { id: id.raw() })
 }
 
-fn Streams.stop(mut s: Streams, id: bquic_wire.StreamId, code: u64, now: u64) fails { Error } {
+fn Streams.stop(mut s: Streams, id: bquic.wire.StreamId, code: u64, now: u64) fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].reads { fail .StreamState { detail: "nothing is received on this stream" } }
     s.know(i)
@@ -564,7 +564,7 @@ fn Streams.stop(mut s: Streams, id: bquic_wire.StreamId, code: u64, now: u64) fa
     s.settle(i)
 }
 
-fn Streams.state(s: Streams, id: bquic_wire.StreamId) -> StreamState fails { Error } {
+fn Streams.state(s: Streams, id: bquic.wire.StreamId) -> StreamState fails { Error } {
     let i = s.find(id)?
     let held = s.slots[i].out.held()
     let shut = !s.slots[i].writes || s.slots[i].out.reset != .None || s.slots[i].out.fin || held >= s.room
@@ -600,7 +600,7 @@ priv fn Streams.enqueue(mut s: Streams, i: u64, little: bool) {
     if little { s.small.insert(at, i) ?? () } else { s.bulk.insert(at, i) ?? () }
 }
 
-fn Streams.rank(mut s: Streams, id: bquic_wire.StreamId, priority: Option<i32>, turns: Option<bool>) fails { Error } {
+fn Streams.rank(mut s: Streams, id: bquic.wire.StreamId, priority: Option<i32>, turns: Option<bool>) fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].writes { fail .StreamState { detail: "nothing is sent on this stream" } }
     s.slots[i].priority = priority ?? s.slots[i].priority
@@ -611,7 +611,7 @@ fn Streams.rank(mut s: Streams, id: bquic_wire.StreamId, priority: Option<i32>, 
     s.enqueue(i, little)
 }
 
-fn Streams.bind(mut s: Streams, id: bquic_wire.StreamId, affinity: StreamAffinity) fails { Error } {
+fn Streams.bind(mut s: Streams, id: bquic.wire.StreamId, affinity: StreamAffinity) fails { Error } {
     let i = s.find(id)?
     if !s.slots[i].writes { fail .StreamState { detail: "nothing is sent on this stream" } }
     if !s.slots[i].closed { s.tie(i, affinity) }
@@ -682,7 +682,7 @@ fn Streams.next(mut s: Streams, room: u64, bulk: bool, lane: Lane) -> Option<(u6
         let left = std.u64.saturating_sub(s.sent_max, s.sent)
         let credit = if little { left } else { std.u64.saturating_sub(left, s.kept) }
         // Lost pieces come first, so the head may name a lower offset than `next`, never a higher one.
-        let head = bquic_wire.stream_head_len(s.slots[i].id, s.slots[i].out.next, .None)
+        let head = bquic.wire.stream_head_len(s.slots[i].id, s.slots[i].out.next, .None)
         if room <= head { return .None }
         if s.slots[i].out.piece(room - head, credit) is .Some(p) { return .Some((i, p)) }
         // It has nothing that may go: out of the queue, until something changes.
@@ -717,7 +717,7 @@ fn Streams.took(mut s: Streams, i: u64, p: Piece) {
 }
 
 /// The frame that says what is owed, as things are now; none if that is no longer needed.
-fn Streams.frame(s: Streams, item: Item) -> Option<bquic_wire.Frame> {
+fn Streams.frame(s: Streams, item: Item) -> Option<bquic.wire.Frame> {
     match item {
         .MaxData => .Some(.MaxData { max: s.came_max }),
         .MaxStreams { uni } => .Some(.MaxStreams { dir: if uni { .Uni } else { .Bidi }, max: s.theirs_max[if uni { UNI } else { BIDI }] }),

@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 const CUBIC_C: f64 = 0.4
 const CUBIC_BETA: f64 = 0.7

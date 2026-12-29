@@ -1,26 +1,26 @@
-/// example_vault_sync — Full end-to-end showcase: 2-seat licensing, key rotation, gateway middleware,
+/// example.vault_sync — Full end-to-end showcase: 2-seat licensing, key rotation, gateway middleware,
 /// Link.Memory + live QUIC v1 + live WebSocket blind relay, shallow snapshot reload, and SQL projection.
 Package {
-    name: "example_vault_sync"
+    name: "example.vault_sync"
     version: "0.1.0"
-    entry: "example_vault_sync.main"
+    entry: "example.vault_sync.main"
     caps: [.Fs, .Net, .Clock, .Stdio, .Random, .Scheduler]
     ffi: .Some { value: Ffi { symbols: [] } }
     test_caps: [.Fs, .Env, .Net, .Clock, .Stdio, .Random, .Scheduler]
     deps: [
-        Dep { name: "bquic_native", allow_ffi: true }
-        Dep { name: "sync_license" }
-        Dep { name: "sync_blob" }
-        Dep { name: "sync_core" }
-        Dep { name: "sync_state" }
-        Dep { name: "sync_transport" }
-        Dep { name: "sync_vault", caps: [.Fs, .Net, .Clock], allow_ffi: true }
-        Dep { name: "sync_entitle" }
-        Dep { name: "sync_issuer" }
-        Dep { name: "sync_gateway" }
-        Dep { name: "sync_projection" }
-        Dep { name: "sync_transport_ws", caps: [.Net] }
-        Dep { name: "sync_relay", caps: [.Net, .Scheduler] }
-        Dep { name: "sync_ui" }
+        Dep { name: "bquic.native", allow_ffi: true }
+        Dep { name: "sync.license" }
+        Dep { name: "sync.blob" }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.transport" }
+        Dep { name: "sync.vault", caps: [.Fs, .Net, .Clock], allow_ffi: true }
+        Dep { name: "sync.entitle" }
+        Dep { name: "sync.issuer" }
+        Dep { name: "sync.gateway" }
+        Dep { name: "sync.projection" }
+        Dep { name: "sync.transport.ws", caps: [.Net] }
+        Dep { name: "sync.relay", caps: [.Net, .Scheduler] }
+        Dep { name: "sync.ui" }
     ]
 }

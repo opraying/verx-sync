@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 /// How many packets later one must be acknowledged before an earlier one counts as lost (RFC 9002, section 6.1.1).
 pub const PACKET_THRESHOLD: u64 = 3

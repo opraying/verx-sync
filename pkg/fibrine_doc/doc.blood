@@ -1,10 +1,10 @@
-/// fibrine_doc — the collaborative document.
+/// fibrine.doc — the collaborative document.
 ///
 /// A document is a [[DocMap]] from `str` to a [[Value]]. Scalars (`Bool`, `Int`, `Str`) are
 /// last-writer-wins by the write's stamp; `Text` and `Map` merge recursively, so concurrent edits
 /// inside them are preserved. `merge` is commutative, idempotent and associative by construction
 /// (per-key LWW over a join semilattice, keys kept sorted).
-namespace fibrine_doc
+namespace fibrine.doc
 
 /// A value stored under a key.
 @derive(Eq, Hash, Show)
@@ -12,7 +12,7 @@ pub enum Value {
     Bool { value: bool }
     Int { value: i64 }
     Str { value: str }
-    Text { rga: fibrine_text.Rga }
+    Text { rga: fibrine.text.Rga }
     Map { map: DocMap }
 }
 
@@ -21,7 +21,7 @@ pub enum Value {
 pub struct Entry {
     pub key: str
     pub value: Value
-    pub stamp: fibrine_core.Stamp
+    pub stamp: fibrine.core.Stamp
 }
 
 /// A collaborative map, sorted by key.
@@ -36,7 +36,7 @@ pub fn DocMap.new() -> DocMap {
 }
 
 /// Put `value` under `key`, keeping the existing entry when `stamp` is not newer.
-pub fn DocMap.put(mut m: DocMap, key: str, move value: Value, stamp: fibrine_core.Stamp) {
+pub fn DocMap.put(mut m: DocMap, key: str, move value: Value, stamp: fibrine.core.Stamp) {
     for i in 0..m.entries.len() {
         if m.entries[i].key == key {
             if stamp > m.entries[i].stamp {
@@ -71,27 +71,27 @@ pub fn DocMap.len(m: DocMap) -> u64 {
 }
 
 /// Write an integer under `key`.
-pub fn DocMap.set_int(mut m: DocMap, key: str, value: i64, stamp: fibrine_core.Stamp) {
+pub fn DocMap.set_int(mut m: DocMap, key: str, value: i64, stamp: fibrine.core.Stamp) {
     DocMap.put(mut m, key, Value.Int { value: value }, stamp)
 }
 
 /// Write a string under `key`.
-pub fn DocMap.set_str(mut m: DocMap, key: str, value: str, stamp: fibrine_core.Stamp) {
+pub fn DocMap.set_str(mut m: DocMap, key: str, value: str, stamp: fibrine.core.Stamp) {
     DocMap.put(mut m, key, Value.Str { value: value.clone() }, stamp)
 }
 
 /// Write a boolean under `key`.
-pub fn DocMap.set_bool(mut m: DocMap, key: str, value: bool, stamp: fibrine_core.Stamp) {
+pub fn DocMap.set_bool(mut m: DocMap, key: str, value: bool, stamp: fibrine.core.Stamp) {
     DocMap.put(mut m, key, Value.Bool { value: value }, stamp)
 }
 
 /// Store a nested map under `key`.
-pub fn DocMap.set_map(mut m: DocMap, key: str, nested: DocMap, stamp: fibrine_core.Stamp) {
+pub fn DocMap.set_map(mut m: DocMap, key: str, nested: DocMap, stamp: fibrine.core.Stamp) {
     DocMap.put(mut m, key, Value.Map { map: nested.clone() }, stamp)
 }
 
 /// Store a collaborative text under `key`.
-pub fn DocMap.set_text(mut m: DocMap, key: str, rga: fibrine_text.Rga, stamp: fibrine_core.Stamp) {
+pub fn DocMap.set_text(mut m: DocMap, key: str, rga: fibrine.text.Rga, stamp: fibrine.core.Stamp) {
     DocMap.put(mut m, key, Value.Text { rga: rga.clone() }, stamp)
 }
 
@@ -120,7 +120,7 @@ pub fn DocMap.get_map(m: DocMap, key: str) -> Option<DocMap> {
 }
 
 /// Read the collaborative text, if the key holds one.
-pub fn DocMap.get_text(m: DocMap, key: str) -> Option<fibrine_text.Rga> {
+pub fn DocMap.get_text(m: DocMap, key: str) -> Option<fibrine.text.Rga> {
     match DocMap.lookup(m, key) {
         Option.Some(e) => match e.value { Value.Text { rga } => Option.Some(rga), _ => Option.None },
         Option.None => Option.None,
@@ -131,7 +131,7 @@ pub fn DocMap.get_text(m: DocMap, key: str) -> Option<fibrine_text.Rga> {
 /// (the caller already compared the entry stamps).
 pub fn merge_value(a: Value, b: Value) -> Value {
     match (a, b) {
-        (Value.Text { rga }, Value.Text { rga: rga_b }) => Value.Text { rga: fibrine_text.Rga.merge(fibrine_text.Rga.duplicate(rga), rga_b) },
+        (Value.Text { rga }, Value.Text { rga: rga_b }) => Value.Text { rga: fibrine.text.Rga.merge(fibrine.text.Rga.duplicate(rga), rga_b) },
         (Value.Map { map }, Value.Map { map: map_b }) => Value.Map { map: DocMap.merge(DocMap { entries: map.entries.clone() }, map_b) },
         (_, other) => other.clone(),
     }
@@ -161,7 +161,7 @@ pub fn DocMap.merge(a: DocMap, b: DocMap) -> DocMap {
         match (ea, eb) {
             (Option.Some(x), Option.Some(y)) => {
                 if mergeable_pair(x.value, y.value) {
-                    let top: fibrine_core.Stamp = if y.stamp > x.stamp { y.stamp } else { x.stamp }
+                    let top: fibrine.core.Stamp = if y.stamp > x.stamp { y.stamp } else { x.stamp }
                     let xv: Value = x.value.clone()
                     let yv: Value = y.value.clone()
                     let mv: Value = merge_value(xv, yv)

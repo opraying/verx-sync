@@ -1,13 +1,13 @@
-/// sync_relay — Blind E2EE WebSocket Relay & Catch-Up Server.
+/// sync.relay — Blind E2EE WebSocket Relay & Catch-Up Server.
 ///
 /// Stores and forwards ONLY opaque encrypted `RelayEnvelope` payloads (zero plaintext).
-/// Every push and pull is gated by `sync_gateway.RelayAuthMiddleware` (Ed25519 Lease
+/// Every push and pull is gated by `sync.gateway.RelayAuthMiddleware` (Ed25519 Lease
 /// signature, expiry, `seat_epoch`, revocation, and active 2-seat `SeatRegistry`).
-namespace sync_relay
+namespace sync.relay
 
 @derive(Eq, Show)
 pub enum RelayError {
-    Transport(sync_transport.TransportError)
+    Transport(sync.transport.TransportError)
     Codec(str)
     Thread(str)
     Rejected { code: str, message: str }
@@ -16,11 +16,11 @@ pub enum RelayError {
 @derive(Eq, Show, std.Json)
 pub enum RelayRequest {
     Push {
-        lease: sync_entitle.Lease
-        env: sync_gateway.RelayEnvelope
+        lease: sync.entitle.Lease
+        env: sync.gateway.RelayEnvelope
     }
     Pull {
-        lease: sync_entitle.Lease
+        lease: sync.entitle.Lease
         workspace_id: str
         since_index: u64
     }
@@ -31,7 +31,7 @@ pub enum RelayRequest {
 pub enum RelayResponse {
     Ok {
         next_index: u64
-        envelopes: Vec<sync_gateway.RelayEnvelope>
+        envelopes: Vec<sync.gateway.RelayEnvelope>
     }
     Rejected {
         code: str
@@ -40,40 +40,40 @@ pub enum RelayResponse {
 }
 
 pub struct RelayServerState {
-    pub keyring: sync_entitle.IssuerKeyRing
-    pub registries: Map<str, sync_issuer.SeatRegistry>
-    pub envelopes: Vec<sync_gateway.RelayEnvelope>
+    pub keyring: sync.entitle.IssuerKeyRing
+    pub registries: Map<str, sync.issuer.SeatRegistry>
+    pub envelopes: Vec<sync.gateway.RelayEnvelope>
     pub now_ms: u64
     pub total_requests: u64
 }
 
-pub fn RelayServerState.new(keyring: sync_entitle.IssuerKeyRing, now_ms: u64) -> RelayServerState {
+pub fn RelayServerState.new(keyring: sync.entitle.IssuerKeyRing, now_ms: u64) -> RelayServerState {
     RelayServerState {
         keyring: keyring.clone(),
-        registries: Map.new<str, sync_issuer.SeatRegistry>(),
-        envelopes: Vec.new<sync_gateway.RelayEnvelope>(),
+        registries: Map.new<str, sync.issuer.SeatRegistry>(),
+        envelopes: Vec.new<sync.gateway.RelayEnvelope>(),
         now_ms: now_ms,
         total_requests: 0u64,
     }
 }
 
-pub fn RelayServerState.put_registry(mut s: RelayServerState, reg: sync_issuer.SeatRegistry) {
+pub fn RelayServerState.put_registry(mut s: RelayServerState, reg: sync.issuer.SeatRegistry) {
     s.registries.insert(reg.workspace_id.clone(), reg.clone())
 }
 
-/// `sync_gateway.RelayStore` layer backed by the shared relay server state mutex.
+/// `sync.gateway.RelayStore` layer backed by the shared relay server state mutex.
 pub layer SharedRelayStore(
     st: std.sync.Shared<std.sync.Mutex<RelayServerState>>,
-): sync_gateway.RelayStore {
-    fn push(env: sync_gateway.RelayEnvelope) fails { sync_gateway.GatewayError } {
+): sync.gateway.RelayStore {
+    fn push(env: sync.gateway.RelayEnvelope) fails { sync.gateway.GatewayError } {
         std.sync.Shared.with_mutex(st) { mut s =>
             s.envelopes.push(env.clone())
         }
     }
 
-    fn pull(workspace_id: str) -> Vec<sync_gateway.RelayEnvelope> fails { sync_gateway.GatewayError } {
+    fn pull(workspace_id: str) -> Vec<sync.gateway.RelayEnvelope> fails { sync.gateway.GatewayError } {
         std.sync.Shared.with_mutex(st) { mut s =>
-            let out: Vec<sync_gateway.RelayEnvelope> = Vec.new<sync_gateway.RelayEnvelope>()
+            let out: Vec<sync.gateway.RelayEnvelope> = Vec.new<sync.gateway.RelayEnvelope>()
             for e in s.envelopes {
                 if e.workspace_id == workspace_id {
                     out.push(e.clone())
@@ -84,7 +84,7 @@ pub layer SharedRelayStore(
     }
 }
 
-priv fn gateway_err_response(e: sync_gateway.GatewayError) -> RelayResponse {
+priv fn gateway_err_response(e: sync.gateway.GatewayError) -> RelayResponse {
     match e {
         .DeviceRevoked(pk) => .Rejected { code: "device_revoked", message: "device revoked: ${pk}" },
         .StaleSeatEpoch { lease_epoch, current_epoch } => .Rejected {
@@ -98,7 +98,7 @@ priv fn gateway_err_response(e: sync_gateway.GatewayError) -> RelayResponse {
     }
 }
 
-/// Handle one decoded `RelayRequest` through `sync_gateway.RelayAuthMiddleware`.
+/// Handle one decoded `RelayRequest` through `sync.gateway.RelayAuthMiddleware`.
 pub fn handle_relay_request(
     st: std.sync.Shared<std.sync.Mutex<RelayServerState>>,
     req: RelayRequest,
@@ -106,13 +106,13 @@ pub fn handle_relay_request(
     match req {
         .Shutdown => {
             let cnt: u64 = std.sync.Shared.with_mutex(st) { mut s => s.envelopes.len() }
-            (.Ok { next_index: cnt, envelopes: Vec.new<sync_gateway.RelayEnvelope>() }, true)
+            (.Ok { next_index: cnt, envelopes: Vec.new<sync.gateway.RelayEnvelope>() }, true)
         }
         .Push { lease, env } => {
             let ws_id: str = env.workspace_id.clone()
             let (kr, reg_opt, now_ms) = std.sync.Shared.with_mutex(st) { mut s =>
                 s.total_requests += 1u64
-                let r: Option<sync_issuer.SeatRegistry> = try { .Some(s.registries.get(ws_id)?.clone()) } catch { _ => .None }
+                let r: Option<sync.issuer.SeatRegistry> = try { .Some(s.registries.get(ws_id)?.clone()) } catch { _ => .None }
                 (s.keyring.clone(), r, s.now_ms)
             }
             match reg_opt {
@@ -120,12 +120,12 @@ pub fn handle_relay_request(
                 .Some(reg) => {
                     let resp: RelayResponse = provide {
                         SharedRelayStore(st),
-                        sync_gateway.RelayAuthMiddleware(lease, kr, reg, now_ms),
+                        sync.gateway.RelayAuthMiddleware(lease, kr, reg, now_ms),
                     } {
                         try {
-                            sync_gateway.RelayStore.push(env)?
-                            let all: Vec<sync_gateway.RelayEnvelope> = sync_gateway.RelayStore.pull(ws_id)?
-                            .Ok { next_index: all.len(), envelopes: Vec.new<sync_gateway.RelayEnvelope>() }
+                            sync.gateway.RelayStore.push(env)?
+                            let all: Vec<sync.gateway.RelayEnvelope> = sync.gateway.RelayStore.pull(ws_id)?
+                            .Ok { next_index: all.len(), envelopes: Vec.new<sync.gateway.RelayEnvelope>() }
                         } catch {
                             e => gateway_err_response(e)
                         }
@@ -138,7 +138,7 @@ pub fn handle_relay_request(
             let ws_id: str = workspace_id.clone()
             let (kr, reg_opt, now_ms) = std.sync.Shared.with_mutex(st) { mut s =>
                 s.total_requests += 1u64
-                let r: Option<sync_issuer.SeatRegistry> = try { .Some(s.registries.get(ws_id)?.clone()) } catch { _ => .None }
+                let r: Option<sync.issuer.SeatRegistry> = try { .Some(s.registries.get(ws_id)?.clone()) } catch { _ => .None }
                 (s.keyring.clone(), r, s.now_ms)
             }
             match reg_opt {
@@ -146,12 +146,12 @@ pub fn handle_relay_request(
                 .Some(reg) => {
                     let resp: RelayResponse = provide {
                         SharedRelayStore(st),
-                        sync_gateway.RelayAuthMiddleware(lease, kr, reg, now_ms),
+                        sync.gateway.RelayAuthMiddleware(lease, kr, reg, now_ms),
                     } {
                         try {
-                            let all: Vec<sync_gateway.RelayEnvelope> = sync_gateway.RelayStore.pull(ws_id)?
+                            let all: Vec<sync.gateway.RelayEnvelope> = sync.gateway.RelayStore.pull(ws_id)?
                             let total: u64 = all.len()
-                            let slice: Vec<sync_gateway.RelayEnvelope> = Vec.new<sync_gateway.RelayEnvelope>()
+                            let slice: Vec<sync.gateway.RelayEnvelope> = Vec.new<sync.gateway.RelayEnvelope>()
                             let i: u64 = since_index
                             while i < total {
                                 slice.push(all[i].clone())
@@ -176,7 +176,7 @@ priv fn serve_loop(move arg: (u16, std.sync.Shared<std.sync.Mutex<RelayServerSta
         std.sync.Shared.release_mutex(move st)
         std.sync.Shared.release_mutex(move ready_port)
     }
-    let (listener, actual_port) = sync_transport_ws.ws_listen(bind_port) catch {
+    let (listener, actual_port) = sync.transport.ws.ws_listen(bind_port) catch {
         _ => {
             std.sync.Shared.with_mutex(ready_port) { mut p => p = 65535u16 }
             return 0u64
@@ -186,10 +186,10 @@ priv fn serve_loop(move arg: (u16, std.sync.Shared<std.sync.Mutex<RelayServerSta
     {
         defer { std.sys.Net.close_quiet(move listener) }
         loop {
-            let (conn, _path, _rpk) = sync_transport_ws.ws_accept(listener, "verx-blind-relay") catch {
+            let (conn, _path, _rpk) = sync.transport.ws.ws_accept(listener, "verx-blind-relay") catch {
                 _ => break ()
             }
-            let raw: Vec<u8> = sync_transport_ws.ws_recv_binary(conn, false) catch {
+            let raw: Vec<u8> = sync.transport.ws.ws_recv_binary(conn, false) catch {
                 _ => {
                     std.sys.Net.close_quiet(move conn)
                     continue
@@ -205,16 +205,16 @@ priv fn serve_loop(move arg: (u16, std.sync.Shared<std.sync.Mutex<RelayServerSta
                 _ => {
                     let bad: RelayResponse = .Rejected { code: "bad_request", message: "invalid relay json" }
                     let bad_bytes: Vec<u8> = std.bytes.of_str(std.json.encode(bad))
-                    sync_transport_ws.ws_send_binary(conn, bad_bytes.view_of(), false, handled) catch { _ => () }
-                    sync_transport_ws.ws_close(move conn, false)
+                    sync.transport.ws.ws_send_binary(conn, bad_bytes.view_of(), false, handled) catch { _ => () }
+                    sync.transport.ws.ws_close(move conn, false)
                     continue
                 }
             }
             handled += 1u64
             let (resp, should_stop) = handle_relay_request(st, req)
             let resp_bytes: Vec<u8> = std.bytes.of_str(std.json.encode(resp))
-            sync_transport_ws.ws_send_binary(conn, resp_bytes.view_of(), false, handled) catch { _ => () }
-            sync_transport_ws.ws_close(move conn, false)
+            sync.transport.ws.ws_send_binary(conn, resp_bytes.view_of(), false, handled) catch { _ => () }
+            sync.transport.ws.ws_close(move conn, false)
             if should_stop {
                 break ()
             }
@@ -261,7 +261,7 @@ pub fn start_relay_server(
 /// Update the server's live `SeatRegistry` (e.g. after a seat swap / device revocation).
 pub fn update_relay_registry(
     st: view std.sync.Shared<std.sync.Mutex<RelayServerState>>,
-    reg: sync_issuer.SeatRegistry,
+    reg: sync.issuer.SeatRegistry,
 ) {
     std.sync.Shared.with_mutex(st) { mut s =>
         s.registries.insert(reg.workspace_id.clone(), reg.clone())
@@ -283,23 +283,23 @@ pub fn relay_call(
     local_peer_key: str,
     req: RelayRequest,
 ) -> RelayResponse needs { std.sys.Net } fails { RelayError } {
-    let (fd, _rpk) = sync_transport_ws.ws_connect(url, local_peer_key) catch {
+    let (fd, _rpk) = sync.transport.ws.ws_connect(url, local_peer_key) catch {
         e => fail RelayError.Transport(e)
     }
     let req_bytes: Vec<u8> = std.bytes.of_str(std.json.encode(req))
-    sync_transport_ws.ws_send_binary(fd, req_bytes.view_of(), true, 1u64) catch {
+    sync.transport.ws.ws_send_binary(fd, req_bytes.view_of(), true, 1u64) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             fail RelayError.Transport(e)
         }
     }
-    let resp_bytes: Vec<u8> = sync_transport_ws.ws_recv_binary(fd, true) catch {
+    let resp_bytes: Vec<u8> = sync.transport.ws.ws_recv_binary(fd, true) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             fail RelayError.Transport(e)
         }
     }
-    sync_transport_ws.ws_close(move fd, true)
+    sync.transport.ws.ws_close(move fd, true)
     let resp_text: str = std.text.from_utf8_slice(resp_bytes.view_of()) catch {
         _ => fail RelayError.Codec("invalid utf8 in relay response")
     }
@@ -310,8 +310,8 @@ pub fn relay_call(
 
 pub fn relay_push(
     url: str,
-    lease: sync_entitle.Lease,
-    env: sync_gateway.RelayEnvelope,
+    lease: sync.entitle.Lease,
+    env: sync.gateway.RelayEnvelope,
 ) -> RelayResponse needs { std.sys.Net } fails { RelayError } {
     let pk: str = lease.device_pubkey.clone()
     relay_call(url, pk, .Push { lease: lease.clone(), env: env.clone() })?
@@ -319,7 +319,7 @@ pub fn relay_push(
 
 pub fn relay_pull(
     url: str,
-    lease: sync_entitle.Lease,
+    lease: sync.entitle.Lease,
     workspace_id: str,
     since_index: u64,
 ) -> RelayResponse needs { std.sys.Net } fails { RelayError } {
@@ -333,7 +333,7 @@ pub fn stop_relay_server(
     move st: std.sync.Shared<std.sync.Mutex<RelayServerState>>,
     move thread: std.sys.Thread<u64>,
 ) -> u64 needs { std.sys.Net } {
-    let _ = relay_call(url, "relay-admin", .Shutdown) catch { _ => .Ok { next_index: 0u64, envelopes: Vec.new<sync_gateway.RelayEnvelope>() } }
+    let _ = relay_call(url, "relay-admin", .Shutdown) catch { _ => .Ok { next_index: 0u64, envelopes: Vec.new<sync.gateway.RelayEnvelope>() } }
     let handled: u64 = std.sys.Thread.join(move thread)
     std.sync.Shared.release_mutex(move st)
     handled
@@ -347,11 +347,11 @@ priv fn seal_ops_for_relay(
     doc_id: str,
     epoch: u64,
     nonce_tag: u8,
-    ops: Vec<sync_state.StateOp>,
+    ops: Vec<sync.state.StateOp>,
 ) -> Vec<u8> {
-    let sv: sync_core.StateVector = sync_core.StateVector.new()
+    let sv: sync.core.StateVector = sync.core.StateVector.new()
     for op in ops { sv.observe(op.agent_id, op.seq) }
-    let plain: Vec<u8> = sync_state.encode_state_batch_binary(doc_id.clone(), sv, ops)
+    let plain: Vec<u8> = sync.state.encode_state_batch_binary(doc_id.clone(), sv, ops)
     let nonce: [u8; 12] = [nonce_tag; 12]
     let aad: Vec<u8> = std.bytes.of_str("${ws_id}|${doc_id}|ep:${epoch}")
     let ct: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -368,7 +368,7 @@ priv fn open_ops_from_relay(
     doc_id: str,
     epoch: u64,
     blob: Vec<u8>,
-) -> Vec<sync_state.StateOp> {
+) -> Vec<sync.state.StateOp> {
     let nonce: [u8; 12] = [0u8; 12]
     let i: u64 = 0u64
     while i < 12u64 {
@@ -378,8 +378,8 @@ priv fn open_ops_from_relay(
     let aad: Vec<u8> = std.bytes.of_str("${ws_id}|${doc_id}|ep:${epoch}")
     let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     std.crypto.chacha20_poly1305_open(key, nonce, aad.view_of(), blob[12..blob.len()], mut plain) catch { _ => () }
-    let (_d, _sv, ops) = sync_state.decode_state_batch_binary(plain.view_of()) catch {
-        _ => ("", sync_core.StateVector.new(), Vec.new<sync_state.StateOp>())
+    let (_d, _sv, ops) = sync.state.decode_state_batch_binary(plain.view_of()) catch {
+        _ => ("", sync.core.StateVector.new(), Vec.new<sync.state.StateOp>())
     }
     ops
 }
@@ -387,28 +387,28 @@ priv fn open_ops_from_relay(
 test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
     provide { std.sys.Net.Live, std.sys.Threads.Live } {
         let issuer_seed: [u8; 32] = [0x91u8; 32]
-        let kr: sync_entitle.IssuerKeyRing = sync_entitle.IssuerKeyRing.new()
+        let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
         kr.add("kid-relay", std.crypto.ed25519_public(issuer_seed))
 
-        let iss: sync_issuer.EntitlementIssuer = sync_issuer.EntitlementIssuer.new(issuer_seed, "kid-relay")
-        iss.register_account(sync_issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", ["cloud_sync", "relay"], 2u64))
+        let iss: sync.issuer.EntitlementIssuer = sync.issuer.EntitlementIssuer.new(issuer_seed, "kid-relay")
+        iss.register_account(sync.issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", ["cloud_sync", "relay"], 2u64))
         iss.register_license_code("RELAY-PRO-2", "acct-ws")
 
         let t0: u64 = 1_760_000_000_000u64
-        let l_mac: sync_entitle.Lease = iss.redeem_license_code("RELAY-PRO-2", "pk-mac", "MacBook", .Ed25519, t0)?
-        let l_ipad: sync_entitle.Lease = iss.redeem_license_code("RELAY-PRO-2", "pk-ipad", "iPad", .Ed25519, t0 + 10u64)?
+        let l_mac: sync.entitle.Lease = iss.redeem_license_code("RELAY-PRO-2", "pk-mac", "MacBook", .Ed25519, t0)?
+        let l_ipad: sync.entitle.Lease = iss.redeem_license_code("RELAY-PRO-2", "pk-ipad", "iPad", .Ed25519, t0 + 10u64)?
 
         // Device #3 rejected by 2-seat issuer with SeatLimit!
         let third_blocked: bool = try {
             let _ = iss.redeem_license_code("RELAY-PRO-2", "pk-iphone", "iPhone", .P256, t0 + 20u64)?
             false
         } catch {
-            sync_issuer.IssueError.SeatLimit { max_seats, active_seats } => max_seats == 2u64 && active_seats.len() == 2u64
+            sync.issuer.IssueError.SeatLimit { max_seats, active_seats } => max_seats == 2u64 && active_seats.len() == 2u64
             _ => false
         }
         assert(third_blocked)
 
-        let reg1: sync_issuer.SeatRegistry = iss.get_registry("acct-ws") ?? sync_issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", [], 2u64)
+        let reg1: sync.issuer.SeatRegistry = iss.get_registry("acct-ws") ?? sync.issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", [], 2u64)
         let srv_state: RelayServerState = RelayServerState.new(kr.clone(), t0 + 100u64)
         srv_state.put_registry(reg1)
 
@@ -419,15 +419,15 @@ test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
 
         // Peer A (Mac) and Peer B (iPad) sync E2EE StateDocs through the blind relay
         let doc_key: [u8; 32] = [0x42u8; 32]
-        let doc_a: sync_state.StateDoc = sync_state.StateDoc.new("notes", 1u32)
-        let doc_b: sync_state.StateDoc = sync_state.StateDoc.new("notes", 2u32)
+        let doc_a: sync.state.StateDoc = sync.state.StateDoc.new("notes", 1u32)
+        let doc_b: sync.state.StateDoc = sync.state.StateDoc.new("notes", 2u32)
 
         let _ = doc_a.insert_text(0u64, "hello relay ")
         let _ = doc_a.set_bool("ui.dark", true)
-        let ops_a1: Vec<sync_state.StateOp> = doc_a.missing_ops_for(sync_core.StateVector.new())
+        let ops_a1: Vec<sync.state.StateOp> = doc_a.missing_ops_for(sync.core.StateVector.new())
         let ct1: Vec<u8> = seal_ops_for_relay(doc_key, "ws-live", "notes", 1u64, 1u8, ops_a1)
 
-        let p1: RelayResponse = relay_push(url.clone(), l_mac.clone(), sync_gateway.RelayEnvelope {
+        let p1: RelayResponse = relay_push(url.clone(), l_mac.clone(), sync.gateway.RelayEnvelope {
             workspace_id: "ws-live",
             doc_id: "notes",
             key_epoch: 1u64,
@@ -445,7 +445,7 @@ test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
         match r1 {
             .Ok { next_index, envelopes } => {
                 assert(envelopes.len() == 1u64)
-                let dec: Vec<sync_state.StateOp> = open_ops_from_relay(doc_key, "ws-live", "notes", 1u64, envelopes[0].payload_bin.clone())
+                let dec: Vec<sync.state.StateOp> = open_ops_from_relay(doc_key, "ws-live", "notes", 1u64, envelopes[0].payload_bin.clone())
                 let _ = doc_b.apply_remote_ops(dec)
                 b_cursor = next_index
             }
@@ -455,11 +455,11 @@ test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
         assert(doc_b.get_bool("ui.dark", false) == true)
 
         // Peer B goes offline while Peer A pushes a second batch
-        let sv_before: sync_core.StateVector = doc_a.sv.clone()
+        let sv_before: sync.core.StateVector = doc_a.sv.clone()
         let _ = doc_a.insert_text(12u64, "catchup!")
-        let ops_a2: Vec<sync_state.StateOp> = doc_a.missing_ops_for(sv_before)
+        let ops_a2: Vec<sync.state.StateOp> = doc_a.missing_ops_for(sv_before)
         let ct2: Vec<u8> = seal_ops_for_relay(doc_key, "ws-live", "notes", 1u64, 2u8, ops_a2)
-        let _ = relay_push(url.clone(), l_mac.clone(), sync_gateway.RelayEnvelope {
+        let _ = relay_push(url.clone(), l_mac.clone(), sync.gateway.RelayEnvelope {
             workspace_id: "ws-live",
             doc_id: "notes",
             key_epoch: 1u64,
@@ -472,7 +472,7 @@ test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
         match r2 {
             .Ok { next_index, envelopes } => {
                 assert(next_index == 2u64 && envelopes.len() == 1u64)
-                let dec: Vec<sync_state.StateOp> = open_ops_from_relay(doc_key, "ws-live", "notes", 1u64, envelopes[0].payload_bin.clone())
+                let dec: Vec<sync.state.StateOp> = open_ops_from_relay(doc_key, "ws-live", "notes", 1u64, envelopes[0].payload_bin.clone())
                 let _ = doc_b.apply_remote_ops(dec)
             }
             .Rejected { code: _, message: _ } => assert(false),
@@ -480,8 +480,8 @@ test "live_localhost_ws_relay_e2ee_catchup_seat_limit_and_revocation" {
         assert(doc_b.plain_text() == "hello relay catchup!")
 
         // Now swap pk-mac -> pk-iphone (bumps seat_epoch to 2 and revokes pk-mac!)
-        let l_iphone: sync_entitle.Lease = iss.swap_device_seat("acct-ws", "pk-mac", "pk-iphone", "iPhone", .P256, t0 + 500u64)?
-        let reg2: sync_issuer.SeatRegistry = iss.get_registry("acct-ws") ?? sync_issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", [], 2u64)
+        let l_iphone: sync.entitle.Lease = iss.swap_device_seat("acct-ws", "pk-mac", "pk-iphone", "iPhone", .P256, t0 + 500u64)?
+        let reg2: sync.issuer.SeatRegistry = iss.get_registry("acct-ws") ?? sync.issuer.SeatRegistry.new("acct-ws", "ws-live", "pro", [], 2u64)
         update_relay_registry(relay_st, reg2)
         set_relay_now(relay_st, t0 + 600u64)
 

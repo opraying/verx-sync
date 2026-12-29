@@ -44,14 +44,14 @@ priv const POOR: u64 = 0x3e76
 /// APPLICATION_ABANDON_PATH.
 pub const PATH_NOT_WANTED: u64 = 0x3e
 
-fn new_net(role: bquic_wire.Role, config: TransportConfig, now: u64) -> bquic_recovery.Path needs { bquic_native.Native } {
+fn new_net(role: bquic.wire.Role, config: TransportConfig, now: u64) -> bquic.recovery.Path needs { bquic.native.Native } {
     let most = if !config.packet_size_search { config.initial_packet_size } else if config.packet_size_most > 0 { config.packet_size_most } else { config.max_udp_payload_size }
-    bquic_recovery.Path.new(bquic_recovery.Config {
+    bquic.recovery.Path.new(bquic.recovery.Config {
         client: role is .Client
         congestion: match config.congestion_control { .Bbr => .Bbr, .Cubic => .Cubic, .Reno => .Reno }
         packet: std.num.min(config.initial_packet_size, JUMBO)
         packet_most: std.num.min(most, JUMBO)
-        search: bquic_recovery.Search {
+        search: bquic.recovery.Search {
             least: std.num.min(config.packet_size_least, JUMBO), step: config.packet_size_step
             again: std.u64.saturating_mul(config.packet_size_again_ms, MS), after_black_hole: std.u64.saturating_mul(config.packet_size_black_hole_ms, MS)
         }
@@ -61,7 +61,7 @@ fn new_net(role: bquic_wire.Role, config: TransportConfig, now: u64) -> bquic_re
     }, now)
 }
 
-fn blank_way(id: u32, stage: Stage, move net: bquic_recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
+fn blank_way(id: u32, stage: Stage, move net: bquic.recovery.Path, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Way {
     Way {
         id, stage, local, remote, net: move net, nums: Numbers.new(ACK_DELAY * MS), mine: [], mine_next: 0, mine_from: 0, mine_since: now, theirs: [], retired_to: 0
         proven: false, before: .None, back_at: NEVER, came: 0, went: 0, pkt_sent: 0, bytes_sent: 0, pkt_recv: 0, bytes_recv: 0, frames_sent: FrameStats {}, frames_recv: FrameStats {}, spin: 0, stuck: false, unasked: 0, full: false, phase_from: .None, pace_at: NEVER
@@ -116,7 +116,7 @@ priv fn Connection.has_other(c: Connection, w: u64) -> bool {
 }
 
 /// The next path number becomes possible.
-fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic_native.Native } {
+fn Connection.add_way(mut c: Connection, id: u32, now: u64) needs { bquic.native.Native } {
     let (local, remote) = (c.ways[0].local, c.ways[0].remote)
     c.ways.push(blank_way(id, .Spare, new_net(c.role, c.config, now), local, remote, now))
     c.heed(c.ways.len() - 1, now)
@@ -129,7 +129,7 @@ priv fn Connection.ids_for(c: Connection, w: u64) -> u64 {
     std.num.min(if c.ways[w].id == 0 { CIDS } else { SPARE_CIDS }, c.peer.active_connection_id_limit)
 }
 
-priv fn Connection.give_id(mut c: Connection, w: u64) needs { bquic_native.Native } {
+priv fn Connection.give_id(mut c: Connection, w: u64) needs { bquic.native.Native } {
     let seq = c.ways[w].mine_next
     c.ways[w].mine.push(new_mine(c.config.reset_key, seq))
     c.ways[w].mine_next += 1
@@ -138,13 +138,13 @@ priv fn Connection.give_id(mut c: Connection, w: u64) needs { bquic_native.Nativ
 }
 
 /// Gives the peer as many of our ids as it keeps.
-fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic_native.Native } {
+fn Connection.give_ids(mut c: Connection, w: u64) needs { bquic.native.Native } {
     while c.ways[w].mine.len() < c.ids_for(w) { c.give_id(w) }
 }
 
 /// Replaces the ids that are too old. The old ones count until the peer has given them back, and until it has given back
 /// all of them it is not asked again (RFC 9000, section 5.1.2).
-fn Connection.renew_ids(mut c: Connection, now: u64) needs { bquic_native.Native } {
+fn Connection.renew_ids(mut c: Connection, now: u64) needs { bquic.native.Native } {
     if c.config.cid_lifetime_ms == 0 || c.config.empty_cid || !c.confirmed { return }
     // That we give ids back is no reason: two ends that both do this would keep each other awake.
     for x in c.owed { if x is .RetireId { .. } { return } }
@@ -176,7 +176,7 @@ fn Connection.ask(mut c: Connection, w: u64, now: u64) {
     c.ways[w].tell = c.tells()
 }
 
-fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) needs { bquic_native.Native } {
+fn Connection.open_way(mut c: Connection, w: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) needs { bquic.native.Native } {
     let known = false
     for o in c.ways { if o.stage == .Open && o.proven && o.remote == remote { known = true } }
     let net = new_net(c.role, c.config, now)
@@ -363,7 +363,7 @@ fn Connection.way_at(c: Connection, w: u64) -> u64 {
 }
 
 /// Does what is due on the ways.
-fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic_native.Native } {
+fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic.native.Native } {
     for w in 0..c.ways.len() {
         if c.ways[w].stage != .Open { continue }
         if now >= c.ways[w].pace_at { c.ways[w].pace_at = NEVER }
@@ -406,7 +406,7 @@ fn Connection.tend_ways(mut c: Connection, now: u64) needs { bquic_native.Native
 }
 
 /// The path is over, and a new number takes its place.
-priv fn Connection.forget_way(mut c: Connection, w: u64, now: u64) needs { bquic_native.Native } {
+priv fn Connection.forget_way(mut c: Connection, w: u64, now: u64) needs { bquic.native.Native } {
     let id = c.ways[w].id
     let s = c.ways[w].net.stats()
     c.pkt_gone += s.lost_packets
@@ -457,7 +457,7 @@ fn Connection.on_status(mut c: Connection, id: u32, backup: bool, seq: u64) fail
     c.streams.events.push_back(.PathStatus { id, backup })
 }
 
-fn Connection.on_max_path(mut c: Connection, max: u32) needs { bquic_native.Native } fails { Violation } {
+fn Connection.on_max_path(mut c: Connection, max: u32) needs { bquic.native.Native } fails { Violation } {
     if !c.multi { fail no_multi() }
     if max <= c.paths_theirs { return }
     c.paths_theirs = max
@@ -467,17 +467,17 @@ fn Connection.on_max_path(mut c: Connection, max: u32) needs { bquic_native.Nati
 // Packets beside the paths.
 
 /// Appends a datagram for an address that is no path's: an answer or a question.
-fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic_native.Native } {
+fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64) -> u64 needs { bquic.native.Native } {
     if !c.can_write(APP) { return 0 }
     while move c.strays.pop_front() is .Some(s) {
         let .Some(w) = c.at_path(s.path) else { continue }
         if c.ways[w].stage != .Open || c.ways[w].theirs.is_empty() { continue }
         c.scraps[APP].clear()
-        bquic_wire.put_frame(mut c.scraps[APP], .PathResponse { data: s.data })
+        bquic.wire.put_frame(mut c.scraps[APP], .PathResponse { data: s.data })
         if c.nat.on && c.role is .Client && !c.reaches(s.remote) {
             // The server's question came through, so ours will.
             let data = c.nat.ask(s.remote)
-            bquic_wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
+            bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
         }
         c.sent_from = s.local
         c.sent_to = s.remote
@@ -488,7 +488,7 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
             if c.reaches(to) { continue }
             let data = c.nat.ask(to)
             c.scraps[APP].clear()
-            bquic_wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
+            bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
             c.sent_from = c.ways[w].local
             c.sent_to = to
             // A short one: it may go to somebody who has nothing to do with us.
@@ -503,11 +503,11 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
         c.probes[i].at = now + c.pause(w, c.probes[i].tries)
         c.probes[i].tries += 1
         c.scraps[APP].clear()
-        bquic_wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
+        bquic.wire.put_frame(mut c.scraps[APP], .PathChallenge { data })
         c.sent_from = c.probes[i].local
         c.sent_to = c.probes[i].remote
         // A client without ids is asked with none.
-        let sent = c.seal_aside(w, if c.ways[w].theirs.len() < 2 { 0 } else { 1 }, std.num.min(bquic_wire.MIN_INITIAL_DATAGRAM, c.probes[i].room), mut out, now)
+        let sent = c.seal_aside(w, if c.ways[w].theirs.len() < 2 { 0 } else { 1 }, std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.probes[i].room), mut out, now)
         if c.probes[i].room != NEVER { c.probes[i].room -= sent }
         return sent
     }
@@ -515,7 +515,7 @@ fn Connection.write_aside(mut c: Connection, mut out: std.bytes.Bytes, now: u64)
 }
 
 /// The longest packet with nothing but a question in it.
-const QUESTION: u64 = 1 + bquic_wire.MAX_CID_LEN + 4 + 9 + bquic_wire.TAG_LEN
+const QUESTION: u64 = 1 + bquic.wire.MAX_CID_LEN + 4 + 9 + bquic.wire.TAG_LEN
 
 /// Whether an address can be asked by which nobody learns that it is this connection, or the peer has no ids at all.
 priv fn Connection.has_spare(c: Connection, w: u64) -> bool { c.ways[w].theirs.len() >= 2 || (c.ways[w].theirs.len() == 1 && c.ways[w].theirs[0].cid.is_empty()) }
@@ -542,7 +542,7 @@ fn Connection.probe_at(c: Connection) -> u64 {
 fn Connection.on_stray(mut c: Connection, w: u64, data: u64) {
     // An answer, and maybe a question of our own along with it.
     if c.strays.len() >= STRAYS_MOST || c.back < QUESTION + 9 { return }
-    let most = std.num.min(bquic_wire.MIN_INITIAL_DATAGRAM, c.back)
+    let most = std.num.min(bquic.wire.MIN_INITIAL_DATAGRAM, c.back)
     c.spend(w, most)
     c.strays.push_back(Stray { path: c.ways[w].id, data, local: c.here, remote: c.there, most })
 }
@@ -642,7 +642,7 @@ pub fn Connection.paths(c: Connection) -> Vec<PathInfo> {
 
 /// Client only: opens another path and gives its number. `Event.PathOpened` tells when the peer has answered there. Fails
 /// with `WouldBlock` when the peer has not yet made room for one more.
-pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, backup: bool, now_ns: u64) -> u32 needs { bquic_native.Native } fails { Error } {
+pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, backup: bool, now_ns: u64) -> u32 needs { bquic.native.Native } fails { Error } {
     c.usable()?
     if !c.multi || c.role is .Server { fail .InvalidState { detail: "only the client opens paths, once multipath is agreed on" } }
     if !c.confirmed { fail .WouldBlock }
@@ -670,7 +670,7 @@ pub fn Connection.open_path(mut c: Connection, local: std.sys.SocketAddr, remote
 /// Gives a path up. The last one cannot be: `close` ends the connection. `code` is for the peer: `PATH_NOT_WANTED`.
 pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64) fails { Error } {
     c.usable()?
-    if code > bquic_wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
+    if code > bquic.wire.MAX_VARINT { fail .InvalidArgument { detail: "a code has 62 bits" } }
     let .Some(w) = c.at_path(id) else { fail .InvalidArgument { detail: "no such path" } }
     if c.ways[w].stage != .Open || !c.has_other(w) { fail .InvalidState { detail: "not a path that can be closed" } }
     let _ = c.tell_time(now_ns)
@@ -684,7 +684,7 @@ pub fn Connection.close_path(mut c: Connection, id: u32, code: u64, now_ns: u64)
 ///
 /// From which address our packets leave is then the system's choice, and `addressed()` says 0.0.0.0 or [::] with the same port,
 /// until the next packet comes in on that path.
-pub fn Connection.network_changed(mut c: Connection, lost: [u32], now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.network_changed(mut c: Connection, lost: [u32], now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.usable()?
     let _ = c.tell_time(now_ns)
     let (open, over): (u64, Vec<u32>) = (0, [])
@@ -722,7 +722,7 @@ priv fn Connection.look_again(mut c: Connection, w: u64) {
 }
 
 /// From now on there may be `n` paths at once, more than before: what the peer was told is never taken back.
-pub fn Connection.set_max_paths(mut c: Connection, n: u64, now_ns: u64) needs { bquic_native.Native } fails { Error } {
+pub fn Connection.set_max_paths(mut c: Connection, n: u64, now_ns: u64) needs { bquic.native.Native } fails { Error } {
     c.usable()?
     if !c.multi { fail .InvalidState { detail: "the peer has no multipath" } }
     if n < c.config.max_paths || n > 256 { fail .InvalidArgument { detail: "not fewer than before, and at most 256" } }

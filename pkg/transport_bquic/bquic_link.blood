@@ -1,5 +1,5 @@
-/// sync_transport_bquic — Real bquic QUIC v1 + OpenSSL TLS 1.3 RFC 7250 Ed25519 Link layer.
-namespace sync_transport_bquic
+/// sync.transport.bquic — Real bquic QUIC v1 + OpenSSL TLS 1.3 RFC 7250 Ed25519 Link layer.
+namespace sync.transport.bquic
 
 pub struct QuicLinkState {
     pub next_id: u64
@@ -48,22 +48,22 @@ priv fn quic_udp_transfer(
     receiver_seed: [u8; 32],
     alpn: str,
     payload: Vec<u8>,
-) -> (str, Vec<u8>) needs { bquic_native.Native, std.sys.Net, std.sys.Clock } fails { sync_transport.TransportError } {
+) -> (str, Vec<u8>) needs { bquic.native.Native, std.sys.Net, std.sys.Clock } fails { sync.transport.TransportError } {
     let sock_a: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     defer { std.sys.Net.close_quiet(move sock_a) }
     let port_a: u16 = std.sys.Net.local_port(sock_a) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_a)
 
     let sock_b: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     defer { std.sys.Net.close_quiet(move sock_b) }
     let port_b: u16 = std.sys.Net.local_port(sock_b) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_b)
 
@@ -71,42 +71,42 @@ priv fn quic_udp_transfer(
     let srv_tls = bquic.ServerTlsCtx.with_raw_key(bquic.RawKeyConfig {
         seed: receiver_seed,
         alpn: [alpn.clone()],
-    }) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+    }) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
     defer srv_tls.close()
 
     let cli_tls = bquic.ClientTlsCtx.with_raw_key(bquic.RawKeyConfig {
         seed: sender_seed,
         alpn: [alpn.clone()],
-    }, recv_pub) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+    }, recv_pub) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
     defer cli_tls.close()
 
     let now: u64 = std.sys.Clock.now()
     let client = bquic.Connection.client_with_tls(cli_tls, "", bquic.TransportConfig {}, addr_a, addr_b, now) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     defer client.destroy()
 
     let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
     let _ = client.write_packet(mut pkt, now) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     let _ = std.sys.Net.send_to(sock_a, addr_b, pkt.view_of()) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_from(sock_b, mut rx, 65536u64) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
 
     std.sys.Net.set_nonblocking(sock_a, true) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     std.sys.Net.set_nonblocking(sock_b, true) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
 
     let server = bquic.Connection.server_with_tls(srv_tls, rx.view_of(), bquic.TransportConfig {}, addr_b, addr_a, now) catch {
-        e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+        e => fail sync.transport.TransportError.Protocol(std.text.show(e))
     }
     defer server.destroy()
 
@@ -116,8 +116,8 @@ priv fn quic_udp_transfer(
     for _ in 0..800u64 {
         now += 1_000_000u64
         pkt.clear()
-        while (client.write_packet(mut pkt, now) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }) > 0u64 {
-            let _ = std.sys.Net.send_to(sock_a, addr_b, pkt.view_of()) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+        while (client.write_packet(mut pkt, now) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }) > 0u64 {
+            let _ = std.sys.Net.send_to(sock_a, addr_b, pkt.view_of()) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
             pkt.clear()
         }
         loop {
@@ -127,11 +127,11 @@ priv fn quic_udp_transfer(
                 rx.len()
             } catch { _ => 0u64 }
             if got == 0u64 { break () }
-            server.read_packet(rx.view_of(), addr_b, addr_a, now) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+            server.read_packet(rx.view_of(), addr_b, addr_a, now) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
         }
         pkt.clear()
-        while (server.write_packet(mut pkt, now) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }) > 0u64 {
-            let _ = std.sys.Net.send_to(sock_b, addr_a, pkt.view_of()) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+        while (server.write_packet(mut pkt, now) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }) > 0u64 {
+            let _ = std.sys.Net.send_to(sock_b, addr_a, pkt.view_of()) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
             pkt.clear()
         }
         loop {
@@ -141,15 +141,15 @@ priv fn quic_udp_transfer(
                 rx.len()
             } catch { _ => 0u64 }
             if got == 0u64 { break () }
-            client.read_packet(rx.view_of(), addr_a, addr_b, now) catch { e => fail sync_transport.TransportError.Protocol(std.text.show(e)) }
+            client.read_packet(rx.view_of(), addr_a, addr_b, now) catch { e => fail sync.transport.TransportError.Protocol(std.text.show(e)) }
         }
 
         if !sent && client.is_handshake_completed() {
-            let sid: bquic_wire.StreamId = client.open_bidi_stream() catch {
-                e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+            let sid: bquic.wire.StreamId = client.open_bidi_stream() catch {
+                e => fail sync.transport.TransportError.Protocol(std.text.show(e))
             }
             let _ = client.stream_write(sid, payload.view_of(), true) catch {
-                e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+                e => fail sync.transport.TransportError.Protocol(std.text.show(e))
             }
             sent = true
         }
@@ -157,7 +157,7 @@ priv fn quic_udp_transfer(
         while server.next_event() is .Some(ev) {
             if ev is .StreamReadable { id, .. } {
                 let sr = server.stream_read(id, mut srv_rx, 262144u64) catch {
-                    e => fail sync_transport.TransportError.Protocol(std.text.show(e))
+                    e => fail sync.transport.TransportError.Protocol(std.text.show(e))
                 }
                 if sr.fin {
                     let neg: str = client.negotiated_alpn() ?? alpn.clone()
@@ -166,18 +166,18 @@ priv fn quic_udp_transfer(
             }
         }
     }
-    fail sync_transport.TransportError.Protocol("bquic QUIC UDP transfer timed out")
+    fail sync.transport.TransportError.Protocol("bquic QUIC UDP transfer timed out")
 }
 
-/// Real bquic QUIC v1 + OpenSSL TLS 1.3 RFC 7250 Ed25519 implementation of `sync_transport.Link`.
+/// Real bquic QUIC v1 + OpenSSL TLS 1.3 RFC 7250 Ed25519 implementation of `sync.transport.Link`.
 pub layer QuicBquic(
     client_seed: [u8; 32],
     server_seed: [u8; 32],
     alpn: str,
-): sync_transport.Link needs { bquic_native.Native, std.sys.Net, std.sys.Clock } {
+): sync.transport.Link needs { bquic.native.Native, std.sys.Net, std.sys.Clock } {
     let st: std.sync.Shared<std.sync.Mutex<QuicLinkState>> = make_quic_state_box(client_seed, server_seed, alpn)
 
-    fn dial(_target: sync_transport.Target) -> sync_transport.ConnId fails { sync_transport.TransportError } {
+    fn dial(_target: sync.transport.Target) -> sync.transport.ConnId fails { sync.transport.TransportError } {
         std.sync.Shared.with_mutex(st) { mut s =>
             let cid: u64 = s.next_id
             let sid: u64 = s.next_id + 1u64
@@ -186,29 +186,29 @@ pub layer QuicBquic(
             s.server_id = sid
             s.pending_accept = true
             s.closed = false
-            sync_transport.ConnId { id: cid }
+            sync.transport.ConnId { id: cid }
         }
     }
 
-    fn accept() -> sync_transport.ConnId fails { sync_transport.TransportError } {
+    fn accept() -> sync.transport.ConnId fails { sync.transport.TransportError } {
         std.sync.Shared.with_mutex(st) { mut s =>
             if !s.pending_accept {
-                fail sync_transport.TransportError.NoPendingAccept
+                fail sync.transport.TransportError.NoPendingAccept
             }
             s.pending_accept = false
-            sync_transport.ConnId { id: s.server_id }
+            sync.transport.ConnId { id: s.server_id }
         }
     }
 
-    fn send(conn: sync_transport.ConnId, payload: Vec<u8>) fails { sync_transport.TransportError } {
+    fn send(conn: sync.transport.ConnId, payload: Vec<u8>) fails { sync.transport.TransportError } {
         let (is_client, s_seed, r_seed, proto): (bool, [u8; 32], [u8; 32], str) = std.sync.Shared.with_mutex(st) { mut s =>
-            if s.closed { fail sync_transport.TransportError.Closed }
+            if s.closed { fail sync.transport.TransportError.Closed }
             if conn.id == s.client_id {
                 (true, s.client_seed, s.server_seed, s.alpn.clone())
             } else if conn.id == s.server_id {
                 (false, s.server_seed, s.client_seed, s.alpn.clone())
             } else {
-                fail sync_transport.TransportError.NotConnected
+                fail sync.transport.TransportError.NotConnected
             }
         }
         // Perform REAL bquic QUIC v1 + OpenSSL TLS 1.3 Ed25519 UDP transfer!
@@ -223,12 +223,12 @@ pub layer QuicBquic(
         }
     }
 
-    fn recv(conn: sync_transport.ConnId) -> Vec<u8> fails { sync_transport.TransportError } {
+    fn recv(conn: sync.transport.ConnId) -> Vec<u8> fails { sync.transport.TransportError } {
         std.sync.Shared.with_mutex(st) { mut s =>
             if conn.id == s.server_id {
                 if s.c_to_s.len() == 0u64 {
-                    if s.closed { fail sync_transport.TransportError.Closed }
-                    fail sync_transport.TransportError.EmptyQueue
+                    if s.closed { fail sync.transport.TransportError.Closed }
+                    fail sync.transport.TransportError.EmptyQueue
                 }
                 let msg: Vec<u8> = s.c_to_s[0].clone()
                 let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
@@ -242,8 +242,8 @@ pub layer QuicBquic(
             }
             if conn.id == s.client_id {
                 if s.s_to_c.len() == 0u64 {
-                    if s.closed { fail sync_transport.TransportError.Closed }
-                    fail sync_transport.TransportError.EmptyQueue
+                    if s.closed { fail sync.transport.TransportError.Closed }
+                    fail sync.transport.TransportError.EmptyQueue
                 }
                 let msg: Vec<u8> = s.s_to_c[0].clone()
                 let rest: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
@@ -255,19 +255,19 @@ pub layer QuicBquic(
                 s.s_to_c = rest
                 return msg
             }
-            fail sync_transport.TransportError.NotConnected
+            fail sync.transport.TransportError.NotConnected
         }
     }
 
-    fn peer_key(conn: sync_transport.ConnId) -> str fails { sync_transport.TransportError } {
+    fn peer_key(conn: sync.transport.ConnId) -> str fails { sync.transport.TransportError } {
         std.sync.Shared.with_mutex(st) { mut s =>
             if conn.id == s.client_id { return s.server_pub_hex.clone() }
             if conn.id == s.server_id { return s.client_pub_hex.clone() }
-            fail sync_transport.TransportError.NotConnected
+            fail sync.transport.TransportError.NotConnected
         }
     }
 
-    fn close(_conn: sync_transport.ConnId) {
+    fn close(_conn: sync.transport.ConnId) {
         std.sync.Shared.with_mutex(st) { mut s =>
             s.closed = true
         }
@@ -277,19 +277,19 @@ pub layer QuicBquic(
 test "transport_bquic_real_quic_udp_link_roundtrip" {
     let seed_a: [u8; 32] = [0x41u8; 32]
     let seed_b: [u8; 32] = [0x42u8; 32]
-    provide { std.sys.Net.Live, std.sys.Clock.Live, bquic_native.Native } { provide { QuicBquic(seed_a, seed_b, "verx-vault/2") } {
-        let c: sync_transport.ConnId = sync_transport.Link.dial(.Direct("127.0.0.1:0"))?
-        let s: sync_transport.ConnId = sync_transport.Link.accept()?
-        assert(sync_transport.Link.peer_key(c)? == std.enc.hex_32(std.crypto.ed25519_public(seed_b)))
-        assert(sync_transport.Link.peer_key(s)? == std.enc.hex_32(std.crypto.ed25519_public(seed_a)))
+    provide { std.sys.Net.Live, std.sys.Clock.Live, bquic.native.Native } { provide { QuicBquic(seed_a, seed_b, "verx-vault/2") } {
+        let c: sync.transport.ConnId = sync.transport.Link.dial(.Direct("127.0.0.1:0"))?
+        let s: sync.transport.ConnId = sync.transport.Link.accept()?
+        assert(sync.transport.Link.peer_key(c)? == std.enc.hex_32(std.crypto.ed25519_public(seed_b)))
+        assert(sync.transport.Link.peer_key(s)? == std.enc.hex_32(std.crypto.ed25519_public(seed_a)))
 
-        sync_transport.Link.send(c, std.bytes.of_str("binary-quic-frame-1"))?
-        let rx_s: Vec<u8> = sync_transport.Link.recv(s)?
+        sync.transport.Link.send(c, std.bytes.of_str("binary-quic-frame-1"))?
+        let rx_s: Vec<u8> = sync.transport.Link.recv(s)?
         assert(std.bytes.to_str(rx_s.view_of())? == "binary-quic-frame-1")
 
-        sync_transport.Link.send(s, std.bytes.of_str("binary-quic-ack-2"))?
-        let rx_c: Vec<u8> = sync_transport.Link.recv(c)?
+        sync.transport.Link.send(s, std.bytes.of_str("binary-quic-ack-2"))?
+        let rx_c: Vec<u8> = sync.transport.Link.recv(c)?
         assert(std.bytes.to_str(rx_c.view_of())? == "binary-quic-ack-2")
-        sync_transport.Link.close(c)
+        sync.transport.Link.close(c)
     } }
 }

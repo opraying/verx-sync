@@ -1,8 +1,8 @@
-/// fibrine_core — PN-counter.
+/// fibrine.core — PN-counter.
 ///
 /// One increment and one decrement total per replica; merging takes the component-wise maximum,
 /// which is a semilattice join. The value is `sum(inc) - sum(dec)`.
-namespace fibrine_core
+namespace fibrine.core
 
 /// One replica's share of a PN-counter.
 @derive(Copy, Eq, Ord, Hash, Show)

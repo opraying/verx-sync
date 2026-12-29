@@ -1,4 +1,4 @@
-namespace bquic_recovery
+namespace bquic.recovery
 
 /// Packet numbers from `first` to `last`, both included.
 @derive(Copy, Eq, Show)

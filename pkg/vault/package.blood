@@ -1,23 +1,23 @@
-/// sync_vault — Multi-doc local-first vault library with epoch-tagged per-doc E2EE key rotation,
+/// sync.vault — Multi-doc local-first vault library with epoch-tagged per-doc E2EE key rotation,
 /// shallow snapshot compaction, restart reload, and host-delegated Link transport (Memory & bquic QUIC).
 /// Pure library package: runnable demos live under examples/.
 Package {
-    name: "sync_vault"
+    name: "sync.vault"
     version: "0.3.0"
     caps: [.Fs, .Net, .Clock]
     ffi: .Some { value: Ffi { symbols: [] } }
     test_caps: [.Fs, .Env, .Net, .Clock]
     deps: [
-        Dep { name: "bquic_native", allow_ffi: true }
-        Dep { name: "sync_license" }
-        Dep { name: "sync_blob" }
-        Dep { name: "sync_blob_fs", caps: [.Fs] }
-        Dep { name: "sync_core" }
-        Dep { name: "sync_state" }
-        Dep { name: "sync_transport" }
-        Dep { name: "sync_transport_bquic", allow_ffi: true, caps: [.Net, .Clock] }
-        Dep { name: "sync_issuer" }
-        Dep { name: "sync_gateway" }
-        Dep { name: "sync_projection" }
+        Dep { name: "bquic.native", allow_ffi: true }
+        Dep { name: "sync.license" }
+        Dep { name: "sync.blob" }
+        Dep { name: "sync.blob.fs", caps: [.Fs] }
+        Dep { name: "sync.core" }
+        Dep { name: "sync.state" }
+        Dep { name: "sync.transport" }
+        Dep { name: "sync.transport.bquic", allow_ffi: true, caps: [.Net, .Clock] }
+        Dep { name: "sync.issuer" }
+        Dep { name: "sync.gateway" }
+        Dep { name: "sync.projection" }
     ]
 }

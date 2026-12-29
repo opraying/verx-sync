@@ -1,5 +1,5 @@
-/// sync_policy — Engine-internal SyncPolicy hooks (caps: []).
-namespace sync_policy
+/// sync.policy — Engine-internal SyncPolicy hooks (caps: []).
+namespace sync.policy
 
 @derive(Eq, Show)
 pub enum PolicyDecision {
@@ -17,17 +17,17 @@ pub shareable service SyncPolicy {
 }
 
 priv fn eval_lease_decision(
-    lease: sync_entitle.Lease,
-    keyring: sync_entitle.IssuerKeyRing,
+    lease: sync.entitle.Lease,
+    keyring: sync.entitle.IssuerKeyRing,
     local_device_pubkey: str,
     workspace_id: str,
     now_ms: u64,
-    cg_box: std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>>,
+    cg_box: std.sync.Shared<std.sync.Mutex<sync.entitle.ClockGuard>>,
     required_feature: str,
 ) -> PolicyDecision {
-    let status_res: Option<sync_entitle.LeaseStatus> = std.sync.Shared.with_mutex(cg_box) { mut cg =>
+    let status_res: Option<sync.entitle.LeaseStatus> = std.sync.Shared.with_mutex(cg_box) { mut cg =>
         try {
-            .Some(sync_entitle.verify_lease(
+            .Some(sync.entitle.verify_lease(
                 lease.clone(),
                 keyring.clone(),
                 local_device_pubkey.clone(),
@@ -53,19 +53,19 @@ priv fn eval_lease_decision(
     }
 }
 
-priv fn make_clock_guard_box(max_skew_ms: u64) -> std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>> {
-    std.sync.Shared.new_mutex(sync_entitle.ClockGuard.new(max_skew_ms))
+priv fn make_clock_guard_box(max_skew_ms: u64) -> std.sync.Shared<std.sync.Mutex<sync.entitle.ClockGuard>> {
+    std.sync.Shared.new_mutex(sync.entitle.ClockGuard.new(max_skew_ms))
 }
 
 /// Default Lease-backed `SyncPolicy` layer.
 pub layer SyncPolicy.FromLease(
-    lease: sync_entitle.Lease,
-    keyring: sync_entitle.IssuerKeyRing,
+    lease: sync.entitle.Lease,
+    keyring: sync.entitle.IssuerKeyRing,
     local_device_pubkey: str,
     allowed_peers: Vec<str>,
     max_skew_ms: u64,
 ): SyncPolicy {
-    let cg_box: std.sync.Shared<std.sync.Mutex<sync_entitle.ClockGuard>> = make_clock_guard_box(max_skew_ms)
+    let cg_box: std.sync.Shared<std.sync.Mutex<sync.entitle.ClockGuard>> = make_clock_guard_box(max_skew_ms)
 
     fn before_sync(workspace_id: str, now_ms: u64) -> PolicyDecision {
         eval_lease_decision(lease, keyring, local_device_pubkey, workspace_id, now_ms, cg_box, "cloud_sync")
@@ -123,10 +123,10 @@ pub layer SyncPolicy.DenyAll(reason: str): SyncPolicy {
 
 test "policy_lease_backed_allows_active_and_denies_expired_or_unseated_peer" {
     let seed: [u8; 32] = [0x33u8; 32]
-    let kr: sync_entitle.IssuerKeyRing = sync_entitle.IssuerKeyRing.new()
+    let kr: sync.entitle.IssuerKeyRing = sync.entitle.IssuerKeyRing.new()
     kr.add("k1", std.crypto.ed25519_public(seed))
 
-    let lease: sync_entitle.Lease = sync_entitle.sign_lease(seed, "k1", sync_entitle.Lease {
+    let lease: sync.entitle.Lease = sync.entitle.sign_lease(seed, "k1", sync.entitle.Lease {
         v: 1u32,
         lease_id: "ls-p1",
         account_id: "acct-1",

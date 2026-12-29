@@ -33,7 +33,7 @@ priv const TOLD_MOST: u64 = 64
 
 /// A packet and what is around its frames. `tail`: how many bytes of a stream follow behind the frames, whose last one is its head.
 /// `exponent`: how the delay in an ACK is to be shifted.
-struct Wrapped { sent: bool, kind: bquic_wire.PacketKind, path: u32, pn: u64, dcid: bquic_wire.ConnectionId, scid: bquic_wire.ConnectionId, size: u64, exponent: u64 = 3, tail: u64 = 0, mtu_probe: bool = false }
+struct Wrapped { sent: bool, kind: bquic.wire.PacketKind, path: u32, pn: u64, dcid: bquic.wire.ConnectionId, scid: bquic.wire.ConnectionId, size: u64, exponent: u64 = 3, tail: u64 = 0, mtu_probe: bool = false }
 
 /// JSON that grows. Names and words are ours, so nothing in them has to be escaped; for what others wrote there is `text`.
 priv struct Json { out: std.bytes.Bytes }
@@ -80,7 +80,7 @@ priv fn Json.hex(mut o: Json, name: str, x: [u8]) {
     o.out.push_byte('"')
 }
 
-priv fn Json.id(mut o: Json, name: str, x: bquic_wire.ConnectionId) { o.hex(name, x.to_bytes().view_of()) }
+priv fn Json.id(mut o: Json, name: str, x: bquic.wire.ConnectionId) { o.hex(name, x.to_bytes().view_of()) }
 
 /// Milliseconds with three places.
 priv fn Json.millis(mut o: Json, name: str, ns: u64) {
@@ -104,7 +104,7 @@ priv fn Json.raw(mut o: Json, what: str, len: u64) {
     o.out.push_byte('}')
 }
 
-priv fn Json.endpoint(mut o: Json, name: str, a: std.sys.SocketAddr, cid: Option<bquic_wire.ConnectionId>) {
+priv fn Json.endpoint(mut o: Json, name: str, a: std.sys.SocketAddr, cid: Option<bquic.wire.ConnectionId>) {
     o.inner(name)
     o.inner(if a.is_v4() { "address_v4" } else { "address_v6" })
     o.word("ip", a.ip().text())
@@ -125,7 +125,7 @@ priv fn Json.address(mut o: Json, a: std.sys.SocketAddr) {
     o.num("port", a.port().to_u64())
 }
 
-priv fn kind_name(k: bquic_wire.PacketKind) -> str {
+priv fn kind_name(k: bquic.wire.PacketKind) -> str {
     match k {
         .Initial => "initial",
         .Handshake => "handshake",
@@ -172,12 +172,12 @@ priv fn Json.reason(mut o: Json, bytes: [u8]) {
     }
 }
 
-priv fn Json.ack(mut o: Json, plain: [u8], a: bquic_wire.AckFrame, exponent: u64) {
+priv fn Json.ack(mut o: Json, plain: [u8], a: bquic.wire.AckFrame, exponent: u64) {
     o.word("frame_type", if a.path is .Some(_) { "path_ack" } else { "ack" })
     if a.path is .Some(p) { o.num("path_id", p.to_u64()) }
-    o.millis("ack_delay", bquic_recovery.ack_delay_ns(a.delay, exponent))
+    o.millis("ack_delay", bquic.recovery.ack_delay_ns(a.delay, exponent))
     let ranges: Vec<u64> = []
-    let read = try bquic_wire.take_ack_ranges(plain, a, mut ranges)
+    let read = try bquic.wire.take_ack_ranges(plain, a, mut ranges)
     if read.is_err() { ranges.clear() }
     if !ranges.is_empty() {
         o.key("acked_ranges")
@@ -214,7 +214,7 @@ priv fn Json.path_frame(mut o: Json, name: str, path: Option<u32>) {
     }
 }
 
-priv fn Json.frame(mut o: Json, plain: [u8], f: bquic_wire.Frame, exponent: u64, tail: u64) {
+priv fn Json.frame(mut o: Json, plain: [u8], f: bquic.wire.Frame, exponent: u64, tail: u64) {
     match f {
         .Padding { count } => {
             o.word("frame_type", "padding")
@@ -377,8 +377,8 @@ priv fn Json.frames(mut o: Json, plain: [u8], exponent: u64, tail: u64) {
     o.out.push_byte('[')
     let at: u64 = 0
     loop {
-        let kind = bquic_wire.frame_type(plain, at)
-        let read = try bquic_wire.next_frame(plain, mut at)
+        let kind = bquic.wire.frame_type(plain, at)
+        let read = try bquic.wire.next_frame(plain, mut at)
         let .Ok(found) = read else {
             o.next()
             o.out.push_byte('{')
@@ -407,7 +407,7 @@ priv fn Json.way(mut o: Json, name: str, path: u32) {
 // The log.
 
 /// The log of a connection. `first_dcid`: where the client's first packet went.
-fn Trace.new(wish: Option<Qlog>, role: bquic_wire.Role, first_dcid: bquic_wire.ConnectionId, now: u64) -> Trace {
+fn Trace.new(wish: Option<Qlog>, role: bquic.wire.Role, first_dcid: bquic.wire.ConnectionId, now: u64) -> Trace {
     let t = Trace { on: wish is .Some(_), over: false, text: Json { out: std.bytes.Bytes.new() }, start: now, last: now, missing: 0, told: [] }
     let .Some(q) = wish else { return t }
     t.start = q.start_ns ?? now
@@ -427,7 +427,7 @@ fn Trace.new(wish: Option<Qlog>, role: bquic_wire.Role, first_dcid: bquic_wire.C
 
 /// The log from the first moment of a connection on, whose own parameters are `ours` and whose packets go to `dcid`.
 @cold
-fn Trace.begun(config: TransportConfig, role: bquic_wire.Role, ours: bquic_wire.Params, dcid: bquic_wire.ConnectionId, first_dcid: bquic_wire.ConnectionId, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Trace {
+fn Trace.begun(config: TransportConfig, role: bquic.wire.Role, ours: bquic.wire.Params, dcid: bquic.wire.ConnectionId, first_dcid: bquic.wire.ConnectionId, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, now: u64) -> Trace {
     let t = Trace.new(config.qlog, role, first_dcid, now)
     if !t.on { return t }
     if ours.initial_scid is .Some(mine) { t.started(local, remote, mine, dcid, now) }
@@ -472,7 +472,7 @@ fn Trace.take(mut t: Trace, mut out: std.bytes.Bytes) -> u64 {
     n
 }
 
-fn Trace.started(mut t: Trace, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, mine: bquic_wire.ConnectionId, theirs: bquic_wire.ConnectionId, now: u64) {
+fn Trace.started(mut t: Trace, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, mine: bquic.wire.ConnectionId, theirs: bquic.wire.ConnectionId, now: u64) {
     if !t.open("quic:connection_started", now) { return }
     t.text.endpoint("local", local, .Some(mine))
     t.text.endpoint("remote", remote, .Some(theirs))
@@ -517,7 +517,7 @@ fn Trace.packet(mut t: Trace, p: Wrapped, plain: [u8], local: std.sys.SocketAddr
 }
 
 /// `late`: given up for the time it took, not for later ones that arrived.
-fn Trace.lost(mut t: Trace, kind: bquic_wire.PacketKind, path: u32, pn: u64, late: bool, now: u64) {
+fn Trace.lost(mut t: Trace, kind: bquic.wire.PacketKind, path: u32, pn: u64, late: bool, now: u64) {
     if !t.open("quic:packet_lost", now) { return }
     t.text.inner("header")
     t.text.word("packet_type", kind_name(kind))
@@ -530,7 +530,7 @@ fn Trace.lost(mut t: Trace, kind: bquic_wire.PacketKind, path: u32, pn: u64, lat
 }
 
 /// A probe timeout went by.
-fn Trace.timeout(mut t: Trace, space: bquic_recovery.Space, now: u64) {
+fn Trace.timeout(mut t: Trace, space: bquic.recovery.Space, now: u64) {
     if !t.open("quic:timer_updated", now) { return }
     t.text.word("timer_type", "pto")
     t.text.word("packet_number_space", match space { .Initial => "initial", .Handshake => "handshake", .App => "application_data" })
@@ -541,7 +541,7 @@ fn Trace.timeout(mut t: Trace, space: bquic_recovery.Space, now: u64) {
 priv const METRICS: [str; 8] = ["min_rtt", "smoothed_rtt", "latest_rtt", "rtt_variance", "pto_count", "congestion_window", "bytes_in_flight", "pacing_rate"]
 
 /// What has changed on a path since the last time.
-fn Trace.metrics(mut t: Trace, path: u32, s: bquic_recovery.Stats, now: u64) {
+fn Trace.metrics(mut t: Trace, path: u32, s: bquic.recovery.Stats, now: u64) {
     let i: u64 = 0
     while i < t.told.len() && t.told[i].path != path { i += 1 }
     if i == t.told.len() { return }
@@ -559,7 +559,7 @@ fn Trace.metrics(mut t: Trace, path: u32, s: bquic_recovery.Stats, now: u64) {
 
 /// The transport parameters of one side.
 @cold
-fn Trace.params(mut t: Trace, ours: bool, p: bquic_wire.Params, now: u64) {
+fn Trace.params(mut t: Trace, ours: bool, p: bquic.wire.Params, now: u64) {
     if !t.open("quic:parameters_set", now) { return }
     t.text.word("initiator", if ours { "local" } else { "remote" })
     if p.original_dcid is .Some(c) { t.text.id("original_destination_connection_id", c) }
@@ -577,14 +577,14 @@ fn Trace.params(mut t: Trace, ours: bool, p: bquic_wire.Params, now: u64) {
 
 /// The server's parameters that a ticket brought back.
 @cold
-fn Trace.restored(mut t: Trace, p: bquic_wire.Params, now: u64) {
+fn Trace.restored(mut t: Trace, p: bquic.wire.Params, now: u64) {
     if !t.open("quic:parameters_restored", now) { return }
     t.text.limits(p)
     t.close()
 }
 
 /// The parameters that both events have.
-priv fn Json.limits(mut o: Json, p: bquic_wire.Params) {
+priv fn Json.limits(mut o: Json, p: bquic.wire.Params) {
     o.flag("disable_active_migration", p.disable_active_migration)
     o.num("max_idle_timeout", p.max_idle_timeout)
     o.num("max_udp_payload_size", p.max_udp_payload_size)
@@ -630,18 +630,18 @@ fn Trace.ended(mut t: Trace, ours: bool, trigger: str, why: str, now: u64) {
 /// ending .sqlog.
 pub fn Connection.take_qlog(mut c: Connection, mut out: std.bytes.Bytes) -> u64 { c.trace.take(mut out) }
 
-priv fn kind_of(l: u64) -> bquic_wire.PacketKind { if l == INITIAL { .Initial } else if l == HANDSHAKE { .Handshake } else { .Short } }
+priv fn kind_of(l: u64) -> bquic.wire.PacketKind { if l == INITIAL { .Initial } else if l == HANDSHAKE { .Handshake } else { .Short } }
 
 /// What `scraps` holds for level `l` has gone out on way `w`, to `dcid` and as a packet of `size` bytes.
 @cold
-fn Connection.log_sent(mut c: Connection, w: u64, l: u64, pn: u64, dcid: bquic_wire.ConnectionId, size: u64, tail: u64, mtu_probe: bool, now: u64) {
+fn Connection.log_sent(mut c: Connection, w: u64, l: u64, pn: u64, dcid: bquic.wire.ConnectionId, size: u64, tail: u64, mtu_probe: bool, now: u64) {
     let p = Wrapped { sent: true, kind: if l == APP && c.can_send_early() { .ZeroRtt } else { kind_of(l) }, path: c.ways[w].id, pn, dcid, scid: c.ways[0].mine[0].cid, size, tail, mtu_probe }
     c.trace.packet(p, c.scraps[l].view_of(), c.sent_from, c.sent_to, now)
 }
 
 /// A packet with the frames `plain` has come on way `w`.
 @cold
-fn Connection.log_received(mut c: Connection, w: u64, pn: u64, h: bquic_wire.PacketHeader, plain: [u8], now: u64) {
+fn Connection.log_received(mut c: Connection, w: u64, pn: u64, h: bquic.wire.PacketHeader, plain: [u8], now: u64) {
     let p = Wrapped { sent: false, kind: h.kind, path: c.ways[w].id, pn, dcid: h.dcid, scid: h.scid, size: h.end, exponent: if h.kind is .Short { c.peer.ack_delay_exponent } else { 3 } }
     c.trace.packet(p, plain, c.here, c.there, now)
 }

@@ -1,10 +1,10 @@
-/// sync_blob_fs — Disk-backed content-addressed E2EE BlobStore + out-of-band sync.
+/// sync.blob.fs — Disk-backed content-addressed E2EE BlobStore + out-of-band sync.
 Package {
-    name: "sync_blob_fs"
+    name: "sync.blob.fs"
     version: "0.1.0"
     caps: [.Fs]
     test_caps: [.Fs, .Env]
     deps: [
-        Dep { name: "sync_blob" }
+        Dep { name: "sync.blob" }
     ]
 }

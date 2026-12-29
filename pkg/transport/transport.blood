@@ -1,5 +1,5 @@
-/// sync_transport — Host-delegated `Link` service and `Link.Memory` layer (caps: []).
-namespace sync_transport
+/// sync.transport — Host-delegated `Link` service and `Link.Memory` layer (caps: []).
+namespace sync.transport
 
 @derive(Eq, Show)
 pub enum Target {
