@@ -235,3 +235,234 @@ test "sync_http_api_signed_grant_push_sqlite_reopen_pull_tamper_and_revoke" {
         let _ = try std.sys.Fs.remove(db_path)
     }
 }
+
+test "sync_http_api_reconcile_first_sync_auto_initializes_account" {
+    provide { std.sys.Host } {
+        let cloud_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-first-sync-seed").view_of())
+        let cloud_pk = std.crypto.ed25519_public(cloud_seed)
+        let cloud_pk_b64u = sync.issuer.b64url_encode(cloud_pk[..])
+
+        let t0_ms: u64 = 1_767_000_000_000u64
+        let t0_s: i64 = (t0_ms / 1000u64).to_i64()
+
+        let cfg = SyncHttpConfig {
+            issuer_keyring: sync.entitle.IssuerKeyRing.new(),
+            cloud_grant_verifying_pubkey_b64u: cloud_pk_b64u.clone(),
+            now_ms: t0_ms + 500u64,
+        }
+
+        let res: Result<(), bsqlite.Error> = try {
+            provide { sync.sqlite.SqliteDb.Open(":memory:") } {
+                provide {
+                    sync.sqlite.EnvelopeStoreSqlite,
+                    sync.sqlite.SeatRegistryStoreSqlite,
+                } {
+                    // Account does not exist yet
+                    let before = sync.sqlite.SeatRegistryStore.get_by_account("newuser@studio.dev") catch { _ => { assert(false); return } }
+                    assert(before.is_none())
+
+                    // First-time reconcile with a valid signed CloudEntitlementGrant auto-initializes the registry (200, not 404!)
+                    let grant_first = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "newuser@studio.dev",
+                        license_id: "lic_new_1",
+                        org_id: "org_studio",
+                        app_id: "app_notes",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-mac-new", "pk-iphone-new"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s,
+                        expires_at: t0_s + 3600,
+                        offline_grace_s: 600,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, cloud_seed)
+
+                    let r1 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(grant_first)) catch { _ => { assert(false); return } }
+                    let resp1 = handle_http_request(cfg.clone(), mut r1)
+                    assert(resp1.status == 200u16)
+                    let body1 = std.text.from_utf8_lossy(resp1.body.as_bytes())
+                    assert(body1.contains("\"ok\":true"))
+                    assert(body1.contains("\"account_id\":\"newuser@studio.dev\""))
+                    assert(body1.contains("\"workspace_id\":\"ws:org_studio:app_notes:newuser@studio.dev\""))
+                    assert(body1.contains("\"max_seats\":2"))
+                    assert(body1.contains("\"active_seats\":2"))
+                    assert(body1.contains("\"cloud_sync_enabled\":true"))
+
+                    // Verify persisted in SQLite
+                    let stored_opt = sync.sqlite.SeatRegistryStore.get_by_account("newuser@studio.dev") catch { _ => { assert(false); return } }
+                    match stored_opt {
+                        .Some(reg) => {
+                            assert(reg.account_id == "newuser@studio.dev")
+                            assert(reg.workspace_id == "ws:org_studio:app_notes:newuser@studio.dev")
+                            assert(reg.max_seats == 2u64)
+                            assert(reg.seats.len() == 2u64)
+                            assert(reg.seat_epoch == 1u64)
+                        }
+                        .None => assert(false),
+                    }
+
+                    // Follow-up reconcile removing pk-iphone-new revokes that seat and bumps seat_epoch to 2
+                    let grant_second = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "newuser@studio.dev",
+                        license_id: "lic_new_1",
+                        org_id: "org_studio",
+                        app_id: "app_notes",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-mac-new"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s + 10,
+                        expires_at: t0_s + 3600,
+                        offline_grace_s: 600,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, cloud_seed)
+                    let r2 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(grant_second)) catch { _ => { assert(false); return } }
+                    let resp2 = handle_http_request(cfg, mut r2)
+                    assert(resp2.status == 200u16)
+                    let body2 = std.text.from_utf8_lossy(resp2.body.as_bytes())
+                    assert(body2.contains("\"seat_epoch\":2"))
+                    assert(body2.contains("\"active_seats\":1"))
+                }
+            }
+        }
+        assert(res.is_ok())
+    }
+}
+
+test "sync_http_api_reconcile_rejects_unverified_and_expired_grants_without_creating_account" {
+    provide { std.sys.Host } {
+        let cloud_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-reject-seed").view_of())
+        let wrong_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-attacker-seed").view_of())
+        let cloud_pk = std.crypto.ed25519_public(cloud_seed)
+        let cloud_pk_b64u = sync.issuer.b64url_encode(cloud_pk[..])
+
+        let t0_ms: u64 = 1_767_100_000_000u64
+        let t0_s: i64 = (t0_ms / 1000u64).to_i64()
+
+        let cfg = SyncHttpConfig {
+            issuer_keyring: sync.entitle.IssuerKeyRing.new(),
+            cloud_grant_verifying_pubkey_b64u: cloud_pk_b64u,
+            now_ms: t0_ms,
+        }
+
+        let res: Result<(), bsqlite.Error> = try {
+            provide { sync.sqlite.SqliteDb.Open(":memory:") } {
+                provide {
+                    sync.sqlite.EnvelopeStoreSqlite,
+                    sync.sqlite.SeatRegistryStoreSqlite,
+                } {
+                    // 1. Forged signature (signed with wrong key) -> 401, must NOT create account
+                    let forged = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "forged@studio.dev",
+                        license_id: "lic_forged",
+                        org_id: "org_studio",
+                        app_id: "app_notes",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-evil"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s,
+                        expires_at: t0_s + 3600,
+                        offline_grace_s: 600,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, wrong_seed)
+                    let r_forged = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(forged)) catch { _ => { assert(false); return } }
+                    let resp_forged = handle_http_request(cfg.clone(), mut r_forged)
+                    assert(resp_forged.status == 401u16)
+                    let check_forged = sync.sqlite.SeatRegistryStore.get_by_account("forged@studio.dev") catch { _ => { assert(false); return } }
+                    assert(check_forged.is_none())
+
+                    // 2. Validly signed but expired past offline grace -> 403, must NOT create account
+                    let expired = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "expired@studio.dev",
+                        license_id: "lic_exp",
+                        org_id: "org_studio",
+                        app_id: "app_notes",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-old"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s - 5000,
+                        expires_at: t0_s - 1000,
+                        offline_grace_s: 300,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, cloud_seed)
+                    let r_exp = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(expired)) catch { _ => { assert(false); return } }
+                    let resp_exp = handle_http_request(cfg, mut r_exp)
+                    assert(resp_exp.status == 403u16)
+                    let check_exp = sync.sqlite.SeatRegistryStore.get_by_account("expired@studio.dev") catch { _ => { assert(false); return } }
+                    assert(check_exp.is_none())
+                }
+            }
+        }
+        assert(res.is_ok())
+    }
+}
+
+test "sync_http_api_live_clock_advances_expiry_per_request" {
+    provide { std.sys.Host } {
+        let cloud_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-clock-seed").view_of())
+        let cloud_pk = std.crypto.ed25519_public(cloud_seed)
+        let cloud_pk_b64u = sync.issuer.b64url_encode(cloud_pk[..])
+
+        let t0_ms: u64 = 1_767_200_000_000u64
+        let t0_s: i64 = (t0_ms / 1000u64).to_i64()
+
+        // Config has static now_ms = 0; live clock must be supplied via handle_http_request_at / SyncClock
+        let cfg = SyncHttpConfig {
+            issuer_keyring: sync.entitle.IssuerKeyRing.new(),
+            cloud_grant_verifying_pubkey_b64u: cloud_pk_b64u,
+            now_ms: 0u64,
+        }
+
+        let grant = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+            account_id: "clock@studio.dev",
+            license_id: "lic_clock",
+            org_id: "org_studio",
+            app_id: "app_notes",
+            plan: "pro",
+            cloud_sync_enabled: true,
+            max_seats: 2,
+            active_device_ids: ["pk-mac"],
+            revoked: false,
+            status: "active",
+            issued_at: t0_s,
+            expires_at: t0_s + 3600,
+            offline_grace_s: 600,
+            key_id: "kid_cloud_1",
+            signature_b64u: "",
+        }, cloud_seed)
+
+        let res: Result<(), bsqlite.Error> = try {
+            provide { sync.sqlite.SqliteDb.Open(":memory:") } {
+                provide {
+                    sync.sqlite.EnvelopeStoreSqlite,
+                    sync.sqlite.SeatRegistryStoreSqlite,
+                } {
+                    // At t0 + 100s: within validity -> 200
+                    let r_ok = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(grant.clone())) catch { _ => { assert(false); return } }
+                    let resp_ok = handle_http_request_at(cfg.clone(), mut r_ok, t0_ms + 100_000u64)
+                    assert(resp_ok.status == 200u16)
+
+                    // At t0 + 4201s (past expires_at 3600 + offline_grace_s 600): same cfg, advanced live clock -> 403
+                    let r_late = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(grant)) catch { _ => { assert(false); return } }
+                    let resp_late = handle_http_request_at(cfg, mut r_late, t0_ms + 4_201_000u64)
+                    assert(resp_late.status == 403u16)
+                }
+            }
+        }
+        assert(res.is_ok())
+    }
+}

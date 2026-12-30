@@ -3,13 +3,30 @@
 /// Composes cleanly on `verx/server/serving` via `http.Exchange.FromApp` and uses non-overlapping
 /// route IDs (`200..210`) so it can share a single `http.RouterBuilder` with `auth.http_api` (`1..79`)
 /// and `cloud.http_api` (`101..189`).
+///
+/// All request handlers are pure effect functions (no direct `std.sys.*` OS dependencies), so the
+/// exact same router & handlers run on both native Blood servers and Cloudflare Workers.
 namespace sync.http_api
 
-/// Configuration for `SyncRelayApp` and `handle_http_request`.
+/// Wall-clock source in Unix milliseconds.
+/// Native servers wire `std.sys.Clock.now() / 1_000_000u64`, Workers wire host clock, and tests wire fixed/stepped clocks.
+pub shareable service SyncClock {
+    fn now_ms() -> u64
+}
+
+/// Deterministic fixed-time clock layer for tests.
+pub layer FixedSyncClock(fixed_now_ms: u64): SyncClock {
+    fn now_ms() -> u64 {
+        fixed_now_ms
+    }
+}
+
+/// Configuration for `SyncRelayApp`, `SyncRelayLiveApp`, and `handle_http_request*`.
 pub struct SyncHttpConfig {
     pub issuer_keyring: sync.entitle.IssuerKeyRing
     pub cloud_grant_verifying_pubkey_b64u: str
-    /// Current wall-clock timestamp in Unix milliseconds (injected for deterministic tests or server clock).
+    /// Fallback wall-clock timestamp in Unix milliseconds used by `handle_http_request` / `SyncRelayApp`.
+    /// Live servers should prefer `SyncRelayLiveApp` (backed by `SyncClock`) or `handle_http_request_at`.
     pub now_ms: u64 = 0u64
 }
 
@@ -160,9 +177,48 @@ priv fn extract_lease_from_request(req: http.Request) -> Option<sync.entitle.Lea
     .Some(lease)
 }
 
+priv fn derive_initial_workspace_id(signed: sync.issuer.SignedCloudGrant) -> str {
+    let acct = signed.account_id.trim()
+    let org = signed.org_id.trim()
+    let app = signed.app_id.trim()
+    if !org.is_empty() && !app.is_empty() {
+        "ws:${org}:${app}:${acct}"
+    } else {
+        "ws:${acct}"
+    }
+}
+
+priv fn init_registry_from_verified_grant(
+    signed: sync.issuer.SignedCloudGrant,
+    grant: sync.issuer.CloudEntitlementGrant,
+    now_ms: u64,
+) -> sync.issuer.SeatRegistry {
+    let ws_id = derive_initial_workspace_id(signed.clone())
+    let plan_name = if !signed.plan.trim().is_empty() { signed.plan.trim().clone() } else { "pro" }
+    let feats: Vec<str> = if grant.cloud_sync_enabled { ["cloud_sync", "relay"] } else { [] }
+    let initial_max = if grant.cloud_sync_enabled { grant.max_seats } else { 0u64 }
+    let reg = sync.issuer.SeatRegistry.new(
+        signed.account_id.trim().clone(),
+        ws_id,
+        plan_name,
+        feats,
+        initial_max,
+    )
+    if grant.cloud_sync_enabled && grant.max_seats > 0u64 {
+        for dev_id in grant.active_device_ids {
+            let trimmed = dev_id.trim()
+            if !trimmed.is_empty() && reg.seats.len() < grant.max_seats {
+                let _ = try reg.admit_device(trimmed.clone(), trimmed.clone(), .Ed25519, now_ms)
+            }
+        }
+    }
+    reg
+}
+
 priv fn handle_push(
     cfg: SyncHttpConfig,
     req: http.Request,
+    now_ms: u64,
 ) -> http.Response needs {
     sync.sqlite.EnvelopeStore,
     sync.sqlite.SeatRegistryStore,
@@ -185,7 +241,7 @@ priv fn handle_push(
         .Some(r) => r
         .None => return error_json(403u16, "workspace_not_registered")
     }
-    let ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, env.workspace_id.clone(), cfg.now_ms) catch {
+    let ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, env.workspace_id.clone(), now_ms) catch {
         e => return gateway_error_response(e)
     }
     if env.sender_pubkey != ctx.device_pubkey {
@@ -195,7 +251,7 @@ priv fn handle_push(
         .Some(k) => if !k.trim().is_empty() { k.trim().clone() } else { sync.sqlite.derive_envelope_idempotency_key(env.clone()) }
         .None => sync.sqlite.derive_envelope_idempotency_key(env.clone())
     }
-    let outcome = sync.sqlite.EnvelopeStore.push_idempotent(env, idem_key, cfg.now_ms) catch {
+    let outcome = sync.sqlite.EnvelopeStore.push_idempotent(env, idem_key, now_ms) catch {
         _ => return error_json(500u16, "storage_error")
     }
     let resp = match outcome {
@@ -208,6 +264,7 @@ priv fn handle_push(
 priv fn handle_pull(
     cfg: SyncHttpConfig,
     req: http.Request,
+    now_ms: u64,
 ) -> http.Response needs {
     sync.sqlite.EnvelopeStore,
     sync.sqlite.SeatRegistryStore,
@@ -238,7 +295,7 @@ priv fn handle_pull(
         .Some(r) => r
         .None => return error_json(403u16, "workspace_not_registered")
     }
-    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, workspace_id.clone(), cfg.now_ms) catch {
+    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg, workspace_id.clone(), now_ms) catch {
         e => return gateway_error_response(e)
     }
     let all = sync.sqlite.EnvelopeStore.pull_since(workspace_id.clone(), after_seq) catch {
@@ -264,6 +321,7 @@ priv fn handle_pull(
 priv fn handle_seats(
     cfg: SyncHttpConfig,
     req: http.Request,
+    now_ms: u64,
 ) -> http.Response needs {
     sync.sqlite.SeatRegistryStore,
 } {
@@ -278,7 +336,7 @@ priv fn handle_seats(
         .Some(r) => r
         .None => return error_json(403u16, "account_not_registered")
     }
-    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg.clone(), reg.workspace_id.clone(), cfg.now_ms) catch {
+    let _ctx = sync.gateway.come_in(lease, cfg.issuer_keyring, reg.clone(), reg.workspace_id.clone(), now_ms) catch {
         e => return gateway_error_response(e)
     }
     json_response(200u16, std.json.encode(SeatsResponse {
@@ -296,6 +354,7 @@ priv fn handle_seats(
 priv fn handle_reconcile(
     cfg: SyncHttpConfig,
     req: http.Request,
+    now_ms: u64,
 ) -> http.Response needs {
     sync.sqlite.SeatRegistryStore,
 } {
@@ -303,7 +362,10 @@ priv fn handle_reconcile(
     let signed: sync.issuer.SignedCloudGrant = std.json.decode<sync.issuer.SignedCloudGrant>(body_str) catch {
         _ => return error_json(400u16, "invalid_signed_grant_json")
     }
-    let now_s: i64 = (cfg.now_ms / 1000u64).to_i64()
+    if signed.account_id.trim().is_empty() {
+        return error_json(400u16, "invalid_grant")
+    }
+    let now_s: i64 = (now_ms / 1000u64).to_i64()
     let grant = sync.issuer.verify_signed_cloud_grant(
         signed.clone(),
         cfg.cloud_grant_verifying_pubkey_b64u,
@@ -315,15 +377,15 @@ priv fn handle_reconcile(
             _ => return error_json(400u16, "invalid_grant")
         }
     }
-    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(signed.account_id.clone()) catch {
+    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(signed.account_id.trim().clone()) catch {
         _ => return error_json(500u16, "storage_error")
     }
     let reg = match reg_opt {
         .Some(r) => r
-        .None => return error_json(404u16, "account_not_found")
+        .None => init_registry_from_verified_grant(signed.clone(), grant.clone(), now_ms)
     }
     let new_epoch = reg.reconcile_cloud_grant(grant.clone())
-    sync.sqlite.SeatRegistryStore.put_registry(reg.clone(), cfg.now_ms) catch {
+    sync.sqlite.SeatRegistryStore.put_registry(reg.clone(), now_ms) catch {
         _ => return error_json(500u16, "storage_error")
     }
     json_response(200u16, std.json.encode(ReconcileResponse {
@@ -337,8 +399,12 @@ priv fn handle_reconcile(
     }))
 }
 
-/// Dispatch any Blood `http.Request` against the `verx-sync` HTTP relay router.
-pub fn handle_http_request(cfg: SyncHttpConfig, mut req: http.Request) -> http.Response needs {
+/// Dispatch any Blood `http.Request` against the `verx-sync` HTTP relay router using an explicit `now_ms`.
+pub fn handle_http_request_at(
+    cfg: SyncHttpConfig,
+    mut req: http.Request,
+    now_ms: u64,
+) -> http.Response needs {
     sync.sqlite.EnvelopeStore,
     sync.sqlite.SeatRegistryStore,
 } {
@@ -348,24 +414,32 @@ pub fn handle_http_request(cfg: SyncHttpConfig, mut req: http.Request) -> http.R
         return error_json(400u16, "invalid_path")
     }
     if method == "GET" && (path == "/healthz" || path == "/sync/v1/healthz") {
-        return json_response(200u16, "{\"ok\":true,\"service\":\"verx-sync\",\"version\":\"0.1.0\"}")
+        return json_response(200u16, "{\"ok\":true,\"service\":\"verx-sync\",\"version\":\"0.2.0\"}")
     }
     if method == "POST" && path == "/sync/v1/push" {
-        return handle_push(cfg, req)
+        return handle_push(cfg, req, now_ms)
     }
     if method == "GET" && path == "/sync/v1/pull" {
-        return handle_pull(cfg, req)
+        return handle_pull(cfg, req, now_ms)
     }
     if method == "GET" && path == "/sync/v1/seats" {
-        return handle_seats(cfg, req)
+        return handle_seats(cfg, req, now_ms)
     }
     if method == "POST" && path == "/sync/v1/entitlement/reconcile" {
-        return handle_reconcile(cfg, req)
+        return handle_reconcile(cfg, req, now_ms)
     }
     error_json(404u16, "not_found")
 }
 
-/// Native `http.App` layer wrapping `verx-sync`, ready for `http.Exchange.FromApp` and `verx/server/serving`.
+/// Dispatch any Blood `http.Request` using `cfg.now_ms` (backwards-compatible deterministic entry point).
+pub fn handle_http_request(cfg: SyncHttpConfig, mut req: http.Request) -> http.Response needs {
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    handle_http_request_at(cfg.clone(), mut req, cfg.now_ms)
+}
+
+/// Native `http.App` layer wrapping `verx-sync` with a static `cfg.now_ms` (backwards-compatible).
 pub layer SyncRelayApp(cfg: SyncHttpConfig): http.App needs {
     sync.sqlite.EnvelopeStore,
     sync.sqlite.SeatRegistryStore,
@@ -376,5 +450,21 @@ pub layer SyncRelayApp(cfg: SyncHttpConfig): http.App needs {
 
     fn handle(mut req: http.Request) -> http.Response {
         handle_http_request(cfg.clone(), mut req)
+    }
+}
+
+/// Live-clock `http.App` layer wrapping `verx-sync`, computing `SyncClock.now_ms()` on every request.
+pub layer SyncRelayLiveApp(cfg: SyncHttpConfig): http.App needs {
+    SyncClock,
+    sync.sqlite.EnvelopeStore,
+    sync.sqlite.SeatRegistryStore,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ms = SyncClock.now_ms()
+        handle_http_request_at(cfg.clone(), mut req, now_ms)
     }
 }

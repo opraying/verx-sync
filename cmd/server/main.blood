@@ -1,0 +1,171 @@
+/// Deployable Native Blood HTTP relay server for `verx-sync`.
+///
+/// Serves `/healthz`, `/sync/v1/healthz`, `/sync/v1/push`, `/sync/v1/pull`, `/sync/v1/seats`,
+/// and `/sync/v1/entitlement/reconcile` backed by persistent `sync.sqlite` (bsqlite) and a live
+/// per-request wall clock (`std.sys.Clock.now() / 1_000_000u64`).
+///
+/// Environment variables:
+///   VERX_SYNC_HOST              (default: 127.0.0.1)
+///   VERX_SYNC_PORT              (default: 8788)
+///   VERX_SYNC_DB_PATH           (default: ./verx-sync.db; use :memory: for ephemeral dev)
+///   VERX_SYNC_CLOUD_PUBKEY_HEX  (64-char hex Ed25519 verifying pubkey for CloudEntitlementGrant;
+///                                required when VERX_SYNC_ENV=production|prod)
+///   VERX_SYNC_ISSUER_KID        (optional lease issuer key ID, default: kid-sync-default)
+///   VERX_SYNC_ISSUER_PUBKEY_HEX (optional 64-char hex Ed25519 pubkey added to IssuerKeyRing)
+///   VERX_SYNC_ENV               (development | production | prod, default: development)
+namespace verx_sync_server
+
+pub fn parse_port(raw: str) -> u16 {
+    let t = raw.trim()
+    if t.is_empty() { return 8788u16 }
+    let acc: u64 = 0u64
+    for b in std.bytes.of_str(t) {
+        if b < 48u8 || b > 57u8 { return 8788u16 }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 65535u64 { return 8788u16 }
+    }
+    if acc == 0u64 { 8788u16 } else { acc.to_u16() }
+}
+
+pub fn decode_pubkey_hex_32(hex_str: str) -> Option<[u8; 32]> {
+    let trimmed = hex_str.trim()
+    if trimmed.len() != 64u64 { return .None }
+    let raw = std.enc.hex_decode_vec(trimmed) catch { _ => return .None }
+    if raw.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = raw[i]
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+pub fn parse_bind_addr(host: str) -> Option<u32> {
+    let normalized = if host.trim() == "localhost" { "127.0.0.1" } else { host.trim() }
+    let ip = std.sys.Ipv4Addr.parse(normalized) catch { _ => return .None }
+    .Some(ip.bits())
+}
+
+/// Live OS wall-clock layer computing Unix milliseconds per request.
+priv layer SystemSyncClock: sync.http_api.SyncClock needs { std.sys.Clock } {
+    fn now_ms() -> u64 {
+        std.sys.Clock.now() / 1_000_000u64
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let host = std.sys.Env.var("VERX_SYNC_HOST") ?? "127.0.0.1"
+        let port = parse_port(std.sys.Env.var("VERX_SYNC_PORT") ?? "8788")
+        let db_path = std.sys.Env.var("VERX_SYNC_DB_PATH") ?? "./verx-sync.db"
+        let sync_env = std.sys.Env.var("VERX_SYNC_ENV") ?? "development"
+        let production = sync_env == "production" || sync_env == "prod"
+
+        let bind_addr = match parse_bind_addr(host.clone()) {
+            .Some(a) => a
+            .None => {
+                std.sys.Stdio.eprintln("verx_sync_server: invalid VERX_SYNC_HOST '${host}' (expected IPv4 address or localhost)")
+                return 2u8
+            }
+        }
+
+        let cloud_pubkey_hex = (std.sys.Env.var("VERX_SYNC_CLOUD_PUBKEY_HEX") ?? "").trim().clone()
+        let cloud_pubkey_b64u: str = if cloud_pubkey_hex.is_empty() {
+            if production {
+                std.sys.Stdio.eprintln("verx_sync_server: refusing to start in production: VERX_SYNC_CLOUD_PUBKEY_HEX is required")
+                return 2u8
+            }
+            std.sys.Stdio.eprintln("verx_sync_server: warning: VERX_SYNC_CLOUD_PUBKEY_HEX is not set; /sync/v1/entitlement/reconcile will reject all grants")
+            ""
+        } else {
+            match decode_pubkey_hex_32(cloud_pubkey_hex.clone()) {
+                .Some(pk) => sync.issuer.b64url_encode(pk[..])
+                .None => {
+                    std.sys.Stdio.eprintln("verx_sync_server: invalid VERX_SYNC_CLOUD_PUBKEY_HEX (expected 64 hex chars / 32-byte Ed25519 pubkey)")
+                    return 2u8
+                }
+            }
+        }
+
+        let keyring = sync.entitle.IssuerKeyRing.new()
+        let issuer_kid = (std.sys.Env.var("VERX_SYNC_ISSUER_KID") ?? "kid-sync-default").trim().clone()
+        let issuer_pubkey_hex = (std.sys.Env.var("VERX_SYNC_ISSUER_PUBKEY_HEX") ?? "").trim().clone()
+        if !issuer_pubkey_hex.is_empty() {
+            match decode_pubkey_hex_32(issuer_pubkey_hex) {
+                .Some(pk) => keyring.add(issuer_kid, pk)
+                .None => {
+                    std.sys.Stdio.eprintln("verx_sync_server: invalid VERX_SYNC_ISSUER_PUBKEY_HEX (expected 64 hex chars / 32-byte Ed25519 pubkey)")
+                    return 2u8
+                }
+            }
+        }
+
+        let cfg = sync.http_api.SyncHttpConfig {
+            issuer_keyring: keyring,
+            cloud_grant_verifying_pubkey_b64u: cloud_pubkey_b64u,
+            now_ms: 0u64,
+        }
+
+        provide {
+            sync.sqlite.SqliteDb.Open(db_path.clone()),
+            SystemSyncClock,
+        } {
+            provide {
+                sync.sqlite.EnvelopeStoreSqlite,
+                sync.sqlite.SeatRegistryStoreSqlite,
+            } {
+                provide { sync.http_api.SyncRelayLiveApp(cfg) } {
+                    let _ = try std.sys.Stdio.write_out(
+                        "verx_sync_server listening on http://${host}:${port} (env=${sync_env}, db=${db_path})\n",
+                    )
+                    http.serve_with(
+                        port,
+                        http.ServeOptions { addr: bind_addr },
+                        |_ms: u64| -> http.TickAction { .Continue },
+                    ) catch {
+                        std.sys.IoError { path, kind } => {
+                            let detail = if path.is_empty() { kind.message() } else { "${path}: ${kind.message()}" }
+                            std.sys.Stdio.eprintln("verx_sync_server: serve error on ${host}:${port}: ${detail}")
+                            return 1u8
+                        }
+                        http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                            std.sys.Stdio.eprintln("verx_sync_server: route conflict")
+                            return 1u8
+                        }
+                    }
+                    0u8
+                }
+            }
+        } catch { e => {
+            std.sys.Stdio.eprintln("verx_sync_server: failed to open sqlite db '${db_path}': ${e}")
+            return 1u8
+        } }
+    }
+}
+
+test "verx_sync_server_config_parsers" {
+    assert(parse_port("8788") == 8788u16)
+    assert(parse_port(" 9090 ") == 9090u16)
+    assert(parse_port("0") == 8788u16)
+    assert(parse_port("bad") == 8788u16)
+    assert(parse_port("99999") == 8788u16)
+
+    assert(parse_bind_addr("127.0.0.1") == .Some(http.LOOPBACK))
+    assert(parse_bind_addr("localhost") == .Some(http.LOOPBACK))
+    assert(parse_bind_addr("0.0.0.0") == .Some(http.ANY_ADDR))
+    assert(parse_bind_addr("not-an-ip").is_none())
+
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("sync-server-test-seed").view_of())
+    let pk = std.crypto.ed25519_public(seed)
+    let hex = std.enc.hex_32(pk)
+    let decoded = decode_pubkey_hex_32(hex)
+    assert(decoded == .Some(pk))
+    assert(decode_pubkey_hex_32("deadbeef").is_none())
+    assert(decode_pubkey_hex_32("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none())
+}
