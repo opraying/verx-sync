@@ -183,8 +183,44 @@ priv fn derive_initial_workspace_id(signed: sync.issuer.SignedCloudGrant) -> str
     let app = signed.app_id.trim()
     if !org.is_empty() && !app.is_empty() {
         "ws:${org}:${app}:${acct}"
+    } else if !app.is_empty() {
+        "ws:${app}:${acct}"
     } else {
         "ws:${acct}"
+    }
+}
+
+/// Locate the persisted registry a verified grant applies to, isolating apps that share an account.
+///
+/// Lookup order:
+/// 1. the app-scoped key seat_registry_key(app_id, account_id) (registries of a second, third, ... app);
+/// 2. the legacy bare account_id key, when that registry belongs to the same app (or has no recorded app);
+/// 3. otherwise none, and the caller creates a registry stored under the app-scoped key when the bare
+///    key is already taken by a different app, or under the bare key when it is free (legacy layout).
+/// Returns (registry or none, storage key to persist under).
+priv fn locate_registry_for_grant(
+    app_id: str,
+    account_id: str,
+) -> (Option<sync.issuer.SeatRegistry>, str) needs { sync.sqlite.SeatRegistryStore } fails { sync.sqlite.SyncSqliteError } {
+    let bare = sync.sqlite.SeatRegistryStore.get_by_account(account_id.clone())?
+    if app_id.len() == 0u64 {
+        return (bare, account_id.clone())
+    }
+    let scoped_key = sync.issuer.seat_registry_key(app_id.clone(), account_id.clone())
+    let scoped = sync.sqlite.SeatRegistryStore.get_by_account(scoped_key.clone())?
+    match scoped {
+        .Some(r) => return (.Some(r), scoped_key)
+        .None => {}
+    }
+    match bare {
+        .Some(r) => {
+            if r.app_id.len() == 0u64 || r.app_id == app_id {
+                let key = r.effective_storage_key()
+                return (.Some(r), key)
+            }
+            (.None, scoped_key)
+        }
+        .None => (.None, account_id.clone()),
     }
 }
 
@@ -329,8 +365,16 @@ priv fn handle_seats(
         .Some(l) => l
         .None => return error_json(401u16, "missing_or_invalid_lease")
     }
-    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(lease.account_id.clone()) catch {
+    // Prefer the lease workspace (unique per app) so apps sharing one account email stay isolated;
+    // fall back to the legacy account lookup.
+    let by_ws = sync.sqlite.SeatRegistryStore.get_by_workspace(lease.workspace_id.clone()) catch {
         _ => return error_json(500u16, "storage_error")
+    }
+    let reg_opt = match by_ws {
+        .Some(r) => Option.Some(r)
+        .None => sync.sqlite.SeatRegistryStore.get_by_account(lease.account_id.clone()) catch {
+            _ => return error_json(500u16, "storage_error")
+        }
     }
     let reg = match reg_opt {
         .Some(r) => r
@@ -377,14 +421,24 @@ priv fn handle_reconcile(
             _ => return error_json(400u16, "invalid_grant")
         }
     }
-    let reg_opt = sync.sqlite.SeatRegistryStore.get_by_account(signed.account_id.trim().clone()) catch {
+    let located = locate_registry_for_grant(signed.app_id.trim().clone(), signed.account_id.trim().clone()) catch {
         _ => return error_json(500u16, "storage_error")
     }
+    let (reg_opt, store_key) = located
     let reg = match reg_opt {
         .Some(r) => r
         .None => init_registry_from_verified_grant(signed.clone(), grant.clone(), now_ms)
     }
-    let new_epoch = reg.reconcile_cloud_grant(grant.clone())
+    reg.storage_key = store_key.clone()
+    if reg.app_id.len() == 0u64 {
+        reg.app_id = signed.app_id.trim().clone()
+    }
+    let new_epoch = reg.reconcile_cloud_grant_checked(grant.clone()) catch {
+        e => match e {
+            .StaleGrantReplay { .. } => return error_json(409u16, "stale_grant_replay")
+            _ => return error_json(400u16, "invalid_grant")
+        }
+    }
     sync.sqlite.SeatRegistryStore.put_registry(reg.clone(), now_ms) catch {
         _ => return error_json(500u16, "storage_error")
     }

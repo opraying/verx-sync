@@ -466,3 +466,181 @@ test "sync_http_api_live_clock_advances_expiry_per_request" {
         assert(res.is_ok())
     }
 }
+
+
+test "sync_http_api_reconcile_rejects_stale_grant_replay_after_revoke" {
+    provide { std.sys.Host } {
+        let cloud_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-replay-seed").view_of())
+        let cloud_pk = std.crypto.ed25519_public(cloud_seed)
+        let cloud_pk_b64u = sync.issuer.b64url_encode(cloud_pk[..])
+        let t0_ms: u64 = 1_767_300_000_000u64
+        let t0_s: i64 = (t0_ms / 1000u64).to_i64()
+        let cfg = SyncHttpConfig {
+            issuer_keyring: sync.entitle.IssuerKeyRing.new(),
+            cloud_grant_verifying_pubkey_b64u: cloud_pk_b64u,
+            now_ms: t0_ms + 500u64,
+        }
+        let res: Result<(), bsqlite.Error> = try {
+            provide { sync.sqlite.SqliteDb.Open(":memory:") } {
+                provide {
+                    sync.sqlite.EnvelopeStoreSqlite,
+                    sync.sqlite.SeatRegistryStoreSqlite,
+                } {
+                    let enabled_old = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "replay@studio.dev",
+                        license_id: "lic_replay",
+                        org_id: "org_studio",
+                        app_id: "app_notes",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-mac", "pk-ipad"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s,
+                        expires_at: t0_s + 3600,
+                        offline_grace_s: 600,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, cloud_seed)
+                    let r1 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(enabled_old.clone())) catch { _ => { assert(false); return } }
+                    let resp1 = handle_http_request(cfg.clone(), mut r1)
+                    assert(resp1.status == 200u16)
+
+                    let revoked_new = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        cloud_sync_enabled: false,
+                        max_seats: 0,
+                        active_device_ids: [],
+                        revoked: true,
+                        status: "revoked",
+                        issued_at: t0_s + 60,
+                        ..enabled_old.clone()
+                    }, cloud_seed)
+                    let r2 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(revoked_new)) catch { _ => { assert(false); return } }
+                    let resp2 = handle_http_request(cfg.clone(), mut r2)
+                    assert(resp2.status == 200u16)
+                    let body2 = std.text.from_utf8_lossy(resp2.body.as_bytes())
+                    assert(body2.contains("\"max_seats\":0"))
+
+                    // Replay the older, still unexpired enabled grant -> 409 stale_grant_replay, seats stay revoked
+                    let r3 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(enabled_old)) catch { _ => { assert(false); return } }
+                    let resp3 = handle_http_request(cfg.clone(), mut r3)
+                    assert(resp3.status == 409u16)
+                    let body3 = std.text.from_utf8_lossy(resp3.body.as_bytes())
+                    assert(body3.contains("\"error\":\"stale_grant_replay\""))
+
+                    let stored = sync.sqlite.SeatRegistryStore.get_by_account("replay@studio.dev") catch { _ => { assert(false); return } }
+                    match stored {
+                        .Some(reg) => {
+                            assert(reg.max_seats == 0u64)
+                            assert(reg.seats.len() == 0u64)
+                            assert(reg.last_grant_issued_at == t0_s + 60)
+                        }
+                        .None => assert(false),
+                    }
+                }
+            }
+        }
+        assert(res.is_ok())
+    }
+}
+
+test "sync_http_api_reconcile_isolates_seat_registries_per_app_for_same_account" {
+    provide { std.sys.Host } {
+        let cloud_seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-cloud-multiapp-seed").view_of())
+        let cloud_pk = std.crypto.ed25519_public(cloud_seed)
+        let cloud_pk_b64u = sync.issuer.b64url_encode(cloud_pk[..])
+        let t0_ms: u64 = 1_767_400_000_000u64
+        let t0_s: i64 = (t0_ms / 1000u64).to_i64()
+        let cfg = SyncHttpConfig {
+            issuer_keyring: sync.entitle.IssuerKeyRing.new(),
+            cloud_grant_verifying_pubkey_b64u: cloud_pk_b64u,
+            now_ms: t0_ms + 500u64,
+        }
+        let res: Result<(), bsqlite.Error> = try {
+            provide { sync.sqlite.SqliteDb.Open(":memory:") } {
+                provide {
+                    sync.sqlite.EnvelopeStoreSqlite,
+                    sync.sqlite.SeatRegistryStoreSqlite,
+                } {
+                    let app_a = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        account_id: "same@studio.dev",
+                        license_id: "lic_a",
+                        org_id: "org_studio",
+                        app_id: "app_alpha",
+                        plan: "pro",
+                        cloud_sync_enabled: true,
+                        max_seats: 2,
+                        active_device_ids: ["pk-a1", "pk-a2"],
+                        revoked: false,
+                        status: "active",
+                        issued_at: t0_s + 100,
+                        expires_at: t0_s + 3600,
+                        offline_grace_s: 600,
+                        key_id: "kid_cloud_1",
+                        signature_b64u: "",
+                    }, cloud_seed)
+                    let ra = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(app_a.clone())) catch { _ => { assert(false); return } }
+                    assert(handle_http_request(cfg.clone(), mut ra).status == 200u16)
+
+                    // Same email, different app, and a revocation: must not touch app_alpha's registry
+                    let app_b = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        license_id: "lic_b",
+                        app_id: "app_beta",
+                        cloud_sync_enabled: false,
+                        max_seats: 0,
+                        active_device_ids: [],
+                        revoked: true,
+                        status: "revoked",
+                        issued_at: t0_s + 200,
+                        ..app_a.clone()
+                    }, cloud_seed)
+                    let rb = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(app_b)) catch { _ => { assert(false); return } }
+                    let respb = handle_http_request(cfg.clone(), mut rb)
+                    assert(respb.status == 200u16)
+                    let bodyb = std.text.from_utf8_lossy(respb.body.as_bytes())
+                    assert(bodyb.contains("\"account_id\":\"same@studio.dev\""))
+                    assert(bodyb.contains("\"workspace_id\":\"ws:org_studio:app_beta:same@studio.dev\""))
+
+                    let reg_a = sync.sqlite.SeatRegistryStore.get_by_workspace("ws:org_studio:app_alpha:same@studio.dev") catch { _ => { assert(false); return } }
+                    match reg_a {
+                        .Some(r) => {
+                            assert(r.account_id == "same@studio.dev")
+                            assert(r.app_id == "app_alpha")
+                            assert(r.max_seats == 2u64)
+                            assert(r.seats.len() == 2u64)
+                            assert(r.last_grant_issued_at == t0_s + 100)
+                        }
+                        .None => assert(false),
+                    }
+                    let reg_b = sync.sqlite.SeatRegistryStore.get_by_workspace("ws:org_studio:app_beta:same@studio.dev") catch { _ => { assert(false); return } }
+                    match reg_b {
+                        .Some(r) => {
+                            assert(r.account_id == "same@studio.dev")
+                            assert(r.app_id == "app_beta")
+                            assert(r.max_seats == 0u64)
+                            assert(r.storage_key == sync.issuer.seat_registry_key("app_beta", "same@studio.dev"))
+                        }
+                        .None => assert(false),
+                    }
+                    let scoped_b = sync.sqlite.SeatRegistryStore.get_by_account("app_beta:same@studio.dev") catch { _ => { assert(false); return } }
+                    assert(scoped_b.is_some())
+
+                    // app_alpha keeps reconciling normally afterwards (its own watermark, unaffected by app_beta)
+                    let app_a2 = sync.issuer.sign_cloud_grant(sync.issuer.SignedCloudGrant {
+                        active_device_ids: ["pk-a1"],
+                        issued_at: t0_s + 150,
+                        ..app_a.clone()
+                    }, cloud_seed)
+                    let ra2 = post_wire("/sync/v1/entitlement/reconcile", "", std.json.encode(app_a2)) catch { _ => { assert(false); return } }
+                    let respa2 = handle_http_request(cfg, mut ra2)
+                    assert(respa2.status == 200u16)
+                    let bodya2 = std.text.from_utf8_lossy(respa2.body.as_bytes())
+                    assert(bodya2.contains("\"active_seats\":1"))
+                    assert(bodya2.contains("\"workspace_id\":\"ws:org_studio:app_alpha:same@studio.dev\""))
+                }
+            }
+        }
+        assert(res.is_ok())
+    }
+}

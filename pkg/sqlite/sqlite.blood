@@ -51,7 +51,7 @@ pub fn full_schema_ddl() -> Vec<str> {
     out.push("CREATE TABLE IF NOT EXISTS sync_envelopes (workspace_id TEXT NOT NULL, seq INTEGER NOT NULL, doc_id TEXT NOT NULL, key_epoch INTEGER NOT NULL, sender_pubkey TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_hex TEXT NOT NULL, created_at_ms INTEGER NOT NULL, PRIMARY KEY (workspace_id, seq), UNIQUE (workspace_id, idempotency_key))")
     out.push("CREATE INDEX IF NOT EXISTS idx_sync_envelopes_ws_doc ON sync_envelopes(workspace_id, doc_id, seq)")
     out.push("CREATE TABLE IF NOT EXISTS sync_cursors (workspace_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, last_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (workspace_id, device_pubkey))")
-    out.push("CREATE TABLE IF NOT EXISTS sync_registries (account_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, features_json TEXT NOT NULL, max_seats INTEGER NOT NULL, seat_epoch INTEGER NOT NULL, max_swaps_per_window INTEGER NOT NULL, swap_window_ms INTEGER NOT NULL, swap_cooldown_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS sync_registries (account_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, features_json TEXT NOT NULL, max_seats INTEGER NOT NULL, seat_epoch INTEGER NOT NULL, max_swaps_per_window INTEGER NOT NULL, swap_window_ms INTEGER NOT NULL, swap_cooldown_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, last_grant_issued_at INTEGER NOT NULL DEFAULT 0, app_id TEXT NOT NULL DEFAULT '', owner_account_id TEXT NOT NULL DEFAULT '')")
     out.push("CREATE TABLE IF NOT EXISTS sync_seats (account_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, device_name TEXT NOT NULL, device_key_alg TEXT NOT NULL, registered_at_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, PRIMARY KEY (account_id, device_pubkey), FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
     out.push("CREATE TABLE IF NOT EXISTS sync_revoked_devices (account_id TEXT NOT NULL, device_pubkey TEXT NOT NULL, revoked_at_ms INTEGER NOT NULL, PRIMARY KEY (account_id, device_pubkey), FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
     out.push("CREATE TABLE IF NOT EXISTS sync_swap_history (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, at_ms INTEGER NOT NULL, removed_device TEXT NOT NULL, added_device TEXT NOT NULL, FOREIGN KEY (account_id) REFERENCES sync_registries(account_id) ON DELETE CASCADE)")
@@ -59,6 +59,25 @@ pub fn full_schema_ddl() -> Vec<str> {
     out.push("CREATE TABLE IF NOT EXISTS sync_wrapped_keys (workspace_id TEXT NOT NULL, epoch INTEGER NOT NULL, recipient_pubkey_hex TEXT NOT NULL, nonce_hex TEXT NOT NULL, wrapped_key_hex TEXT NOT NULL, PRIMARY KEY (workspace_id, epoch, recipient_pubkey_hex))")
     out.push("CREATE TABLE IF NOT EXISTS sync_sealed_blobs (sha256_hex TEXT PRIMARY KEY, nonce_hex TEXT NOT NULL, ciphertext_hex TEXT NOT NULL, created_at_ms INTEGER NOT NULL)")
     out
+}
+
+
+/// Idempotent column migrations for databases created before the anti-replay / app-scoping release.
+priv fn registry_migration_columns() -> Vec<(str, str)> {
+    [
+        ("last_grant_issued_at", "ALTER TABLE sync_registries ADD COLUMN last_grant_issued_at INTEGER NOT NULL DEFAULT 0"),
+        ("app_id", "ALTER TABLE sync_registries ADD COLUMN app_id TEXT NOT NULL DEFAULT ''"),
+        ("owner_account_id", "ALTER TABLE sync_registries ADD COLUMN owner_account_id TEXT NOT NULL DEFAULT ''"),
+    ]
+}
+
+priv fn registry_column_missing(cols: bsqlite.RowSet, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if cell_str(cols, i, 1u64) == name { return false }
+        i = i + 1u64
+    }
+    true
 }
 
 /// Apply all verx-sync schema DDL statements idempotently on the active SqliteDb.
@@ -72,6 +91,14 @@ pub fn apply_schema() needs { SqliteDb } fails { SyncSqliteError } {
                 }
             } else {
                 fail .DbError("sqlite_ddl_failed")
+            }
+        }
+    }
+    let cols = SqliteDb.query_params("PRAGMA table_info(sync_registries)", []) ?? fail .DbError("sqlite_registry_schema_read_failed")
+    for (name, alter) in registry_migration_columns() {
+        if registry_column_missing(cols, name) {
+            if !SqliteDb.exec(alter.clone()) {
+                fail .DbError("sqlite_registry_migration_failed")
             }
         }
     }
@@ -96,6 +123,12 @@ priv fn open_mu(path: str) -> std.sync.Mutex<Option<bsqlite.Database>> needs { s
             }
         }
     }
+    let cols = db.query("PRAGMA table_info(sync_registries)") catch { e => { db.close(); fail e } }
+    for (name, alter) in registry_migration_columns() {
+        if registry_column_missing(cols, name) {
+            let _ = db.exec(alter.clone()) catch { e => { db.close(); fail e } }
+        }
+    }
     std.sync.Mutex.new<Option<bsqlite.Database>>(.Some(move db))
 }
 
@@ -111,6 +144,12 @@ priv fn open_mem_mu() -> std.sync.Mutex<Option<bsqlite.Database>> needs { std.sy
             } else {
                 let _ = db.exec(ddl.clone()) catch { e => { db.close(); fail e } }
             }
+        }
+    }
+    let cols = db.query("PRAGMA table_info(sync_registries)") catch { e => { db.close(); fail e } }
+    for (name, alter) in registry_migration_columns() {
+        if registry_column_missing(cols, name) {
+            let _ = db.exec(alter.clone()) catch { e => { db.close(); fail e } }
         }
     }
     std.sync.Mutex.new<Option<bsqlite.Database>>(.Some(move db))
@@ -574,7 +613,7 @@ pub layer SeatRegistryStore.Memory: SeatRegistryStore {
 
     fn put_registry(reg: sync.issuer.SeatRegistry, _now_ms: u64) fails { SyncSqliteError } {
         std.sync.Shared.with_mutex(regs) { mut m =>
-            m.insert(reg.account_id.clone(), reg.clone())
+            m.insert(reg.effective_storage_key(), reg.clone())
         }
     }
 
@@ -604,7 +643,7 @@ pub layer SeatRegistryStore.Memory: SeatRegistryStore {
 
 priv fn load_registry_by_account(account_id: str) -> Option<sync.issuer.SeatRegistry> needs { SqliteDb } fails { SyncSqliteError } {
     let rs = match SqliteDb.query_params(
-        "SELECT account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms FROM sync_registries WHERE account_id = ?1",
+        "SELECT account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms, last_grant_issued_at, app_id, owner_account_id FROM sync_registries WHERE account_id = ?1",
         [val_text(account_id.clone())]
     ) {
         .Some(r) => r
@@ -674,8 +713,9 @@ priv fn load_registry_by_account(account_id: str) -> Option<sync.issuer.SeatRegi
         swi += 1u64
     }
 
+    let owner: str = cell_str(rs, 0u64, 11u64)
     .Some(sync.issuer.SeatRegistry {
-        account_id: cell_str(rs, 0u64, 0u64),
+        account_id: if owner.len() > 0u64 { owner.clone() } else { cell_str(rs, 0u64, 0u64) },
         workspace_id: cell_str(rs, 0u64, 1u64),
         plan: cell_str(rs, 0u64, 2u64),
         features: features,
@@ -687,16 +727,20 @@ priv fn load_registry_by_account(account_id: str) -> Option<sync.issuer.SeatRegi
         max_swaps_per_window: cell_u64(rs, 0u64, 6u64),
         swap_window_ms: cell_u64(rs, 0u64, 7u64),
         swap_cooldown_ms: cell_u64(rs, 0u64, 8u64),
+        last_grant_issued_at: cell_i64(rs, 0u64, 9u64),
+        app_id: cell_str(rs, 0u64, 10u64),
+        storage_key: cell_str(rs, 0u64, 0u64),
     })
 }
 
 pub layer SeatRegistryStoreSqlite: SeatRegistryStore needs { SqliteDb } {
     fn put_registry(reg: sync.issuer.SeatRegistry, now_ms: u64) fails { SyncSqliteError } {
         let feat_json: str = std.json.encode(reg.features)
+        let store_key: str = reg.effective_storage_key()
         let up: i64 = SqliteDb.exec_params(
-            "INSERT INTO sync_registries (account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(account_id) DO UPDATE SET workspace_id=excluded.workspace_id, plan=excluded.plan, features_json=excluded.features_json, max_seats=excluded.max_seats, seat_epoch=excluded.seat_epoch, max_swaps_per_window=excluded.max_swaps_per_window, swap_window_ms=excluded.swap_window_ms, swap_cooldown_ms=excluded.swap_cooldown_ms, updated_at_ms=excluded.updated_at_ms",
+            "INSERT INTO sync_registries (account_id, workspace_id, plan, features_json, max_seats, seat_epoch, max_swaps_per_window, swap_window_ms, swap_cooldown_ms, updated_at_ms, last_grant_issued_at, app_id, owner_account_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) ON CONFLICT(account_id) DO UPDATE SET workspace_id=excluded.workspace_id, plan=excluded.plan, features_json=excluded.features_json, max_seats=excluded.max_seats, seat_epoch=excluded.seat_epoch, max_swaps_per_window=excluded.max_swaps_per_window, swap_window_ms=excluded.swap_window_ms, swap_cooldown_ms=excluded.swap_cooldown_ms, updated_at_ms=excluded.updated_at_ms, last_grant_issued_at=excluded.last_grant_issued_at, app_id=excluded.app_id, owner_account_id=excluded.owner_account_id",
             [
-                val_text(reg.account_id.clone()),
+                val_text(store_key.clone()),
                 val_text(reg.workspace_id.clone()),
                 val_text(reg.plan.clone()),
                 val_text(feat_json),
@@ -706,18 +750,21 @@ pub layer SeatRegistryStoreSqlite: SeatRegistryStore needs { SqliteDb } {
                 .Int(reg.swap_window_ms.to_i64()),
                 .Int(reg.swap_cooldown_ms.to_i64()),
                 .Int(now_ms.to_i64()),
+                .Int(reg.last_grant_issued_at),
+                val_text(reg.app_id.clone()),
+                val_text(reg.account_id.clone()),
             ]
         )
         if up < 0 { fail .DbError("sqlite_registry_upsert") }
 
-        if SqliteDb.exec_params("DELETE FROM sync_seats WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+        if SqliteDb.exec_params("DELETE FROM sync_seats WHERE account_id = ?1", [val_text(store_key.clone())]) < 0 {
             fail .DbError("sqlite_seats_clear")
         }
         for s in reg.seats {
             let ins: i64 = SqliteDb.exec_params(
                 "INSERT INTO sync_seats (account_id, device_pubkey, device_name, device_key_alg, registered_at_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 [
-                    val_text(reg.account_id.clone()),
+                    val_text(store_key.clone()),
                     val_text(s.device_pubkey.clone()),
                     val_text(s.device_name.clone()),
                     val_text(alg_to_str(s.device_key_alg)),
@@ -728,25 +775,25 @@ pub layer SeatRegistryStoreSqlite: SeatRegistryStore needs { SqliteDb } {
             if ins < 0 { fail .DbError("sqlite_seats_insert") }
         }
 
-        if SqliteDb.exec_params("DELETE FROM sync_revoked_devices WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+        if SqliteDb.exec_params("DELETE FROM sync_revoked_devices WHERE account_id = ?1", [val_text(store_key.clone())]) < 0 {
             fail .DbError("sqlite_revoked_clear")
         }
         for dev in reg.revoked_devices {
             let ins: i64 = SqliteDb.exec_params(
                 "INSERT INTO sync_revoked_devices (account_id, device_pubkey, revoked_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                [val_text(reg.account_id.clone()), val_text(dev.clone()), .Int(now_ms.to_i64())]
+                [val_text(store_key.clone()), val_text(dev.clone()), .Int(now_ms.to_i64())]
             )
             if ins < 0 { fail .DbError("sqlite_revoked_insert") }
         }
 
-        if SqliteDb.exec_params("DELETE FROM sync_swap_history WHERE account_id = ?1", [val_text(reg.account_id.clone())]) < 0 {
+        if SqliteDb.exec_params("DELETE FROM sync_swap_history WHERE account_id = ?1", [val_text(store_key.clone())]) < 0 {
             fail .DbError("sqlite_swaps_clear")
         }
         for ev in reg.swap_history {
             let ins: i64 = SqliteDb.exec_params(
                 "INSERT INTO sync_swap_history (account_id, at_ms, removed_device, added_device) VALUES (?1, ?2, ?3, ?4)",
                 [
-                    val_text(reg.account_id.clone()),
+                    val_text(store_key.clone()),
                     .Int(ev.at_ms.to_i64()),
                     val_text(ev.removed_device.clone()),
                     val_text(ev.added_device.clone()),

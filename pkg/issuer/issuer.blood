@@ -44,6 +44,7 @@ pub enum IssueError {
     InvalidSwap(str)
     InvalidGrantSignature(str)
     GrantExpired { expires_at: i64, offline_grace_s: i64, now_s: i64 }
+    StaleGrantReplay { issued_at: i64, last_grant_issued_at: i64 }
     DecodeError(str)
 }
 
@@ -59,6 +60,8 @@ pub struct CloudEntitlementGrant {
     pub expires_at_ms: u64
     pub offline_grace_ms: u64
     pub status: str
+    /// Unix seconds at which verx-cloud issued the signed grant (0 for unsigned/legacy callers).
+    pub issued_at: i64 = 0
 }
 
 /// Persisted per-account seat registry enforcing `max_seats` on registered device pubkeys.
@@ -76,6 +79,27 @@ pub struct SeatRegistry {
     pub max_swaps_per_window: u64
     pub swap_window_ms: u64
     pub swap_cooldown_ms: u64
+    /// Highest ISSUED doc marker
+    pub last_grant_issued_at: i64 = 0
+    pub app_id: str = ""
+    pub storage_key: str = ""
+}
+
+/// Storage key for an app-scoped seat registry.
+pub fn seat_registry_key(app_id: str, account_id: str) -> str {
+    if app_id.len() > 0u64 {
+        let out = app_id.clone()
+        out.push(":")
+        out.push(account_id)
+        out
+    } else {
+        account_id.clone()
+    }
+}
+
+/// Effective persistence key of a registry.
+pub fn SeatRegistry.effective_storage_key(r: SeatRegistry) -> str {
+    if r.storage_key.len() > 0u64 { r.storage_key.clone() } else { r.account_id.clone() }
 }
 
 pub fn SeatRegistry.new(
@@ -247,12 +271,44 @@ pub fn SeatRegistry.swap_seat(
     epoch
 }
 
-/// Reconcile a `verx-cloud` `CloudEntitlementGrant` into this `SeatRegistry`.
-/// - When `cloud_sync_enabled == false` or `max_seats == 0`, immediately revokes all active seats
-///   and bumps `seat_epoch` so even devices holding still-valid offline leases are cut off on the server.
-/// - Otherwise updates `max_seats` and revokes any currently seated device not listed in `grant.active_device_ids`,
-///   bumping `seat_epoch` whenever any seat is revoked.
+/// Reconcile a verx-cloud CloudEntitlementGrant into this SeatRegistry.
+/// Grants whose issued_at is older than last_grant_issued_at are ignored (no mutation),
+/// so replaying a stale grant can never resurrect revoked seats. Use
+/// reconcile_cloud_grant_checked to observe the rejection.
 pub fn SeatRegistry.reconcile_cloud_grant(
+    mut r: SeatRegistry,
+    grant: CloudEntitlementGrant,
+) -> u64 {
+    match try r.reconcile_cloud_grant_checked(grant) {
+        .Ok(epoch) => epoch
+        .Err(_) => r.seat_epoch
+    }
+}
+
+/// Same as reconcile_cloud_grant, but fails with IssueError.StaleGrantReplay (without
+/// modifying max_seats, seats, or cloud_sync_enabled) when grant.issued_at is older
+/// than the newest grant already applied. On success records last_grant_issued_at.
+pub fn SeatRegistry.reconcile_cloud_grant_checked(
+    mut r: SeatRegistry,
+    grant: CloudEntitlementGrant,
+) -> u64 fails { IssueError } {
+    if grant.issued_at < r.last_grant_issued_at {
+        fail IssueError.StaleGrantReplay {
+            issued_at: grant.issued_at,
+            last_grant_issued_at: r.last_grant_issued_at,
+        }
+    }
+    let epoch: u64 = r.apply_cloud_grant(grant.clone())
+    if grant.issued_at > r.last_grant_issued_at {
+        r.last_grant_issued_at = grant.issued_at
+    }
+    if r.app_id.len() == 0u64 && grant.app_id.trim().len() > 0u64 {
+        r.app_id = grant.app_id.trim().clone()
+    }
+    epoch
+}
+
+priv fn SeatRegistry.apply_cloud_grant(
     mut r: SeatRegistry,
     grant: CloudEntitlementGrant,
 ) -> u64 {
@@ -851,6 +907,7 @@ pub fn verify_signed_cloud_grant(
         expires_at_ms: if grant.expires_at > 0 { grant.expires_at.to_u64() * 1000u64 } else { 0u64 },
         offline_grace_ms: if grant.offline_grace_s > 0 { grant.offline_grace_s.to_u64() * 1000u64 } else { 0u64 },
         status: grant.status.clone(),
+        issued_at: grant.issued_at,
     }
 }
 
@@ -916,4 +973,67 @@ test "verify_signed_cloud_grant_matches_verx_cloud_canonical_payload_and_rejects
     assert(new_epoch == 2u64)
     assert(reg.is_seated("pk-mac"))
     assert(reg.is_revoked("pk-old"))
+}
+
+test "reconcile_cloud_grant_rejects_stale_issued_at_replay_without_mutation" {
+    let reg = SeatRegistry.new("replay@studio.dev", "ws-replay", "pro", ["cloud_sync"], 2u64)
+    let _ = reg.admit_device("pk-mac", "Mac", .Ed25519, 1_700_000_000_000u64)?
+    let _ = reg.admit_device("pk-ipad", "iPad", .Ed25519, 1_700_000_000_100u64)?
+
+    // Newer grant revokes cloud sync at issued_at = 2000
+    let revoked = CloudEntitlementGrant {
+        license_id: "lic_r",
+        org_id: "org_r",
+        app_id: "app_r",
+        cloud_sync_enabled: false,
+        max_seats: 0u64,
+        active_device_ids: [],
+        expires_at_ms: 9_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "revoked",
+        issued_at: 2000,
+    }
+    let _ = reg.reconcile_cloud_grant_checked(revoked)?
+    assert(reg.max_seats == 0u64 && reg.seats.len() == 0u64)
+    assert(reg.last_grant_issued_at == 2000)
+
+    // Older, still-unexpired "enabled" grant (issued_at = 1000) is a stale replay
+    let stale = CloudEntitlementGrant {
+        license_id: "lic_r",
+        org_id: "org_r",
+        app_id: "app_r",
+        cloud_sync_enabled: true,
+        max_seats: 2u64,
+        active_device_ids: ["pk-mac", "pk-ipad"],
+        expires_at_ms: 9_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "active",
+        issued_at: 1000,
+    }
+    let res = try reg.reconcile_cloud_grant_checked(stale.clone())
+    assert(res == .Err(.StaleGrantReplay { issued_at: 1000, last_grant_issued_at: 2000 }))
+    let _ = reg.reconcile_cloud_grant(stale)
+    assert(reg.max_seats == 0u64 && reg.seats.len() == 0u64)
+    assert(reg.is_revoked("pk-mac") && reg.is_revoked("pk-ipad"))
+    assert(reg.last_grant_issued_at == 2000)
+
+    // Same-or-newer issued_at is accepted and advances the watermark
+    let fresh = CloudEntitlementGrant {
+        license_id: "lic_r",
+        org_id: "org_r",
+        app_id: "app_r",
+        cloud_sync_enabled: true,
+        max_seats: 2u64,
+        active_device_ids: [],
+        expires_at_ms: 9_000_000u64,
+        offline_grace_ms: 0u64,
+        status: "active",
+        issued_at: 3000,
+    }
+    let _ = reg.reconcile_cloud_grant_checked(fresh)?
+    assert(reg.max_seats == 2u64)
+    assert(reg.last_grant_issued_at == 3000)
+
+    assert(seat_registry_key("app_a", "u@x.dev") == "app_a:u@x.dev")
+    assert(seat_registry_key("", "u@x.dev") == "u@x.dev")
 }

@@ -493,3 +493,42 @@ test "sqlite_disk_reopen_projection_fts5_and_vault_meta_blobs" {
     }
     }
 }
+
+
+test "sqlite_migrates_legacy_registry_table_with_last_grant_issued_at" {
+    provide { std.sys.Host } {
+        let db_path: str = "/tmp/verx_sync_test_registry_migration.db"
+        cleanup_db_files(db_path.clone())
+        defer cleanup_db_files(db_path.clone())
+
+        // Build a pre-migration database whose sync_registries table lacks the new columns
+        let raw = bsqlite.Database.open_rw(db_path.clone())?
+        let _ = raw.exec("CREATE TABLE sync_registries (account_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, features_json TEXT NOT NULL, max_seats INTEGER NOT NULL, seat_epoch INTEGER NOT NULL, max_swaps_per_window INTEGER NOT NULL, swap_window_ms INTEGER NOT NULL, swap_cooldown_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)") catch { e => { raw.close(); fail e } }
+        let _ = raw.exec("INSERT INTO sync_registries VALUES ('legacy@x.dev','ws-legacy','pro','[]',2,1,2,1,1,1)") catch { e => { raw.close(); fail e } }
+        raw.close()
+
+        provide { SqliteDb.Open(db_path.clone()) } {
+            provide { SeatRegistryStoreSqlite } {
+                let legacy = SeatRegistryStore.get_by_account("legacy@x.dev")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+                assert(legacy.account_id == "legacy@x.dev")
+                assert(legacy.workspace_id == "ws-legacy")
+                assert(legacy.max_seats == 2u64)
+                assert(legacy.last_grant_issued_at == 0)
+                legacy.last_grant_issued_at = 4242
+                legacy.app_id = "app_legacy"
+                SeatRegistryStore.put_registry(legacy.clone(), 2000u64)?
+                let again = SeatRegistryStore.get_by_account("legacy@x.dev")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+                assert(again.last_grant_issued_at == 4242)
+                assert(again.app_id == "app_legacy")
+                assert(again.account_id == "legacy@x.dev")
+            }
+        }
+        // Re-open runs the migration again idempotently
+        provide { SqliteDb.Open(db_path.clone()) } {
+            provide { SeatRegistryStoreSqlite } {
+                let again = SeatRegistryStore.get_by_account("legacy@x.dev")? ?? sync.issuer.SeatRegistry.new("x", "x", "x", [], 0u64)
+                assert(again.last_grant_issued_at == 4242)
+            }
+        }
+    }
+}
