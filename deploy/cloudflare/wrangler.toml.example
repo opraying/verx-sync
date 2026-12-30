@@ -1,0 +1,26 @@
+# Cloudflare Workers deployment template for verx-sync HTTP relay
+# Copy to wrangler.toml, replace placeholder IDs, and push secrets via `wrangler secret put`.
+
+name = "verx-sync"
+main = "dist/worker.js"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# --- Non-secret runtime variables ---
+[vars]
+VERX_SYNC_ENV = "production"
+VERX_SYNC_ISSUER_KID = "kid-sync-default"
+# Public Ed25519 verifying keys (64 hex chars / 32 bytes each)
+VERX_SYNC_CLOUD_PUBKEY_HEX = "REPLACE_WITH_64_HEX_ED25519_PUBKEY"
+# VERX_SYNC_ISSUER_PUBKEY_HEX = "REPLACE_WITH_64_HEX_ED25519_PUBKEY"
+
+# --- D1 Database (apply sync.projection / sync.sqlite schema DDL) ---
+[[d1_databases]]
+binding = "SYNC_DB"
+database_name = "verx-sync-relay"
+database_id = "REPLACE_WITH_D1_SYNC_DB_ID"
+
+# --- Optional R2 Bucket for large encrypted snapshot blobs ---
+[[r2_buckets]]
+binding = "SYNC_BLOBS"
+bucket_name = "verx-sync-blobs"
