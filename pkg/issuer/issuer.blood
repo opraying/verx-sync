@@ -409,7 +409,7 @@ pub fn EntitlementIssuer.issue_from_email_session(
     iss.mint_lease_for_account(acct, device_pubkey, device_name, alg, now_ms)?
 }
 
-/// Verifiable stub for Apple StoreKit 2 JWS compact tokens (`header.payload.sig`) ready to wire `vendor/auth/jose`.
+/// Verifiable stub for Apple StoreKit 2 JWS compact tokens (`header.payload.sig`) ready to wire a host-provided JOSE verifier.
 /// Accepts compact JWS strings whose payload segment is JSON-encoded `StoreKit2Claims` and whose
 /// signature segment matches HMAC-SHA256 over `header.payload` with a test/Apple verification key.
 pub fn verify_storekit2_jws_stub(jws_compact: str, verify_key: [u8; 32]) -> Option<StoreKit2Claims> {

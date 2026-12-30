@@ -1,6 +1,6 @@
 # Upstream Dependencies & Local Modifications
 
-Upstream Blood libraries used by `verx-sync` are copied directly into flat 2-level directories under `pkg/<pkg>/` (keeping the upstream dotted `fibrine.*` / `bquic.*` package and namespace names, without a `vendor/` folder) so upstream provenance and local edits remain transparent.
+Upstream Blood libraries used by `verx-sync` are copied directly into flat 2-level directories under `pkg/<pkg>/` (keeping the upstream dotted `fibrine.*` / `bquic.*` package and namespace names, without a separate directory for third-party code) so upstream provenance and local edits remain transparent.
 
 ---
 
